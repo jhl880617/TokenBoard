@@ -1,0 +1,572 @@
+import SwiftUI
+import UIKit
+
+/// Claude 原生风格 Markdown 渲染器：支持标题、段落、行内格式、列表、引用、分割线、表格与 #1E1E1E 深色代码块。
+struct ClaudeMarkdownView: View, Equatable {
+    let text: String
+    var bodySize: CGFloat = ClaudeChatTypography.bodySize
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.bodySize == rhs.bodySize
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            ForEach(Array(ClaudeMarkdownParser.parseCached(text).enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: ClaudeMDBlock) -> some View {
+        switch block {
+        case .paragraph(let s):
+            ClaudeInlineMarkdown.text(s, baseSize: bodySize)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineSpacing(5)
+                .textSelection(.enabled)
+
+        case .heading(let level, let s):
+            ClaudeInlineMarkdown.text(s, baseSize: headingSize(level), defaultWeight: .semibold)
+                .foregroundStyle(ClaudePalette.ink)
+                .padding(.top, level <= 2 ? 6 : 2)
+                .textSelection(.enabled)
+
+        case .bullet(let items):
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•")
+                            .font(BoardFont.font(bodySize, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                        ClaudeInlineMarkdown.text(item, baseSize: bodySize)
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+        case .numbered(let items):
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(index + 1).")
+                            .font(BoardFont.font(max(15, bodySize - 1.5), weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                        ClaudeInlineMarkdown.text(item, baseSize: bodySize)
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+        case .quote(let s):
+            ClaudeInlineMarkdown.text(s, baseSize: max(14, bodySize - 1))
+                .foregroundStyle(ClaudePalette.mutedInk)
+                .lineSpacing(4)
+                .padding(.vertical, 3)
+                .padding(.leading, 14)
+                .overlay(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(ClaudePalette.border)
+                        .frame(width: 3)
+                }
+                .textSelection(.enabled)
+
+        case .rule:
+            Rectangle()
+                .fill(ClaudePalette.border)
+                .frame(height: 1)
+                .padding(.vertical, 4)
+
+        case .code(let lang, let code):
+            ClaudeCodeBlockCard(language: lang, code: code)
+
+        case .table(let header, let aligns, let rows):
+            ClaudeTableBlock(header: header, aligns: aligns, rows: rows)
+        }
+    }
+
+    private func headingSize(_ level: Int) -> CGFloat {
+        switch level {
+        case 1: return 21
+        case 2: return 19
+        case 3: return 18
+        default: return bodySize
+        }
+    }
+}
+
+private enum ClaudeInlineMarkdown {
+    static func text(_ s: String, baseSize: CGFloat = ClaudeChatTypography.bodySize, defaultWeight: UIFont.Weight = .regular) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if var attr = try? AttributedString(markdown: ClaudeMarkdownBold.fixCjkBold(s), options: options) {
+            for run in attr.runs {
+                let intents = run.inlinePresentationIntent ?? []
+                if intents.contains(.code) {
+                    attr[run.range].font = BoardFont.mono(max(12.5, baseSize - 2.5), weight: defaultWeight == .semibold ? .semibold : .regular)
+                } else if intents.contains(.stronglyEmphasized) {
+                    attr[run.range].font = BoardFont.font(baseSize, weight: .semibold)
+                } else {
+                    attr[run.range].font = BoardFont.font(baseSize, weight: defaultWeight)
+                }
+            }
+            return Text(attr)
+        }
+        return Text(s).font(BoardFont.font(baseSize, weight: defaultWeight))
+    }
+}
+
+private struct ClaudeCodeBlockCard: View {
+    let language: String
+    let code: String
+    @State private var copied = false
+
+    private static let headerInk = ClaudePalette.adaptive(0x625F58, 0xB8B5AD)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language.lowercased())
+                    .font(BoardFont.mono(12, weight: .medium))
+                    .foregroundStyle(Self.headerInk)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                    ClaudeHaptics.impact()
+                    withAnimation(.snappy) { copied = true }
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        withAnimation(.snappy) { copied = false }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        ClaudeResponseActionIcon(action: copied ? .checked : .copy, size: 13)
+                        Text(copied ? "已复制" : "复制")
+                            .font(BoardFont.sans(12, weight: .medium))
+                    }
+                    .foregroundStyle(copied ? ClaudePalette.ink : Self.headerInk)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
+            .background(ClaudePalette.codeHeader)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(ClaudeCodeHighlighter.highlightCached(code, language: language))
+                    .font(BoardFont.mono(13.5))
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+        }
+        .background(ClaudePalette.codeBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+private struct ClaudeTableBlock: View {
+    let header: [String]
+    let aligns: [ClaudeTableAlign]
+    let rows: [[String]]
+
+    private var columns: Int {
+        max(header.count, rows.map(\.count).max() ?? 0)
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(0..<columns, id: \.self) { c in
+                        cell(c < header.count ? header[c] : "", column: c, isHeader: true)
+                    }
+                }
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    GridRow {
+                        ForEach(0..<columns, id: \.self) { c in
+                            cell(c < row.count ? row[c] : "", column: c, isHeader: false)
+                        }
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(ClaudePalette.border, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func cell(_ s: String, column: Int, isHeader: Bool) -> some View {
+        let align = column < aligns.count ? aligns[column] : .leading
+        return ClaudeInlineMarkdown.text(s, baseSize: 14, defaultWeight: isHeader ? .semibold : .regular)
+            .foregroundStyle(ClaudePalette.ink)
+            .multilineTextAlignment(align.textAlignment)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: align.frameAlignment)
+            .background(isHeader ? ClaudePalette.warmSand.opacity(0.6) : ClaudePalette.surface)
+    }
+}
+
+private enum ClaudeTableAlign {
+    case leading, center, trailing
+
+    var frameAlignment: Alignment {
+        switch self {
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
+        }
+    }
+
+    var textAlignment: TextAlignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+}
+
+private enum ClaudeMDBlock {
+    case paragraph(String)
+    case heading(Int, String)
+    case bullet([String])
+    case numbered([String])
+    case quote(String)
+    case rule
+    case code(String, String)
+    case table([String], [ClaudeTableAlign], [[String]])
+}
+
+private enum ClaudeMarkdownParser {
+    private final class CachedBlocks: NSObject {
+        let blocks: [ClaudeMDBlock]
+        init(_ blocks: [ClaudeMDBlock]) { self.blocks = blocks }
+    }
+
+    private static let cache: NSCache<NSString, CachedBlocks> = {
+        let c = NSCache<NSString, CachedBlocks>()
+        c.countLimit = 180
+        return c
+    }()
+
+    static func parseCached(_ text: String) -> [ClaudeMDBlock] {
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = parse(text)
+        cache.setObject(CachedBlocks(parsed), forKey: key)
+        return parsed
+    }
+
+    static func parse(_ text: String) -> [ClaudeMDBlock] {
+        var blocks: [ClaudeMDBlock] = []
+        var para: [String] = []
+        var bullets: [String] = []
+        var numbers: [String] = []
+        var quote: [String] = []
+        var table: [String] = []
+        var codeFence: String?
+        var codeLang = ""
+        var codeLines: [String] = []
+
+        func flush() {
+            if !para.isEmpty {
+                blocks.append(.paragraph(para.joined(separator: "\n")))
+                para = []
+            }
+            if !bullets.isEmpty {
+                blocks.append(.bullet(bullets))
+                bullets = []
+            }
+            if !numbers.isEmpty {
+                blocks.append(.numbered(numbers))
+                numbers = []
+            }
+            if !quote.isEmpty {
+                blocks.append(.quote(quote.joined(separator: "\n")))
+                quote = []
+            }
+            if !table.isEmpty {
+                let cells = table.map { splitRow($0) }
+                if cells.count >= 2, isSeparator(table[1]) {
+                    blocks.append(.table(cells[0], cells[1].map { alignment($0) }, Array(cells.dropFirst(2))))
+                } else {
+                    blocks.append(.paragraph(table.joined(separator: "\n")))
+                }
+                table = []
+            }
+        }
+
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let fence = codeFence {
+                let closing = trimmed.prefix { $0 == fence.first }
+                if closing.count >= fence.count && trimmed.dropFirst(closing.count).isEmpty {
+                    blocks.append(.code(codeLang, codeLines.joined(separator: "\n")))
+                    codeFence = nil
+                    codeLines = []
+                } else {
+                    codeLines.append(line)
+                }
+                continue
+            }
+
+            if let marker = trimmed.first, marker == "`" || marker == "~" {
+                let opening = trimmed.prefix { $0 == marker }
+                let language = trimmed.dropFirst(opening.count)
+                if opening.count >= 3 && (marker == "~" || !language.contains("`")) {
+                    flush()
+                    codeFence = String(opening)
+                    codeLang = language.trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+            }
+
+            if trimmed.hasPrefix("|") {
+                if !para.isEmpty || !bullets.isEmpty || !numbers.isEmpty || !quote.isEmpty { flush() }
+                table.append(trimmed)
+                continue
+            }
+            if !table.isEmpty { flush() }
+
+            if trimmed.isEmpty {
+                flush()
+                continue
+            }
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flush()
+                blocks.append(.rule)
+                continue
+            }
+            if let h = heading(trimmed) {
+                flush()
+                blocks.append(.heading(h.0, h.1))
+                continue
+            }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                if !para.isEmpty || !numbers.isEmpty || !quote.isEmpty { flush() }
+                bullets.append(String(trimmed.dropFirst(2)))
+                continue
+            }
+            if let item = numberedItem(trimmed) {
+                if !bullets.isEmpty || !para.isEmpty || !quote.isEmpty { flush() }
+                numbers.append(item)
+                continue
+            }
+            if trimmed.hasPrefix(">") {
+                if !bullets.isEmpty || !para.isEmpty || !numbers.isEmpty { flush() }
+                quote.append(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+                continue
+            }
+            if !bullets.isEmpty || !numbers.isEmpty || !quote.isEmpty { flush() }
+            para.append(line)
+        }
+
+        if codeFence != nil {
+            blocks.append(.code(codeLang, codeLines.joined(separator: "\n")))
+        }
+        flush()
+        return blocks
+    }
+
+    private static func heading(_ s: String) -> (Int, String)? {
+        for level in (1...6).reversed() {
+            let prefix = String(repeating: "#", count: level) + " "
+            if s.hasPrefix(prefix) {
+                return (level, String(s.dropFirst(prefix.count)))
+            }
+        }
+        return nil
+    }
+
+    private static func numberedItem(_ s: String) -> String? {
+        guard let dot = s.firstIndex(of: "."), dot > s.startIndex,
+              s[s.startIndex..<dot].allSatisfy(\.isNumber),
+              s.index(after: dot) < s.endIndex,
+              s[s.index(after: dot)] == " " else {
+            return nil
+        }
+        return String(s[s.index(dot, offsetBy: 2)...])
+    }
+
+    private static func splitRow(_ line: String) -> [String] {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("|") { t.removeFirst() }
+        if t.hasSuffix("|") && !t.hasSuffix("\\|") { t.removeLast() }
+        return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func isSeparator(_ line: String) -> Bool {
+        line.contains("-") && line.allSatisfy { "|-: ".contains($0) }
+    }
+
+    private static func alignment(_ cell: String) -> ClaudeTableAlign {
+        let left = cell.hasPrefix(":")
+        let right = cell.hasSuffix(":")
+        if left && right { return .center }
+        if right { return .trailing }
+        return .leading
+    }
+}
+
+private enum ClaudeCodeHighlighter {
+    private static let plain = ClaudePalette.adaptive(0x252421, 0xE8E3DA)
+    private static let keyword = ClaudePalette.adaptive(0x70358B, 0xC9A0DC)
+    private static let string = ClaudePalette.adaptive(0x416724, 0xABCB8F)
+    private static let comment = ClaudePalette.adaptive(0x635D53, 0x8C867C)
+    private static let number = ClaudePalette.adaptive(0x8A4B21, 0xE8A86E)
+    private static let type = ClaudePalette.adaptive(0x1C6071, 0x80C2D6)
+
+    private static let hashLangs: Set<String> = [
+        "python", "py", "ruby", "rb", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "dockerfile"
+    ]
+
+    private static let keywords: Set<String> = [
+        "let", "var", "func", "def", "class", "struct", "enum", "protocol", "extension", "return",
+        "if", "else", "elif", "for", "while", "in", "switch", "case", "default", "break", "continue",
+        "import", "from", "export", "as", "try", "catch", "throw", "throws", "async", "await", "guard",
+        "self", "Self", "nil", "null", "None", "true", "false", "True", "False", "public", "private",
+        "internal", "static", "final", "override", "const", "fn", "pub", "impl", "actor", "some", "any"
+    ]
+
+    private final class HighlightBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let highlightCache: NSCache<NSString, HighlightBox> = {
+        let c = NSCache<NSString, HighlightBox>()
+        c.countLimit = 200
+        return c
+    }()
+
+    static func highlightCached(_ code: String, language: String) -> AttributedString {
+        let key = "\(language.lowercased())\u{0}\(code)" as NSString
+        if let hit = highlightCache.object(forKey: key) {
+            return hit.value
+        }
+        let built = highlight(code, language: language)
+        highlightCache.setObject(HighlightBox(built), forKey: key)
+        return built
+    }
+
+    static func highlight(_ code: String, language: String) -> AttributedString {
+        let lang = language.lowercased()
+        let usesHash = hashLangs.contains(lang)
+        let chars = Array(code)
+        let count = chars.count
+        var out = AttributedString()
+        var i = 0
+
+        func emit(_ from: Int, _ to: Int, _ color: Color) {
+            guard to > from else { return }
+            var piece = AttributedString(String(chars[from..<to]))
+            piece.foregroundColor = color
+            out.append(piece)
+        }
+
+        func endOfLine(_ k: Int) -> Int {
+            var e = k
+            while e < count && chars[e] != "\n" { e += 1 }
+            return e
+        }
+
+        while i < count {
+            let c = chars[i]
+
+            if usesHash && c == "#" {
+                let end = endOfLine(i)
+                emit(i, end, comment)
+                i = end
+                continue
+            }
+            if !usesHash && c == "/" && i + 1 < count && chars[i + 1] == "/" {
+                let end = endOfLine(i)
+                emit(i, end, comment)
+                i = end
+                continue
+            }
+            if !usesHash && c == "/" && i + 1 < count && chars[i + 1] == "*" {
+                var end = i + 2
+                while end + 1 < count && !(chars[end] == "*" && chars[end + 1] == "/") {
+                    end += 1
+                }
+                end = min(count, end + 2)
+                emit(i, end, comment)
+                i = end
+                continue
+            }
+            if c == "\"" || c == "'" {
+                let quote = c
+                var end = i + 1
+                while end < count {
+                    if chars[end] == "\\" && end + 1 < count {
+                        end += 2
+                        continue
+                    }
+                    if chars[end] == quote || chars[end] == "\n" {
+                        end += 1
+                        break
+                    }
+                    end += 1
+                }
+                emit(i, end, string)
+                i = end
+                continue
+            }
+            if c.isNumber && (i == 0 || !chars[i - 1].isLetter) {
+                var end = i + 1
+                while end < count && (chars[end].isNumber || chars[end] == "." || chars[end] == "_") {
+                    end += 1
+                }
+                emit(i, end, number)
+                i = end
+                continue
+            }
+            if c.isLetter || c == "_" || c == "@" {
+                var end = i + 1
+                while end < count && (chars[end].isLetter || chars[end].isNumber || chars[end] == "_") {
+                    end += 1
+                }
+                let word = String(chars[i..<end])
+                if keywords.contains(word) || word.hasPrefix("@") {
+                    emit(i, end, keyword)
+                } else if let first = word.first, first.isUppercase {
+                    emit(i, end, type)
+                } else {
+                    emit(i, end, plain)
+                }
+                i = end
+                continue
+            }
+            var end = i + 1
+            while end < count && !chars[end].isLetter && !chars[end].isNumber
+                    && chars[end] != "_" && chars[end] != "@" && chars[end] != "\""
+                    && chars[end] != "'" && chars[end] != "/" && !(usesHash && chars[end] == "#") {
+                end += 1
+            }
+            emit(i, end, plain)
+            i = end
+        }
+        return out
+    }
+}

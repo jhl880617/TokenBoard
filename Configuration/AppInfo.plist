@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在局域网或 Tailscale 内网直接连接 Mac 上的 TokenBoard 后台守护进程。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>在对话中拍照上传图片，以及在 Code 模式扫描电脑配对二维码时需要使用相机。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>$(TOKENBOARD_BUNDLE_ID).pair</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>tokenboard</string>
+			</array>
+		</dict>
+	</array>
+	<key>TokenBoardSharedKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(TOKENBOARD_BUNDLE_ID).shared</string>
+	<key>UILaunchStoryboardName</key>
+	<string>TokenBoardLaunch</string>
+</dict>
+</plist>

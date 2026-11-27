@@ -1,0 +1,592 @@
+import Foundation
+import Observation
+
+// The native app owns presentation. A future authenticated Mac API can replace
+// this repository without teaching the phone how to scan desktop session files.
+protocol SnapshotRepository: Sendable {
+    func fetchSnapshot() async throws -> DashboardSnapshot
+    func cachedSnapshot() async -> DashboardSnapshot?
+    func cacheWarning() async -> String?
+}
+
+extension SnapshotRepository {
+    func cachedSnapshot() async -> DashboardSnapshot? { nil }
+    func cacheWarning() async -> String? { nil }
+}
+
+enum ConnectionError: Error {
+    case invalid, keychain, unauthorized, forbidden, server(Int), badResponse, invalidData
+}
+
+enum SnapshotRequest {
+    static func load(
+        perform: () async throws -> (Data, URLResponse),
+        waitBeforeRetry: () async throws -> Void = { try await Task.sleep(for: .milliseconds(800)) }
+    ) async throws -> Data {
+        for attempt in 0...1 {
+            do {
+                let (data, response) = try await perform()
+                guard let http = response as? HTTPURLResponse else { throw ConnectionError.badResponse }
+                switch http.statusCode {
+                case 200: break
+                case 401: throw ConnectionError.unauthorized
+                case 403: throw ConnectionError.forbidden
+                default: throw ConnectionError.server(http.statusCode)
+                }
+                guard data.count <= 8_000_000 else { throw ConnectionError.invalidData }
+                return data
+            } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                guard attempt == 0 && shouldRetry(error) else { throw error }
+                try await waitBeforeRetry()
+            }
+        }
+        throw ConnectionError.badResponse
+    }
+
+    private static func shouldRetry(_ error: Error) -> Bool {
+        if case ConnectionError.server(let status) = error { return (500...599).contains(status) }
+        guard let error = error as? URLError else { return false }
+        return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                .dnsLookupFailed, .notConnectedToInternet].contains(error.code)
+    }
+
+    static func description(for error: Error) -> String {
+        switch error {
+        case ConnectionError.invalid: return "连接地址无效，请检查数据连接。"
+        case ConnectionError.keychain: return "无法读取访问密钥，请检查数据连接。"
+        case ConnectionError.unauthorized: return "认证失败，请检查访问密钥。"
+        case ConnectionError.forbidden: return "服务拒绝访问（403），请检查网络或入口规则。"
+        case ConnectionError.server(let status): return "服务暂时无法响应（\(status)）。"
+        case ConnectionError.badResponse: return "服务返回的响应无效。"
+        case ConnectionError.invalidData, is DecodingError: return "服务返回的数据无法解析。"
+        case let error as URLError where error.code == .timedOut: return "连接超时，请检查网络。"
+        case is URLError: return "无法连接服务，请检查网络。"
+        default: return "刷新失败，请稍后重试。"
+        }
+    }
+}
+
+enum SnapshotCache {
+    static func persist(file: () throws -> Void, shared: () throws -> Void) -> String? {
+        var warnings: [String] = []
+        do { try file() } catch { warnings.append("离线缓存保存失败") }
+        do { try shared() } catch { warnings.append("小组件共享缓存保存失败") }
+        return warnings.isEmpty ? nil : "数据已更新，但" + warnings.joined(separator: "、") + "。"
+    }
+}
+
+enum UsageSourcePolicy {
+    static func isVisible(_ id: String) -> Bool {
+        let normalized = id.lowercased().filter { $0.isLetter || $0.isNumber }
+        return normalized != "ciyuan" && normalized != "commandcode"
+    }
+}
+
+struct UsageMatchKey: Codable, Hashable, Sendable {
+    let normalizedHost: String
+    let keyHashPrefix: String
+}
+
+struct DashboardSnapshot: Codable, Sendable {
+    let generatedAt: Date
+    let isDemo: Bool
+    let accounts: [ProviderAccount]
+    let balances: [BalanceAccount]
+    let usage: [UsageSummary]
+    var dailyActivity: DailyActivity? = nil
+    var isStale: Bool? = nil
+    var kiroUsage: [KiroUsage]? = nil
+    var matchKeys: [UsageMatchKey]? = nil
+
+    func usageSummary(for period: UsagePeriod, providerID: String? = nil) -> UsageSummary? {
+        guard let summary = usage.first(where: { $0.period == period }) else { return nil }
+        let models = summary.models.filter {
+            UsageSourcePolicy.isVisible($0.providerID) && ($0.tokenCount > 0 || $0.requestCount > 0) && (providerID == nil || $0.providerID == providerID)
+        }
+        let previous = summary.previousByProvider.map { values in
+            values.reduce(0) { total, entry in
+                total + (UsageSourcePolicy.isVisible(entry.key) && (providerID == nil || entry.key == providerID) ? entry.value : 0)
+            }
+        }
+        return UsageSummary(period: period, models: models, previousTokenCount: previous)
+    }
+
+    var availableUsageProviders: [(id: String, name: String)] {
+        var names: [String: String] = [:]
+        for model in usage.flatMap(\.models) where UsageSourcePolicy.isVisible(model.providerID) && (model.tokenCount > 0 || model.requestCount > 0) {
+            names[model.providerID] = model.source
+        }
+        for account in accounts where names[account.id] != nil { names[account.id] = account.displayName }
+        for account in balances where names[account.id] != nil { names[account.id] = account.name }
+        return names.map { (id: $0.key, name: $0.value) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+struct KiroUsage: Codable, Sendable {
+    let period: UsagePeriod
+    let credits: Double
+    let requests: Int
+    let turns: Int
+    let models: [KiroModelUsage]
+}
+
+struct KiroModelUsage: Codable, Sendable {
+    let name: String
+    let credits: Double
+    let requests: Int
+}
+
+struct DailyModel: Identifiable, Codable, Sendable {
+    let id: String
+    let name: String
+    let providerID: String
+    let source: String
+    let tokenCount: Int
+    let requestCount: Int
+    let estimatedCostUSD: Double?
+}
+
+struct ActivityDay: Identifiable, Codable, Sendable {
+    let date: String
+    let models: [DailyModel]
+    var id: String { date }
+    func matching(_ providerID: String?) -> [DailyModel] {
+        models.filter { UsageSourcePolicy.isVisible($0.providerID) && (providerID == nil || $0.providerID == providerID) }
+    }
+}
+
+struct DailyActivity: Codable, Sendable {
+    let startDate: String
+    let endDate: String
+    let days: [ActivityDay]
+
+    struct Month: Identifiable {
+        let id: String
+        let tokenCount: Int
+        let hasRecords: Bool
+        let isPartial: Bool
+    }
+
+    func months(providerID: String?) -> [Month] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        func parse(_ value: String) -> Date? {
+            let parts = value.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        }
+        guard let start = parse(startDate), let end = parse(endDate), start <= end,
+              var month = calendar.dateInterval(of: .month, for: start)?.start else { return [] }
+        var result: [Month] = []
+        while month <= end {
+            let parts = calendar.dateComponents([.year, .month], from: month)
+            let id = String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+            let models = days.filter { $0.date >= startDate && $0.date <= endDate && $0.date.hasPrefix(id + "-") }
+                .flatMap { $0.matching(providerID) }
+            result.append(Month(id: id, tokenCount: models.reduce(0) { $0 + $1.tokenCount },
+                                hasRecords: !models.isEmpty, isPartial: month < start))
+            guard let next = calendar.date(byAdding: .month, value: 1, to: month), next > month else { break }
+            month = next
+        }
+        return result.reversed()
+    }
+}
+
+struct QuotaWindow: Identifiable, Codable, Sendable {
+    let id: String
+    let title: String
+    let remaining: Double
+    let resetDescription: String
+    var resetAt: Date? = nil
+    var kind: String? = nil
+
+    func resetText(at now: Date) -> String {
+        guard let resetAt else { return resetDescription }
+        let seconds = Int(resetAt.timeIntervalSince(now))
+        guard seconds > 0 else { return "正在重置" }
+        let minutes = max(1, (seconds + 59) / 60)
+        let days = minutes / 1440, hours = (minutes % 1440) / 60, mins = minutes % 60
+        if days > 0 { return "\(days) 天 \(hours) 小时后重置" }
+        if hours > 0 { return "\(hours) 小时 \(mins) 分后重置" }
+        return "\(mins) 分后重置"
+    }
+}
+
+struct ProviderAccount: Identifiable, Codable, Sendable {
+    let id: String
+    let name: String
+    let plan: String
+    let symbol: String
+    let windows: [QuotaWindow]
+    var observedAt: Date? = nil
+    var resetCredits: Int? = nil
+    var creditRemaining: Double? = nil
+    var creditTotal: Double? = nil
+
+    var displayName: String { id == "museai" ? "Muse" : name }
+}
+
+extension QuotaWindow {
+    func displayTitle(for providerID: String) -> String {
+        if title.contains("·") { return title }
+        if providerID.lowercased() == "antigravity" {
+            let lowered = id.lowercased()
+            if lowered.hasPrefix("gemini") { return "Gemini · \(title)" }
+            if lowered.hasPrefix("3p") { return "Claude & GPT · \(title)" }
+        }
+        return title
+    }
+
+    var periodTier: QuotaPeriodTier? {
+        if let kind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !kind.isEmpty {
+            if kind == "five_hour" || kind == "fivehour" || kind == "5h" || kind == "five-hour" || kind == "session" { return .fiveHour }
+            if kind == "daily" || kind == "day" { return .daily }
+            if kind == "weekly" || kind == "week" { return .weekly }
+            if kind == "monthly" || kind == "month" { return .monthly }
+        }
+        let loweredID = id.lowercased()
+        if loweredID.contains("monthly") || loweredID.contains("month") || loweredID.contains("30d") {
+            return .monthly
+        }
+        if loweredID.contains("weekly") || loweredID.contains("week") || loweredID.contains("7d") {
+            return .weekly
+        }
+        if loweredID.contains("daily") || loweredID.contains("day") || loweredID.contains("today") {
+            return .daily
+        }
+        if loweredID.contains("5h") || loweredID.contains("five") || loweredID.contains("session") {
+            return .fiveHour
+        }
+        let loweredTitle = title.lowercased()
+        if loweredTitle.contains("本月") || loweredTitle.contains("每月") || loweredTitle.contains("月") {
+            return .monthly
+        }
+        if loweredTitle.contains("本周") || loweredTitle.contains("每周") || loweredTitle.contains("周") {
+            return .weekly
+        }
+        if loweredTitle.contains("今日") || loweredTitle.contains("每日") || loweredTitle.contains("日") {
+            return .daily
+        }
+        if loweredTitle.contains("5 小时") || loweredTitle.contains("5小时") || loweredTitle.contains("当前会话") {
+            return .fiveHour
+        }
+        return nil
+    }
+
+    func quotaTrackKey(for providerID: String) -> String {
+        if providerID.lowercased() == "antigravity" {
+            let loweredID = id.lowercased()
+            if loweredID.hasPrefix("gemini") { return "gemini" }
+            if loweredID.hasPrefix("3p") { return "3p" }
+            let displayed = displayTitle(for: providerID)
+            if let range = displayed.range(of: "·") {
+                return displayed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        }
+        if let range = title.range(of: "·") {
+            return title[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return "default"
+    }
+
+    var isExhaustedForDisplay: Bool {
+        guard remaining.isFinite, (0...1).contains(remaining) else { return false }
+        return (QuotaDisplay.percentage(remaining: remaining, showUsed: true) ?? 0) >= 100
+    }
+}
+
+enum QuotaPeriodTier: Int, Comparable, Sendable {
+    case fiveHour = 1
+    case daily = 2
+    case weekly = 3
+    case monthly = 4
+
+    static func < (lhs: QuotaPeriodTier, rhs: QuotaPeriodTier) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+extension ProviderAccount {
+    /// 同轨道内若周额度/月额度已用尽（展示为 100%），则隐藏同轨道内更短周期的额度行；多轨道互不影响。
+    var visibleWindows: [QuotaWindow] {
+        var highestExhaustedByTrack: [String: QuotaPeriodTier] = [:]
+        for window in windows {
+            guard window.isExhaustedForDisplay,
+                  let tier = window.periodTier,
+                  tier >= .weekly else {
+                continue
+            }
+            let track = window.quotaTrackKey(for: id)
+            if let existing = highestExhaustedByTrack[track] {
+                if tier > existing { highestExhaustedByTrack[track] = tier }
+            } else {
+                highestExhaustedByTrack[track] = tier
+            }
+        }
+        guard !highestExhaustedByTrack.isEmpty else { return windows }
+        return windows.filter { window in
+            let track = window.quotaTrackKey(for: id)
+            guard let highestExhausted = highestExhaustedByTrack[track],
+                  let tier = window.periodTier else {
+                return true
+            }
+            return tier >= highestExhausted
+        }
+    }
+}
+
+struct BalanceAccount: Identifiable, Codable, Sendable {
+    let id: String
+    let name: String
+    let symbol: String
+    let value: String
+    let unit: String
+    let caption: String
+    let remainingAmount: Double?
+    let totalAmount: Double?
+    var usedCaption: String? = nil
+    var plan: String? = nil
+    var observedAt: Date? = nil
+    var expiresAt: Date? = nil
+    var currencySymbol: String? = nil
+
+    var resolvedCurrencySymbol: String? {
+        if let currencySymbol, !currencySymbol.isEmpty { return currencySymbol }
+        switch unit.uppercased() {
+        case "USD": return "$"
+        case "CNY", "RMB": return "¥"
+        case "EUR": return "€"
+        case "GBP": return "£"
+        default: return nil
+        }
+    }
+
+    var formattedValue: String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "—" else { return value }
+        guard let sym = resolvedCurrencySymbol else { return value }
+        if trimmed.hasPrefix(sym) || trimmed.hasPrefix("￥") { return value }
+        return "\(sym)\(trimmed)"
+    }
+
+    var remainingFraction: Double? {
+        guard let remainingAmount, let totalAmount,
+              remainingAmount.isFinite, totalAmount.isFinite,
+              totalAmount > 0, remainingAmount >= 0, remainingAmount <= totalAmount else { return nil }
+        return remainingAmount / totalAmount
+    }
+
+}
+
+enum QuotaDisplay {
+    static func fraction(remaining: Double, showUsed: Bool) -> Double? {
+        guard remaining.isFinite, (0...1).contains(remaining) else { return nil }
+        return showUsed ? 1 - remaining : remaining
+    }
+
+    static func percentage(remaining: Double, showUsed: Bool) -> Int? {
+        fraction(remaining: remaining, showUsed: showUsed).map { Int(($0 * 100).rounded()) }
+    }
+}
+
+enum QuotaLevel: Equatable {
+    case normal, caution, warning, exhausted
+    static func forRemaining(_ remaining: Double) -> QuotaLevel? {
+        guard remaining.isFinite, (0...1).contains(remaining) else { return nil }
+        let used = 1 - remaining
+        if used >= 1 { return .exhausted }
+        if used >= 0.75 { return .warning }
+        if used >= 0.5 { return .caution }
+        return .normal
+    }
+}
+
+enum UsagePeriod: String, CaseIterable, Identifiable, Codable, Sendable {
+    case today = "今日", week = "本周", month = "本月"
+    var id: String { rawValue }
+}
+
+struct ModelUsage: Identifiable, Codable, Sendable {
+    let id: String
+    let name: String
+    let providerID: String
+    let source: String
+    let tokenCount: Int
+    let estimatedCostUSD: Double?
+    let requestCount: Int
+    let bucketTokens: [Int]
+    var inputTokens: Int? = nil
+    var outputTokens: Int? = nil
+    var cacheReadTokens: Int? = nil
+    var cacheWriteTokens: Int? = nil
+    var reasoningTokens: Int? = nil
+    var previousTokenCount: Int? = nil
+    var estimatedPoints: Double? = nil
+
+    var tokens: String { UsageFormat.tokens(tokenCount) }
+    var cost: String { estimatedCostUSD.map(UsageFormat.currency) ?? "价格待填写" }
+}
+
+struct UsageSummary: Codable, Sendable {
+    let period: UsagePeriod
+    let models: [ModelUsage]
+    var previousTokenCount: Int? = nil
+    var previousByProvider: [String: Int]? = nil
+
+    var tokenCount: Int { models.reduce(0) { $0 + $1.tokenCount } }
+    var requestCount: Int { models.reduce(0) { $0 + $1.requestCount } }
+    var tokens: String { UsageFormat.tokens(tokenCount) }
+    var estimatedCost: Double? {
+        let known = models.compactMap(\.estimatedCostUSD)
+        return known.isEmpty ? nil : known.reduce(0, +)
+    }
+    var cost: String {
+        estimatedCost.map(UsageFormat.currency) ?? "价格待填写"
+    }
+    var hasUnpricedModels: Bool { models.contains { $0.estimatedCostUSD == nil } }
+    var requests: String { requestCount.formatted(.number.grouping(.automatic)) }
+    var hasWorkBuddyModels: Bool { models.contains { $0.providerID == "workbuddy" } }
+    var estimatedPoints: Double? {
+        let buddy = models.filter { $0.providerID == "workbuddy" }
+        guard !buddy.isEmpty, buddy.allSatisfy({ $0.estimatedPoints != nil }) else { return nil }
+        return buddy.compactMap(\.estimatedPoints).reduce(0, +)
+    }
+
+    var bucketTotals: [Int] {
+        let count = models.map(\.bucketTokens.count).max() ?? 0
+        return (0..<count).map { index in
+            models.reduce(0) { sum, model in
+                sum + (index < model.bucketTokens.count ? model.bucketTokens[index] : 0)
+            }
+        }
+    }
+
+    var bars: [Double] {
+        let values = bucketTotals
+        guard let highest = values.max(), highest > 0 else { return values.map { _ in 0 } }
+        return values.map { Double($0) / Double(highest) }
+    }
+
+    func share(for model: ModelUsage) -> Double {
+        tokenCount > 0 ? Double(model.tokenCount) / Double(tokenCount) : 0
+    }
+}
+
+enum UsageFormat {
+    static func amount(_ value: Double) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: value)) ?? "—"
+    }
+
+    static func tokens(_ count: Int) -> String {
+        if count >= 1_000_000 { return compact(Double(count) / 1_000_000) + "M" }
+        if count >= 1_000 { return compact(Double(count) / 1_000) + "K" }
+        return String(count)
+    }
+
+    static func currency(_ amount: Double) -> String {
+        String(format: "$%.2f", locale: Locale(identifier: "en_US_POSIX"), amount)
+    }
+
+    static func currency(_ amount: Double, code: String, usdToCNY: Double) -> String {
+        guard code == "CNY" else { return currency(amount) }
+        guard usdToCNY.isFinite && usdToCNY > 0 else { return "汇率暂缺" }
+        return String(format: "¥%.2f", locale: Locale(identifier: "en_US_POSIX"), amount * usdToCNY)
+    }
+
+    private static func compact(_ value: Double) -> String {
+        var result = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+        while result.last == "0" { result.removeLast() }
+        if result.last == "." { result.removeLast() }
+        return result
+    }
+}
+
+@MainActor @Observable
+final class DashboardStore {
+    private let repository: any SnapshotRepository
+    private var remoteSnapshot: DashboardSnapshot?
+    var hasRemoteSnapshot: Bool { remoteSnapshot != nil }
+    var snapshot: DashboardSnapshot? {
+        #if WIDGET_EXTENSION || TOKENBOARD_SNAPSHOT_CHECKS
+        return remoteSnapshot
+        #else
+        return DirectChatUsageStore.shared.merge(with: remoteSnapshot, includeLocal: DirectChatSettings.isConfigured)
+        #endif
+    }
+
+    #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+    var usesGatewayRepository: Bool { repository is RemoteSnapshotRepository }
+
+    var directBalance: BalanceAccount? {
+        guard DirectChatSettings.isConfigured else { return nil }
+        return DirectChatUsageStore.shared.balanceCard(config: DirectChatSettings.currentConfig, remote: remoteSnapshot)
+    }
+    #endif
+    private(set) var isLoading = false
+    private(set) var errorMessage: String?
+    private(set) var cacheWarningMessage: String?
+
+    /// 每次下拉刷新结束加一，界面据此给出成功或失败的触感反馈；自动刷新不计入。
+    private(set) var manualRefreshCount = 0
+
+    init(repository: any SnapshotRepository) { self.repository = repository }
+
+    func refresh() async {
+        await load()
+        manualRefreshCount += 1
+    }
+
+    func reloadNow() async {
+        while isLoading {
+            try? await Task.sleep(for: .milliseconds(80))
+        }
+        await load()
+    }
+
+    func load() async {
+        guard !isLoading else { return }
+        isLoading = true
+        defer { isLoading = false }
+        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        if usesGatewayRepository, !ConnectionSettings.configured {
+            try? ConnectionSettings.importProvisionIfPresent()
+        }
+        if usesGatewayRepository, !ConnectionSettings.configured {
+            remoteSnapshot = nil
+            errorMessage = nil
+            cacheWarningMessage = nil
+            if DirectChatSettings.isConfigured {
+                await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: nil)
+            }
+            return
+        }
+        #endif
+        if remoteSnapshot == nil {
+            remoteSnapshot = await repository.cachedSnapshot()
+            if snapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
+        }
+        do {
+            remoteSnapshot = try await repository.fetchSnapshot()
+            errorMessage = snapshot?.isStale == true ? "后台暂时无法刷新，仍显示上次快照。" : nil
+            cacheWarningMessage = await repository.cacheWarning()
+        } catch is CancellationError {
+            // Keep the last rendered snapshot when a view task is cancelled.
+        } catch {
+            if remoteSnapshot == nil { remoteSnapshot = await repository.cachedSnapshot() }
+            let reason = SnapshotRequest.description(for: error)
+            errorMessage = remoteSnapshot == nil ? reason : reason + "仍显示上次快照。"
+        }
+        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        if DirectChatSettings.isConfigured {
+            await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: remoteSnapshot)
+        }
+        #endif
+    }
+}

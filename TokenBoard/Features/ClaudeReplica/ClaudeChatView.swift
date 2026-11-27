@@ -1,0 +1,1349 @@
+import SwiftUI
+import UIKit
+
+enum ClaudeChatTypography {
+    static let bodySize: CGFloat = 17
+}
+
+private struct IdentifiedURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 主对话页：包含顶部导航栏、正常/无痕空状态 Hero、实时流式对话流与自适应底部输入框。
+struct ClaudeChatView: View {
+    @Bindable var store: ClaudeChatStore
+    @FocusState.Binding var isComposerFocused: Bool
+    let topInset: CGFloat
+    var onOpenSidebar: () -> Void
+    var onGoBack: () -> Void
+    var usesSharedConversationControls = false
+    @Environment(\.claudeSplashVisible) private var splashVisible
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var statusBarBlurOpacity = 0.0
+    @State private var transcriptPosition = ScrollPosition()
+    @State private var followsLatest = true
+    @State private var isReadingWithGesture = false
+    @State private var awayFromBottom = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var responseDetails: ClaudeResponseDetailsRoute?
+    @State private var messageSheet: ClaudeMessageSheet?
+    @State private var showsThinkingSheet = false
+    @State private var editingMessage: ClaudeChatMessage?
+    @State private var editDraft = ""
+    @State private var submittedEdit: (id: String, message: ClaudeChatMessage, text: String)?
+    @AppStorage(ClaudeLinkOpenMode.preferenceKey) private var linkOpenModeRaw = ClaudeLinkOpenMode.defaultBrowser.rawValue
+    @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
+    @State private var inAppBrowserURL: IdentifiedURL?
+    @State private var showsIncognitoInfo = false
+    @State private var inputFrame: CGRect = .zero
+    @State private var footerTop: CGFloat = 0
+    @State private var outgoing: ClaudeOutgoingBubble?
+    @State private var outgoingTarget: CGRect?
+    @State private var outgoingInFlight = false
+    @State private var isPreparingToSend = false
+    @State private var greetingText = ClaudeChatView.nextGreeting()
+    private let toolbarHeight: CGFloat = 48
+    private let toolbarTopPadding: CGFloat = -2
+    private let toolbarBottomPadding: CGFloat = 8
+
+    private static func nextGreeting(excluding previous: String? = nil) -> String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let choices: [String] = switch hour {
+        case 5..<12: ["早上好", "新的一天开始了", "今天想做点什么"]
+        case 12..<18: ["下午好", "又开工了", "下午过得怎么样", "见到你真好"]
+        default: ["晚上好", "今天过得怎么样", "见到你真好"]
+        }
+        return choices.filter { $0 != previous }.randomElement() ?? "你好"
+    }
+
+    private var lastAssistantId: String? {
+        store.messages.last(where: { $0.role == .assistant })?.id
+    }
+
+    var body: some View {
+        chatContent
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                footer
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.frame(in: .named("claude-chat")).minY
+                    } action: { y in
+                        footerTop = y
+                    }
+            }
+        .coordinateSpace(name: "claude-chat")
+        .overlay {
+            if editingMessage == nil && awayFromBottom && !followsLatest && footerTop > 31 {
+                GeometryReader { geometry in
+                    jumpToLatestButton.position(x: geometry.size.width / 2, y: footerTop - 31)
+                }
+            }
+        }
+        .overlay(alignment: .topLeading) { outgoingBubble }
+        .task(id: outgoing?.id) {
+            guard let id = outgoing?.id else { return }
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { finishOutgoingBubble(id) }
+        }
+        .animation(.snappy(duration: 0.2), value: store.errorBanner)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && store.messages.isEmpty {
+                greetingText = Self.nextGreeting(excluding: greetingText)
+            }
+        }
+        .onChange(of: store.welcomeVisit) { _, _ in
+            greetingText = Self.nextGreeting(excluding: greetingText)
+            cancelEditing()
+        }
+        .onChange(of: store.isIncognito) { _, _ in cancelEditing() }
+        .onChange(of: store.failedEditID) { _, id in
+            guard let id, let submittedEdit, submittedEdit.id == id else { return }
+            self.submittedEdit = nil
+            edit(submittedEdit.message)
+            editDraft = submittedEdit.text
+        }
+        .sheet(item: $responseDetails) { route in
+            ClaudeResponseDetailsSheet(store: store, route: route)
+                .presentationDetents(route.kind.detents)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(38)
+                .presentationBackground(ClaudePalette.canvas)
+        }
+        .sheet(item: $inAppBrowserURL) { target in
+            ClaudeSafariView(url: target.url)
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showsIncognitoInfo) {
+            ClaudeIncognitoInfoSheet()
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if linkOpenModeRaw == ClaudeLinkOpenMode.inAppBrowser.rawValue,
+               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                inAppBrowserURL = IdentifiedURL(url: url)
+                return .handled
+            }
+            return .systemAction
+        })
+        .sheet(isPresented: $showsThinkingSheet) {
+            ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
+                .presentationDetents([.height(385)])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(38)
+                .presentationBackground(ClaudePalette.canvas)
+        }
+        .sheet(item: $messageSheet) { sheet in
+            switch sheet {
+            case .share(let message):
+                ClaudeMessageShare(text: message.content)
+            case .selection(let message):
+                NavigationStack {
+                    ClaudeSelectableMessage(text: message.content)
+                        .background(ClaudePalette.canvas)
+                        .navigationTitle("选择文本")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { messageSheet = nil }
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private var chatContent: some View {
+        Group {
+            if store.messages.isEmpty {
+                VStack(spacing: 0) {
+                    topBar
+                    Group {
+                        if store.isLoadingMessages {
+                            ClaudeDelayedSkeleton { ClaudeTranscriptSkeleton() }
+                        } else if let error = store.messageLoadError {
+                            VStack(spacing: 14) {
+                                Text("无法载入对话")
+                                    .font(BoardFont.sans(17, weight: .semibold))
+                                Text(error)
+                                    .font(BoardFont.sans(13))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                Button("重新加载") { store.retryLoadingConversation() }
+                                    .buttonStyle(.bordered)
+                            }
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        } else if store.activeSessionId != nil {
+                            Text("这条对话还没有消息")
+                                .font(BoardFont.sans(15))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        } else {
+                            emptyHero
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { isComposerFocused = false }
+                }
+            } else {
+                transcriptScroll
+                    .overlay(alignment: .top) {
+                        statusBarBlur
+                    }
+                    .padding(.top, -topInset)
+                    .overlay(alignment: .top) {
+                        topBar
+                    }
+            }
+        }
+    }
+
+    private var footer: some View {
+        @Bindable var store = store
+        return VStack(spacing: 0) {
+            if let errorBanner = store.errorBanner {
+                errorBannerView(errorBanner)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            ClaudeComposerView(
+                draft: editingMessage == nil ? $store.draft : $editDraft,
+                isStreaming: store.isStreaming,
+                allowsSending: store.canSubmit,
+                forceExpanded: debugForceExpanded,
+                modelLabel: store.modelDisplayName,
+                thinkingLabel: store.thinkingEffort.title,
+                contextTokens: store.latestContextTokens,
+                contextWindow: store.latestContextWindow,
+                isFocused: $isComposerFocused,
+                onCancelEdit: editingMessage == nil ? nil : { dismissEditor() },
+                onInputFrameChange: { inputFrame = $0 },
+                onSelectThinking: {
+                    ClaudeHaptics.impact()
+                    showsThinkingSheet = true
+                },
+                onSend: send,
+                onStop: {
+                    ClaudeHaptics.impact()
+                    store.stopStreaming()
+                }
+            )
+        }
+    }
+
+    private func edit(_ message: ClaudeChatMessage) {
+        followsLatest = true
+        editDraft = message.content
+        editingMessage = message
+        isComposerFocused = true
+    }
+
+    private func cancelEditing() {
+        editingMessage = nil
+        editDraft = ""
+    }
+
+    private func dismissEditor() {
+        cancelEditing()
+        isComposerFocused = false
+        followsLatest = false
+    }
+
+    private func send() {
+        guard !isPreparingToSend, !store.isStreaming, store.canSubmit else { return }
+        let source = inputFrame
+        guard isComposerFocused else {
+            send(from: source)
+            return
+        }
+
+        // UIKit commits marked keyboard text as the editor resigns first responder.
+        isPreparingToSend = true
+        let conversation = store.conversationVisit
+        let welcome = store.welcomeVisit
+        let incognito = store.isIncognito
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        isComposerFocused = false
+        DispatchQueue.main.async {
+            isPreparingToSend = false
+            guard store.conversationVisit == conversation, store.welcomeVisit == welcome,
+                  store.isIncognito == incognito, store.mode == .chat else { return }
+            send(from: source)
+        }
+    }
+
+    private func send(from source: CGRect) {
+        let id = UUID().uuidString
+        let text = (editingMessage == nil ? store.draft : editDraft)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !store.isStreaming, store.canSubmit else { return }
+        followsLatest = true
+        isReadingWithGesture = false
+        if !reduceMotion && !source.isEmpty {
+            outgoingTarget = nil
+            outgoingInFlight = false
+            outgoing = ClaudeOutgoingBubble(id: id, text: text, source: source)
+        }
+        guard store.sendMessage(id: id, edit: editingMessage.map { ($0, text) }) else {
+            finishOutgoingBubble(id)
+            return
+        }
+        submittedEdit = store.isIncognito ? nil : editingMessage.map { (id, $0, text) }
+        cancelEditing()
+        isComposerFocused = false
+    }
+
+    @ViewBuilder private var outgoingBubble: some View {
+        if let outgoing {
+            let source = outgoing.source.insetBy(dx: -ClaudeUserBubble.horizontalInset, dy: -ClaudeUserBubble.verticalInset)
+            let frame = outgoingInFlight ? (outgoingTarget ?? source) : source
+            ClaudeUserBubble(text: outgoing.text, backgroundOpacity: outgoingInFlight ? 1 : 0)
+                .frame(width: frame.width, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .offset(x: frame.minX, y: frame.minY)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .task(id: outgoingTarget == nil ? nil : outgoing.id) {
+                    guard outgoingTarget != nil else { return }
+                    try? await Task.sleep(for: .milliseconds(16))
+                    guard !Task.isCancelled, self.outgoing?.id == outgoing.id, outgoingTarget != nil else { return }
+                    withAnimation(.smooth(duration: 0.32), completionCriteria: .removed) {
+                        outgoingInFlight = true
+                    } completion: {
+                        finishOutgoingBubble(outgoing.id)
+                    }
+                }
+        }
+    }
+
+    private func finishOutgoingBubble(_ id: String) {
+        guard outgoing?.id == id else { return }
+        outgoing = nil
+        outgoingTarget = nil
+        outgoingInFlight = false
+    }
+
+    private var debugForceExpanded: Bool {
+        #if DEBUG
+        return store.forceExpandedComposerForDebug
+        #else
+        return false
+        #endif
+    }
+
+    // MARK: - Top Bar
+
+    private var topBar: some View {
+        let hasBack = store.returnPage != nil
+        return ClaudeFloatingHeaderBar(
+            leading: hasBack
+                ? .back {
+                    isComposerFocused = false
+                    onGoBack()
+                }
+                : .menu {
+                    isComposerFocused = false
+                    onOpenSidebar()
+                },
+            center: {
+                if store.isIncognito {
+                    Text("无痕模式")
+                        .font(BoardFont.sans(14, weight: .regular))
+                        .foregroundStyle(ClaudePalette.iconInk)
+                        .lineLimit(1)
+                }
+            },
+            trailing: {
+                if store.messages.isEmpty && store.activeSessionId == nil {
+                    ClaudeCircleIconButton(
+                        accessibilityLabel: store.isIncognito ? "关闭无痕模式" : "开启无痕模式"
+                    ) {
+                        ClaudeHaptics.impact()
+                        withAnimation(.snappy(duration: 0.22)) {
+                            store.toggleIncognito()
+                        }
+                    } label: {
+                        ClaudeGhostIcon(style: store.isIncognito ? .activeDisc : .outline)
+                    }
+                } else if !usesSharedConversationControls {
+                    conversationControls
+                }
+            }
+        )
+    }
+
+    private var conversationControls: some View {
+        ClaudeJoinedCapsule {
+            Button {
+                ClaudeHaptics.impact()
+                store.startNewChat(incognito: false)
+            } label: {
+                ClaudeGlyph.compose.image
+                    .foregroundStyle(ClaudePalette.composeInk)
+                    .offset(x: 1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("新建会话")
+        } trailing: {
+            Menu {
+                ClaudeSessionMenu(store: store, session: store.activeSession, sharesConversation: true)
+            } label: {
+                ClaudeGlyph.more.image
+                    .foregroundStyle(ClaudePalette.moreInk)
+                    .offset(x: 2.0 / 3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .menuOrder(.fixed)
+            .tint(ClaudePalette.ink)
+            .accessibilityLabel("更多对话操作")
+        }
+    }
+
+    private var statusBarBlur: some View {
+        Rectangle()
+            .fill(.ultraThinMaterial)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.35),
+                        .init(color: .black, location: 0.70),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .frame(height: topInset)
+            .opacity(statusBarBlurOpacity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    // MARK: - Empty Hero
+
+    private var emptyHero: some View {
+        VStack(spacing: 0) {
+            Spacer()
+
+            if store.isIncognito {
+                ClaudeGhostIcon(style: .solidHero)
+                    .frame(width: 34, height: 34)
+
+                Button {
+                    ClaudeHaptics.impact()
+                    showsIncognitoInfo = true
+                } label: {
+                    Text("无痕会话不会出现在本机历史、记忆与兜底搜索中（上游模型服务隐私规则以其条款为准）。\(Text("了解更多").underline())")
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(0)
+                        .padding(.horizontal, 30)
+                        .padding(.top, 13)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("查看无痕模式说明")
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    Image("TokenBoardLaunchMark")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 30, height: 30)
+                        .opacity(splashVisible ? 0 : 1)
+                        .anchorPreference(key: ClaudeWelcomeMarkBounds.self, value: .bounds) { $0 }
+                        .accessibilityHidden(true)
+
+                    Text(store.personalProfile.nickname.isEmpty
+                         ? greetingText : "\(greetingText)，\(store.personalProfile.nickname)")
+                        .font(BoardFont.sans(20.5))
+                        .foregroundStyle(ClaudePalette.iconInk)
+                }
+                .padding(.horizontal, 24)
+            }
+
+            Spacer()
+        }
+    }
+
+    // MARK: - Transcript
+
+    private var transcriptMessages: ArraySlice<ClaudeChatMessage> {
+        guard let editingMessage,
+              let index = store.messages.firstIndex(where: { $0.id == editingMessage.id }) else {
+            return store.messages[...]
+        }
+        return store.messages[...index]
+    }
+
+    private var transcriptScroll: some View {
+        ScrollViewReader { proxy in
+            transcriptList
+                .onChange(of: editingMessage?.id) { previous, id in
+                    if let target = id ?? previous, store.messages.contains(where: { $0.id == target }) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                }
+        }
+    }
+
+    private var transcriptList: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    ForEach(transcriptMessages) { message in
+                        ClaudeMessageRow(
+                            message: message,
+                            isLastAssistant: message.id == lastAssistantId,
+                            onRegenerate: {
+                                store.regenerateLastResponse()
+                            },
+                            onDetails: { kind in
+                                responseDetails = ClaudeResponseDetailsRoute(messageID: message.id, kind: kind)
+                            },
+                            onShare: { messageSheet = .share(message) },
+                            onSelectText: { messageSheet = .selection(message) },
+                            onEdit: store.canEdit(message) ? { edit(message) } : nil,
+                            outgoingFrame: outgoing?.id == message.id ? { frame in
+                                outgoingTarget = frame
+                            } : nil
+                        )
+                        .opacity(outgoing != nil && message.id == lastAssistantId ? 0 : 1)
+                        .id(message.id)
+                    }
+                }
+                .padding(.top, 10)
+                if editingMessage != nil {
+                    Text("编辑此消息将从此处重新开始对话。")
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, 9)
+                } else if !store.isStreaming, store.messages.last?.role == .assistant,
+                   store.messages.last?.content.isEmpty == false {
+                    Text("AI 回复可能存在误差，请自行核验。")
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 24)
+                }
+                Color.clear
+                    .frame(height: 40)
+            }
+            .padding(.horizontal, 16)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .scrollPosition($transcriptPosition)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(editingMessage == nil && autoScrollEnabled && followsLatest ? .bottom : nil, for: .sizeChanges)
+        .defaultScrollAnchor(.top, for: .alignment)
+        .onAppear {
+            followsLatest = true
+            awayFromBottom = false
+            isReadingWithGesture = false
+        }
+        .contentMargins(
+            .top, topInset + toolbarHeight + toolbarTopPadding + toolbarBottomPadding,
+            for: .scrollContent
+        )
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            let bottom = geometry.contentSize.height + geometry.contentInsets.bottom
+            return bottom - geometry.visibleRect.maxY > 40
+        } action: { _, away in
+            awayFromBottom = away
+            if isReadingWithGesture { followsLatest = !away }
+        }
+        .onScrollGeometryChange(for: Double.self) { geometry in
+            let distance = geometry.contentOffset.y + geometry.contentInsets.top
+            return min(1, max(0, Double((distance - toolbarHeight) / 20)))
+        } action: { _, opacity in
+            statusBarBlurOpacity = opacity
+        }
+        .onScrollPhaseChange { _, phase in
+            switch phase {
+            case .interacting, .decelerating:
+                isReadingWithGesture = true
+                followsLatest = false
+            case .idle:
+                if isReadingWithGesture { followsLatest = !awayFromBottom }
+                isReadingWithGesture = false
+            default: break
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .onTapGesture {
+            isComposerFocused = false
+        }
+        .onChange(of: store.messages.count) { _, _ in
+            guard autoScrollEnabled, store.isStreaming, editingMessage == nil, followsLatest, !isReadingWithGesture else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+        }
+        .onChange(of: store.messages.last?.content) { _, _ in
+            guard autoScrollEnabled, store.isStreaming, editingMessage == nil, followsLatest, !isReadingWithGesture else { return }
+            transcriptPosition.scrollTo(edge: .bottom)
+        }
+    }
+
+    private var jumpToLatestButton: some View {
+        ClaudeCircleIconButton(accessibilityLabel: "回到底部", size: 38, hitSize: 48) {
+            ClaudeHaptics.impact()
+            isReadingWithGesture = false
+            followsLatest = true
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+        } label: {
+            ClaudeGlyph.down.sized(25).foregroundStyle(ClaudePalette.iconInk)
+        }
+    }
+
+    // MARK: - Error Banner
+
+    private func errorBannerView(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            Image("ClaudeIconWarning").renderingMode(.template)
+                .font(BoardFont.sans(15))
+                .foregroundStyle(ClaudePalette.destructive)
+
+            Text(text)
+                .font(BoardFont.sans(13))
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            if !store.isConfigured {
+                Button("去设置") {
+                    store.isSettingsPresented = true
+                }
+                .font(BoardFont.sans(13, weight: .semibold))
+                .foregroundStyle(ClaudePalette.ink)
+                .buttonStyle(.plain)
+            } else {
+                Button("重试") {
+                    if editingMessage != nil {
+                        send()
+                    } else {
+                        store.regenerateLastResponse()
+                    }
+                }
+                .font(BoardFont.sans(13, weight: .semibold))
+                .foregroundStyle(ClaudePalette.ink)
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                store.errorBanner = nil
+            } label: {
+                ClaudeGlyph.close.sized(12)
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(ClaudePalette.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(ClaudePalette.border, lineWidth: 1)
+        )
+    }
+}
+
+private struct ClaudeOutgoingBubble {
+    let id: String
+    let text: String
+    let source: CGRect
+}
+
+private enum ClaudeMessageSheet: Identifiable {
+    case share(ClaudeChatMessage)
+    case selection(ClaudeChatMessage)
+
+    var id: String {
+        switch self {
+        case .share(let message): "share-\(message.id)"
+        case .selection(let message): "selection-\(message.id)"
+        }
+    }
+}
+
+private struct ClaudeMessageShare: UIViewControllerRepresentable {
+    let text: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+private struct ClaudeSelectableMessage: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.backgroundColor = .clear
+        view.textColor = UIColor(ClaudePalette.ink)
+        view.font = BoardFont.uiFont(ClaudeChatTypography.bodySize, family: .sans)
+        view.textContainerInset = UIEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        view.textContainer.lineFragmentPadding = 0
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        if view.text != text { view.text = text }
+    }
+}
+
+private struct ClaudeUserBubble: View {
+    let text: String
+    var backgroundOpacity: Double = 1
+    static let cornerRadius: CGFloat = 20
+    static let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    static let horizontalInset: CGFloat = 16
+    static let verticalInset: CGFloat = 11
+
+    var body: some View {
+        Text(text)
+            .font(BoardFont.sans(ClaudeChatTypography.bodySize))
+            .foregroundStyle(ClaudePalette.ink)
+            .lineSpacing(4)
+            .padding(.horizontal, Self.horizontalInset)
+            .padding(.vertical, Self.verticalInset)
+            .background(ClaudePalette.warmSand.opacity(backgroundOpacity), in: Self.shape)
+    }
+}
+
+struct ClaudeMessageRow: View {
+    let message: ClaudeChatMessage
+    let isLastAssistant: Bool
+    var isPreview = false
+    var onRegenerate: () -> Void = {}
+    var onDetails: (ClaudeResponseDetailsKind) -> Void = { _ in }
+    var onShare: () -> Void = {}
+    var onSelectText: () -> Void = {}
+    var onEdit: (() -> Void)?
+    var outgoingFrame: ((CGRect) -> Void)?
+
+    @State private var copied = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if message.role == .user {
+            HStack {
+                Spacer(minLength: 52)
+                userBubble
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if !isPreview && hasThinkingRow {
+                    thinkingRow
+                }
+                if !isPreview, let queries = message.details.searchQueries, !queries.isEmpty {
+                    Button {
+                        ClaudeHaptics.impact()
+                        onDetails(.search)
+                    } label: {
+                        HStack(spacing: 8) {
+                            ClaudeGlyph.globe.sized(17)
+                            Text("搜索了网页")
+                                .font(BoardFont.sans(14))
+                            detailChevron
+                        }
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !message.content.isEmpty {
+                    ClaudeMarkdownView(text: message.content)
+                    if message.isStreaming {
+                        ClaudeThinkingDots()
+                            .padding(.top, 2)
+                    }
+                } else if let err = message.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(BoardFont.font(14.5))
+                        .foregroundStyle(ClaudePalette.destructive)
+                        .padding(.vertical, 4)
+                }
+
+                if !isPreview && !message.isStreaming && !message.content.isEmpty {
+                    actionRow
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var userBubble: some View {
+        let bubble = ClaudeUserBubble(text: message.content)
+        if isPreview {
+            bubble
+        } else if let outgoingFrame {
+            bubble
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("claude-chat"))
+                } action: { frame in
+                    outgoingFrame(frame)
+                }
+                .hidden()
+                .accessibilityHidden(true)
+        } else {
+            ClaudeContextMenuHost(content: bubble, background: .clear, cornerRadius: ClaudeUserBubble.cornerRadius) {
+                let copy = UIAction(title: "复制", image: UIImage(named: "ClaudeIconCopy")) { _ in
+                    UIPasteboard.general.string = message.content
+                    ClaudeHaptics.impact()
+                }
+                let share = UIAction(title: "发送到", image: UIImage(named: "ClaudeIconMessageForward")) { _ in onShare() }
+                let select = UIAction(title: "选择文本", image: UIImage(named: "ClaudeIconMessageSelection")) { _ in onSelectText() }
+                var actions = [copy, share, select]
+                if let onEdit {
+                    actions.append(UIAction(title: "编辑", image: UIImage(named: "ClaudeIconRename")) { _ in onEdit() })
+                }
+                return UIMenu(children: actions)
+            }
+        }
+    }
+
+    private var isThinking: Bool { message.isStreaming && message.content.isEmpty }
+
+    private var hasThinkingRow: Bool {
+        isThinking || !message.thinking.isEmpty || !(message.details.summary ?? []).isEmpty
+    }
+
+    private var thinkingRow: some View {
+        let label = isThinking
+            ? (message.thinkingHighlights.last ?? "思考中…")
+            : (message.details.summary?.last ?? message.thinkingTitle)
+        return ClaudeActivityRow(title: label, isRunning: isThinking) {
+            onDetails(isThinking ? .summary : .thinking)
+        }
+    }
+
+    private var detailChevron: some View {
+        ClaudeGlyph.forward.sized(12)
+            .accessibilityHidden(true)
+    }
+
+    private var actionRow: some View {
+        let sources = message.sourceLinks
+        return HStack(spacing: 16) {
+            Button {
+                UIPasteboard.general.string = message.content
+                ClaudeHaptics.impact()
+                withAnimation(.snappy) { copied = true }
+                Task {
+                    try? await Task.sleep(for: .seconds(1.5))
+                    withAnimation(.snappy) { copied = false }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    ClaudeResponseActionIcon(action: copied ? .checked : .copy)
+                    if copied {
+                        Text("已复制")
+                            .font(BoardFont.sans(12.5))
+                    }
+                }
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("复制回复")
+
+            if isLastAssistant {
+                Button(action: onRegenerate) {
+                    ClaudeResponseActionIcon(action: .regenerate)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重新生成")
+            }
+            if !sources.isEmpty {
+                Button {
+                    ClaudeHaptics.impact()
+                    onDetails(.sources)
+                } label: {
+                    HStack(spacing: 4) {
+                        HStack(spacing: -5) {
+                            ForEach(sources.prefix(3)) { source in
+                                ClaudeSourceIcon(source: source, size: 18)
+                            }
+                        }
+                        Text("\(sources.count) 个来源")
+                            .font(BoardFont.sans(12))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .lineLimit(1)
+                    }
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
+    }
+}
+
+enum ClaudeResponseDetailsKind: String {
+    case summary, thinking, search, sources
+
+    var detents: Set<PresentationDetent> {
+        switch self {
+        case .summary: [.fraction(0.64), .large]
+        case .thinking, .search: [.fraction(0.56), .large]
+        case .sources: [.large]
+        }
+    }
+}
+
+private struct ClaudeResponseDetailsRoute: Identifiable {
+    let messageID: String
+    let kind: ClaudeResponseDetailsKind
+    var id: String { "\(messageID)-\(kind.rawValue)" }
+}
+
+struct ClaudeActivitySheet<Content: View>: View {
+    let title: String
+    var topPadding: CGFloat = 10
+    var confirm: (() -> Void)? = nil
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20, content: content)
+                    .padding(.horizontal, 20)
+                    .padding(.top, topPadding)
+                    .padding(.bottom, 10)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭\(title)") { dismiss() }
+                }
+                if let confirm {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ClaudeToolbarSaveButton(accessibilityLabel: "完成", canSave: true, action: confirm)
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
+            }
+        }
+    }
+}
+
+struct ClaudeActivityRow: View {
+    let title: String
+    let isRunning: Bool
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            ClaudeHaptics.impact()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if isRunning { ClaudeThinkingDots() }
+                    else { Image("ClaudeIconHistory").renderingMode(.template).font(.system(size: 16)) }
+                }
+                .frame(width: 23, alignment: .leading)
+                .accessibilityHidden(true)
+                Group {
+                    if isRunning { ClaudeThinkingLabel(text: title) }
+                    else { Text(title) }
+                }
+                .font(BoardFont.sans(14))
+                .lineLimit(1)
+                .contentTransition(.opacity)
+                ClaudeGlyph.forward.sized(12).accessibilityHidden(true)
+            }
+            .foregroundStyle(ClaudePalette.secondaryInk)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: title)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(isRunning ? "打开思考摘要" : "打开思考过程")
+    }
+}
+
+private struct ClaudeResponseDetailsSheet: View {
+    let store: ClaudeChatStore
+    let route: ClaudeResponseDetailsRoute
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(ClaudeLinkOpenMode.preferenceKey) private var linkOpenModeRaw = ClaudeLinkOpenMode.defaultBrowser.rawValue
+    @State private var inAppBrowserURL: IdentifiedURL?
+
+    var body: some View {
+        if let message = store.messages.first(where: { $0.id == route.messageID }) {
+            let title = sheetTitle(for: message)
+            ClaudeActivitySheet(title: title, topPadding: route.kind == .sources ? 0 : 10) {
+            switch route.kind {
+            case .summary:
+                summary(message)
+                    .padding(.horizontal, 6)
+            case .thinking:
+                ClaudeMarkdownView(text: message.details.summary?.joined(separator: "\n\n") ?? message.thinking)
+                    .padding(.horizontal, 6)
+            case .search:
+                if let queries = message.details.searchQueries, !queries.isEmpty {
+                    sectionLabel("输入")
+                    Text(queries.joined(separator: "\n"))
+                        .font(BoardFont.sans(15))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(ClaudePalette.surface, in: .rect(cornerRadius: 22))
+                        .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(ClaudePalette.border, lineWidth: 0.5) }
+                }
+                if !message.sourceLinks.isEmpty {
+                    sectionLabel("输出")
+                    sourceCard(message.sourceLinks)
+                }
+            case .sources:
+                sourceCard(message.sourceLinks)
+            }
+            }
+            .sheet(item: $inAppBrowserURL) { target in
+                ClaudeSafariView(url: target.url)
+                    .ignoresSafeArea()
+            }
+            .environment(\.openURL, OpenURLAction { url in
+                if linkOpenModeRaw == ClaudeLinkOpenMode.inAppBrowser.rawValue,
+                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    inAppBrowserURL = IdentifiedURL(url: url)
+                    return .handled
+                }
+                return .systemAction
+            })
+        }
+    }
+
+    private func sheetTitle(for message: ClaudeChatMessage) -> String {
+        switch route.kind {
+        case .summary: "摘要"
+        case .thinking: message.thinkingTitle
+        case .search: "已搜索网页"
+        case .sources: "来源"
+        }
+    }
+
+    private func summary(_ message: ClaudeChatMessage) -> some View {
+        let items = message.thinkingHighlights
+        let waiting = message.isStreaming && message.content.isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.offset) { index, text in
+                summaryRow(text, continuing: index + 1 < items.count || waiting, waiting: false)
+                    .transition(.offset(y: 5).combined(with: .opacity))
+            }
+            if waiting {
+                summaryRow("思考中…", continuing: false, waiting: true)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: items)
+    }
+
+    private func summaryRow(_ text: String, continuing: Bool, waiting: Bool) -> some View {
+        HStack(alignment: .top, spacing: 19) {
+            VStack(spacing: 12) {
+                Circle()
+                    .fill(ClaudePalette.placeholderInk)
+                    .frame(width: 7, height: 7)
+                if continuing {
+                    Capsule().fill(ClaudePalette.separator).frame(width: 2)
+                }
+            }
+            .padding(.top, 7)
+            .padding(.bottom, 3)
+            .frame(width: 16)
+            .accessibilityHidden(true)
+            Group {
+                if waiting {
+                    ClaudeThinkingLabel(text: text)
+                } else {
+                    Text(text).foregroundStyle(ClaudePalette.ink)
+                }
+            }
+                .font(BoardFont.sans(16))
+                .lineSpacing(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 22)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func sourceCard(_ sources: [ClaudeChatSource]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(sources) { source in
+                if source.id != sources.first?.id {
+                    ClaudeDivider(leading: 43)
+                }
+                Link(destination: source.url) {
+                    HStack(alignment: .top, spacing: 8) {
+                        ClaudeSourceIcon(source: source, size: 17)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(source.label)
+                                .font(BoardFont.sans(16))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                            Text(source.host)
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 17)
+                    .padding(.vertical, 13.5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .claudeCard()
+    }
+
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(BoardFont.sans(13))
+            .foregroundStyle(ClaudePalette.secondaryInk)
+            .padding(.leading, 14)
+    }
+}
+
+private struct ClaudeSourceIcon: View {
+    let source: ClaudeChatSource
+    let size: CGFloat
+
+    var body: some View {
+        let host = source.host
+        let name = host.hasPrefix("www.") ? host.dropFirst(4) : host[...]
+        Text(String(name.prefix(1)).uppercased())
+            .font(BoardFont.sans(size * 0.55, weight: .semibold))
+            .foregroundStyle(ClaudePalette.mutedInk)
+            .frame(width: size, height: size)
+            .background(ClaudePalette.warmSand, in: Circle())
+            .overlay { Circle().strokeBorder(ClaudePalette.border, lineWidth: 0.5) }
+            .accessibilityHidden(true)
+    }
+}
+
+private extension ClaudeChatMessage {
+    var thinkingTitle: String {
+        guard let seconds = details.thinkingSeconds else { return "思考过程" }
+        return "思考了 \(seconds) 秒"
+    }
+}
+
+private struct ClaudeThinkingDots: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+            HStack(spacing: 2.5) {
+                ForEach(0..<3) { index in
+                    let time = timeline.date.timeIntervalSinceReferenceDate
+                    let phase = reduceMotion ? 1 : 0.62 + 0.38 * sin(time * 7 - Double(index))
+                    Circle()
+                        .fill(BoardTheme.accent)
+                        .frame(width: 3.5, height: 3.5)
+                        .scaleEffect(phase)
+                        .opacity(phase)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ClaudeThinkingLabel: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion {
+            Text(text).foregroundStyle(ClaudePalette.secondaryInk)
+        } else {
+            TimelineView(.animation(minimumInterval: 1 / 30)) { timeline in
+                let cycle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8)
+                let position = cycle / 1.8 * 1.6 - 0.6
+                Text(text)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [ClaudePalette.secondaryInk, ClaudePalette.ink, ClaudePalette.secondaryInk],
+                            startPoint: UnitPoint(x: position, y: 0.5),
+                            endPoint: UnitPoint(x: position + 0.6, y: 0.5)
+                        )
+                    )
+            }
+        }
+    }
+}
+
+private struct ClaudeThinkingEffortSheet: View {
+    @Binding var selection: ClaudeThinkingEffort
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                Text("思考强度")
+                    .font(BoardFont.sans(17, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.ink)
+                HStack {
+                    ClaudeCircleIconButton(accessibilityLabel: "关闭思考强度", size: 40, hitSize: 44) {
+                        dismiss()
+                    } label: {
+                        ClaudeGlyph.back.sized(22).foregroundStyle(ClaudePalette.iconInk)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 22)
+
+            VStack(spacing: 0) {
+                ForEach(Array(ClaudeThinkingEffort.allCases.enumerated()), id: \.element.id) { index, level in
+                    if index > 0 {
+                        ClaudeDivider(leading: 20, trailing: 20)
+                    }
+                    ClaudeSelectionRow(title: level.title, selected: selection == level) {
+                        if selection != level {
+                            selection = level
+                            ClaudeHaptics.impact()
+                        }
+                        dismiss()
+                    } accessory: {
+                        if level.isRecommended {
+                            Text("推荐")
+                                .font(BoardFont.sans(12, weight: .medium))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(ClaudePalette.composerPlusFill))
+                        } else if level.isHighCostWarning {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("耗时更长")
+                                    .font(BoardFont.sans(12, weight: .medium))
+                            }
+                            .foregroundStyle(
+                                colorScheme == .dark
+                                    ? Color(red: 0.96, green: 0.78, blue: 0.42)
+                                    : Color(red: 0.54, green: 0.34, blue: 0.06)
+                            )
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(
+                                    colorScheme == .dark
+                                        ? Color(red: 0.42, green: 0.30, blue: 0.10).opacity(0.55)
+                                        : Color(red: 0.95, green: 0.87, blue: 0.67)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            .claudeCard()
+            .padding(.horizontal, 20)
+
+            Text("投入程度越高，回复越详尽，但耗时越长，且会更快消耗您的使用限额。")
+                .font(BoardFont.sans(13))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .lineSpacing(3)
+                .padding(.horizontal, 40)
+                .padding(.top, 14)
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct ClaudeIncognitoInfoSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        ClaudeGhostIcon(style: .activeDisc)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("无痕模式说明")
+                                .font(BoardFont.sans(17, weight: .semibold))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Text("仅在本次本地会话内保留上下文")
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                    }
+                    .padding(.bottom, 4)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        infoRow("不写入历史库", "无痕对话消息不会保存到本地缓存或 Mac 网关的 SQLite 会话数据库。")
+                        ClaudeDivider()
+                        infoRow("不跨会话记忆", "无痕对话不会进入历史列表、搜索结果或项目上下文。")
+                        ClaudeDivider()
+                        infoRow("保留个人指令", "您的称呼与个人指令仍可用于本次回复风格（关闭窗口即结束）。")
+                    }
+                    .claudeCard(padded: true)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 28)
+            }
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .navigationTitle("无痕模式")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭说明") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.height(370)])
+        .presentationCornerRadius(38)
+        .presentationDragIndicator(.visible)
+        .presentationBackground(ClaudePalette.canvas)
+    }
+
+    private func infoRow(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(BoardFont.sans(15, weight: .medium))
+                .foregroundStyle(ClaudePalette.ink)
+            Text(detail)
+                .font(BoardFont.sans(13.5))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .lineSpacing(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

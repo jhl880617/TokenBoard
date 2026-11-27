@@ -1,0 +1,1 @@
+"""TokenBoard companion CLI (`tbcode`)."""

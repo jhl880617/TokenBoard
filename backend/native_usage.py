@@ -1,0 +1,879 @@
+"""Native multi-CLI usage readers for TokenBoard, free of third-party aggregator dependencies.
+
+Session content is never retained: only turn model IDs and numeric token/usage metadata
+are kept in memory. Historical deleted Codex snapshots are preserved cleanly in SQLite.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+if __package__:
+    from . import tokenboard_snapshot
+else:
+    import tokenboard_snapshot
+
+TZ = datetime.now().astimezone().tzinfo or timezone(timedelta(hours=8))
+
+
+def _epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) / 1000.0 if value > 10**11 else float(value)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _integer(value):
+    return max(0, int(value)) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 10**18 else 0
+
+
+def _counts(usage):
+    inp = _integer(usage.get("input_tokens", usage.get("inputTokens")))
+    out = _integer(usage.get("output_tokens", usage.get("outputTokens")))
+    read = min(inp, _integer(usage.get("cached_input_tokens", usage.get("cachedInputTokens",
+               usage.get("cache_read_input_tokens", usage.get("cacheReadInputTokens", 0))))))
+    write = min(inp - read, _integer(usage.get("cache_write_input_tokens",
+                usage.get("cacheCreationInputTokens", usage.get("cache_creation_input_tokens", 0)))))
+    raw_reasoning = usage.get("reasoning_output_tokens", usage.get("reasoningOutputTokens"))
+    reasoning = min(out, _integer(raw_reasoning)) if raw_reasoning is not None else None
+    total = max(inp + out, _integer(usage.get("total_tokens", usage.get("totalTokens"))))
+    return {"input": inp, "output": out, "cache_read": read, "cache_write": write,
+            "reasoning": reasoning, "total": total}
+
+
+# 展示渠道名映射；providerID 仍保留小写规范标识。
+CHANNEL_LABELS = {
+    "codex": "Codex",
+    "claude-code": "Claude Code",
+    "claude": "Claude",
+    "antigravity": "Antigravity",
+    "grok": "Grok",
+    "workbuddy": "WorkBuddy",
+    "pi": "Pi",
+    "kiro": "Kiro",
+    "devin": "Devin",
+}
+
+
+def channel_label(channel):
+    return CHANNEL_LABELS.get(channel, channel)
+
+
+def _channel(model):
+    return model.split("/", 1)[0] if "/" in model else ("未知" if model == "unknown" else "OpenAI")
+
+
+def _row_channel(row):
+    channel = row.get("channel")
+    if isinstance(channel, str) and channel:
+        return channel
+    return _channel(str(row.get("model") or "unknown"))
+
+
+def _row_provider(row):
+    provider = row.get("provider")
+    if isinstance(provider, str) and provider:
+        return provider.casefold()
+    channel = _row_channel(row)
+    return "codex" if channel == "OpenAI" else channel.casefold()
+
+
+class CodexUsageReader:
+    def __init__(self, sessions_dir, snapshot_path=None, native_snapshot_path=None):
+        self.sessions_dir = Path(sessions_dir)
+        self.snapshot_path = Path(snapshot_path) if snapshot_path else None
+        self.native_snapshot_path = Path(native_snapshot_path) if native_snapshot_path else None
+        self._files = {}
+        self._snapshot_signature = None
+        self._lock = threading.Lock()
+
+    def _native_signature(self):
+        if self.native_snapshot_path is None:
+            return None
+        signature = []
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                stat = Path(str(self.native_snapshot_path) + suffix).stat()
+                signature.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            except FileNotFoundError:
+                signature.append(None)
+        return tuple(signature) if signature[0] is not None else None
+
+    def _read_file(self, path):
+        before = path.stat()
+        contexts, events = {}, []
+        with path.open("rb") as source:
+            for line in source:
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+                    continue
+                payload = event["payload"]
+                if event.get("type") == "turn_context":
+                    if payload.get("turn_id") and payload.get("model"):
+                        contexts[str(payload["turn_id"])] = str(payload["model"])
+                elif event.get("type") == "token_usage_record":
+                    at = _epoch(event.get("timestamp"))
+                    usage = payload.get("usage")
+                    if at is not None and isinstance(usage, dict):
+                        events.append((at, str(payload.get("turn_id") or ""), _counts(usage)))
+        after = path.stat()
+        if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+            raise RuntimeError("Codex 会话在读取期间发生变化，请重试")
+        session = str(path.relative_to(self.sessions_dir))
+        occurrences = {}
+        rows = []
+        for at, turn, counts in events:
+            identity = json.dumps([at, turn], ensure_ascii=False, separators=(",", ":"), default=str)
+            digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            occurrence = occurrences.get(digest, 0)
+            occurrences[digest] = occurrence + 1
+            record_id = hashlib.sha256((digest + ":" + str(occurrence)).encode("ascii")).hexdigest()
+            rows.append({"at": at, "model": contexts.get(turn, "unknown"),
+                         "session": session, "record_id": record_id, **counts})
+        return (after.st_ino, after.st_size, after.st_mtime_ns), rows
+
+    def _read_stable_file(self, path):
+        for attempt in range(3):
+            try:
+                return self._read_file(path)
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+
+    def _historical(self, live, path):
+        if path is None or not path.is_file():
+            return []
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            rows = db.execute("SELECT session_id,record_id,occurred_at,model,usage_json,request_count "
+                              "FROM usage_snapshots WHERE source=?", ("codex",))
+            out = []
+            for session, record_id, at, model, raw, requests in rows:
+                if session in live:
+                    continue
+                try:
+                    usage = json.loads(raw)
+                    if not isinstance(usage, dict):
+                        raise ValueError("invalid usage")
+                except (ValueError, TypeError) as exc:
+                    raise RuntimeError("历史用量快照格式错误") from exc
+                out.append({"at": at, "model": str(model or "unknown"), "session": session, "record_id": record_id,
+                            "requests": max(1, _integer(requests)), **_counts(usage)})
+            return out
+
+    def records(self, now=None):
+        now = (now or datetime.now(timezone.utc)).timestamp()
+        with self._lock:
+            if not self.sessions_dir.is_dir():
+                history = {}
+                for path in (self.snapshot_path, self.native_snapshot_path):
+                    for row in self._historical(set(), path):
+                        history[(row["session"], row["record_id"])] = row
+                return [row for row in history.values() if row["at"] <= now + 60]
+            files = []
+            def walk_error(exc):
+                raise RuntimeError("无法完整枚举 Codex 会话目录") from exc
+            for directory, _, names in os.walk(self.sessions_dir, onerror=walk_error):
+                files.extend(Path(directory) / name for name in names if name.endswith(".jsonl"))
+            live = {str(path.relative_to(self.sessions_dir)) for path in files}
+            next_cache, rows = {}, []
+            for path in files:
+                try:
+                    stat = path.stat()
+                    stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    cached = self._files.get(path)
+                    if cached is None or cached[0] != stamp:
+                        cached = self._read_stable_file(path)
+                    next_cache[path] = cached
+                    rows.extend(cached[1])
+                except OSError as exc:
+                    raise RuntimeError("Codex 会话读取失败，请重试") from exc
+            unchanged = (next_cache.keys() == self._files.keys() and
+                         all(next_cache[path][0] == self._files[path][0] for path in next_cache))
+            signature = self._native_signature()
+            snapshot_current = signature is not None and signature == self._snapshot_signature
+            if self.native_snapshot_path is not None and not (unchanged and snapshot_current):
+                snapshots = []
+                for row in rows:
+                    dt = datetime.fromtimestamp(row["at"], TZ)
+                    usage = {"inputTokens": row["input"], "outputTokens": row["output"],
+                             "cachedInputTokens": row["cache_read"], "cacheCreationInputTokens": row["cache_write"],
+                             "totalTokens": row["total"]}
+                    if row["reasoning"] is not None:
+                        usage["reasoningOutputTokens"] = row["reasoning"]
+                    snapshots.append({"source": "codex", "session_id": row["session"],
+                        "record_id": row["record_id"], "occurred_at": row["at"],
+                        "period_day": dt.date().isoformat(),
+                        "period_week_start": (dt - timedelta(days=dt.weekday())).date().isoformat(),
+                        "period_month": dt.strftime("%Y-%m"), "provider": "codex", "model": row["model"],
+                        "request_count": 1, "usage": usage, "breakdown": {}, "captured_at": now})
+                tokenboard_snapshot.upsert(str(self.native_snapshot_path), snapshots, {"codex": live})
+            history = {}
+            for path in (self.snapshot_path, self.native_snapshot_path):
+                for row in self._historical(live, path):
+                    history[(row["session"], row["record_id"])] = row
+            rows.extend(history.values())
+            self._files = next_cache
+            self._snapshot_signature = self._native_signature()
+            return [row for row in rows if row["at"] <= now + 60]
+
+
+class NativeClaudeCodeUsageReader:
+    """Directly read Claude Code usage from ~/.claude/projects/**/*.jsonl."""
+
+    def __init__(self, projects_dir=None):
+        self.projects_dir = Path(projects_dir) if projects_dir is not None else (Path.home() / ".claude/projects")
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def _read_file(self, path, rel_session):
+        by_id = {}
+        order = []
+        with path.open(encoding="utf-8", errors="ignore") as handle:
+            for line_no, raw in enumerate(handle, 1):
+                if '"usage"' not in raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                msg = event.get("message") if isinstance(event.get("message"), dict) else None
+                if msg is None:
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                at = _epoch(event.get("timestamp") or msg.get("timestamp"))
+                if at is None:
+                    continue
+                model = str(msg.get("model") or event.get("model") or "").strip()
+                if not model or model == "<synthetic>":
+                    continue
+                # Claude Code / Anthropic usage.input_tokens excludes cached tokens.
+                uncached_in = _integer(usage.get("input_tokens", usage.get("inputTokens")))
+                cache_read = _integer(usage.get("cache_read_input_tokens", usage.get("cacheReadInputTokens", 0)))
+                cache_write = _integer(usage.get("cache_creation_input_tokens", usage.get("cacheCreationInputTokens", 0)))
+                out = _integer(usage.get("output_tokens", usage.get("outputTokens")))
+                total_input = uncached_in + cache_read + cache_write
+                total = total_input + out
+                if total <= 0:
+                    continue
+                dedup_key = str(event.get("requestId") or msg.get("id") or event.get("uuid") or f"{rel_session}:{line_no}")
+                row = {
+                    "at": at,
+                    "model": f"claude-code/{model}" if "/" not in model else model,
+                    "session": f"claude-code:{rel_session}",
+                    "record_id": f"claude-code:{dedup_key}",
+                    "requests": 1,
+                    "channel": "claude-code",
+                    "provider": "claude-code",
+                    "price_provider": "claude-code",
+                    "client": "claude-code",
+                    "input": total_input,
+                    "output": out,
+                    "cache_read": cache_read,
+                    "cache_write": cache_write,
+                    "reasoning": None,
+                    "total": total,
+                }
+                if dedup_key not in by_id:
+                    order.append(dedup_key)
+                by_id[dedup_key] = row
+        return [by_id[k] for k in order]
+
+    def records(self, now=None):
+        now_ts = (now or datetime.now(timezone.utc)).timestamp()
+        with self._lock:
+            if self.projects_dir.is_file():
+                files = [(self.projects_dir, self.projects_dir.name)]
+            elif self.projects_dir.is_dir():
+                files = []
+                for directory, _, names in os.walk(self.projects_dir):
+                    for name in names:
+                        if name.endswith(".jsonl"):
+                            p = Path(directory) / name
+                            files.append((p, str(p.relative_to(self.projects_dir))))
+            else:
+                return []
+            live = set()
+            all_rows = []
+            for path, rel in files:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                key = str(path)
+                live.add(key)
+                sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = self._cache.get(key)
+                if cached is None or cached[0] != sig:
+                    try:
+                        parsed = self._read_file(path, rel)
+                    except OSError:
+                        continue
+                    self._cache[key] = (sig, parsed)
+                    cached = self._cache[key]
+                all_rows.extend(cached[1])
+            for stale in list(self._cache.keys()):
+                if stale not in live:
+                    del self._cache[stale]
+            return [row for row in all_rows if row["at"] <= now_ts + 60]
+
+
+# Compatible symbol name for callers/tests referencing ClaudeCodeUsageReader
+ClaudeCodeUsageReader = NativeClaudeCodeUsageReader
+
+
+class GrokUsageReader:
+    """Directly read Grok CLI per-turn and session token usage from ~/.grok/sessions/**/usage.json."""
+
+    def __init__(self, sessions_dir=None):
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else (Path.home() / ".grok/sessions")
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def _read_usage_block(self, *, session_id, rel_session, block_key, at, model_usage):
+        rows = []
+        if not isinstance(model_usage, dict) or at is None:
+            return rows
+        for raw_model, stats in model_usage.items():
+            if not isinstance(stats, dict):
+                continue
+            model_id = str(raw_model or "").strip()
+            if not model_id:
+                continue
+            # Grok usage.json: inputTokens includes cachedReadTokens (inputTokens + outputTokens == totalTokens).
+            inp = _integer(stats.get("inputTokens"))
+            out = _integer(stats.get("outputTokens"))
+            read = min(inp, _integer(stats.get("cachedReadTokens")))
+            write = min(max(0, inp - read), _integer(stats.get("cacheCreationTokens")))
+            raw_reasoning = stats.get("reasoningTokens")
+            reasoning = _integer(raw_reasoning) if raw_reasoning is not None else None
+            total = max(inp + out, _integer(stats.get("totalTokens")))
+            if total <= 0:
+                continue
+            requests = max(1, _integer(stats.get("modelCalls", 1)))
+            rows.append({
+                "at": at,
+                "model": f"grok/{model_id}" if "/" not in model_id else model_id,
+                "session": f"grok:{rel_session}",
+                "record_id": f"grok:{session_id}:{block_key}:{model_id}",
+                "requests": requests,
+                "channel": "grok",
+                "provider": "grok",
+                "price_provider": "grok",
+                "input": inp,
+                "output": out,
+                "cache_read": read,
+                "cache_write": write,
+                "reasoning": reasoning,
+                "total": total,
+            })
+        return rows
+
+    def _read_file(self, path, rel_session):
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return []
+        session_id = str(data.get("sessionId") or path.parent.name or rel_session)
+        fallback_at = _epoch(data.get("updatedAt"))
+        turns = data.get("turns")
+        rows = []
+        if isinstance(turns, list) and turns:
+            for idx, turn in enumerate(turns, 1):
+                if not isinstance(turn, dict):
+                    continue
+                turn_no = turn.get("turnNumber") if turn.get("turnNumber") is not None else idx
+                turn_at = _epoch(turn.get("endedAt")) or fallback_at
+                rows.extend(
+                    self._read_usage_block(
+                        session_id=session_id,
+                        rel_session=rel_session,
+                        block_key=f"turn-{turn_no}",
+                        at=turn_at,
+                        model_usage=turn.get("modelUsage"),
+                    )
+                )
+        if not rows and isinstance(data.get("session"), dict):
+            rows.extend(
+                self._read_usage_block(
+                    session_id=session_id,
+                    rel_session=rel_session,
+                    block_key="session",
+                    at=fallback_at,
+                    model_usage=data["session"].get("modelUsage"),
+                )
+            )
+        return rows
+
+    def records(self, now=None):
+        now_ts = (now or datetime.now(timezone.utc)).timestamp()
+        with self._lock:
+            if not self.sessions_dir.is_dir():
+                return []
+            files = []
+            for directory, _, names in os.walk(self.sessions_dir):
+                for name in names:
+                    if name == "usage.json":
+                        files.append(Path(directory) / name)
+            live = set()
+            all_rows = []
+            for path in files:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                key = str(path)
+                live.add(key)
+                sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = self._cache.get(key)
+                if cached is None or cached[0] != sig:
+                    try:
+                        parsed = self._read_file(path, str(path.relative_to(self.sessions_dir)))
+                    except (OSError, ValueError):
+                        continue
+                    self._cache[key] = (sig, parsed)
+                    cached = self._cache[key]
+                all_rows.extend(cached[1])
+            for stale in list(self._cache.keys()):
+                if stale not in live:
+                    del self._cache[stale]
+            return [row for row in all_rows if row["at"] <= now_ts + 60]
+
+
+class AntigravityUsageReader:
+    """Directly read Antigravity step usage from local transcript.jsonl files."""
+
+    def __init__(self, brain_dirs=None):
+        if brain_dirs is not None:
+            self._explicit_dirs = [Path(d) for d in brain_dirs]
+        else:
+            self._explicit_dirs = None
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def _resolve_dirs(self):
+        if self._explicit_dirs is not None:
+            return [d for d in self._explicit_dirs if d.is_dir()]
+        home = Path.home()
+        dirs = [
+            home / ".gemini/antigravity-cli/brain",
+            home / ".gemini/antigravity/brain",
+        ]
+        env_extra = os.environ.get("TOKENBOARD_ANTIGRAVITY_DIRS", "").strip()
+        if env_extra:
+            dirs.extend(Path(p).expanduser() for p in env_extra.split(os.pathsep) if p.strip())
+        provider_root = home / ".t3/userdata/providers/antigravity"
+        if provider_root.is_dir():
+            for p in provider_root.glob("*/antigravity-acp/brain"):
+                dirs.append(p)
+        seen = set()
+        out = []
+        for d in dirs:
+            try:
+                resolved = str(d.resolve())
+            except OSError:
+                resolved = str(d)
+            if d.is_dir() and resolved not in seen:
+                seen.add(resolved)
+                out.append(d)
+        return out
+
+    def _read_file(self, path, conv_id):
+        rows = []
+        with path.open(encoding="utf-8", errors="ignore") as handle:
+            for line_no, raw in enumerate(handle, 1):
+                if '"input_tokens"' not in raw and '"output_tokens"' not in raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                model = str(event.get("model") or "").strip()
+                if not model:
+                    continue
+                at = _epoch(event.get("created_at") or event.get("timestamp"))
+                if at is None:
+                    continue
+                # Verified against real logs: input_tokens is uncached input, separate from cache_read_tokens.
+                uncached_in = _integer(event.get("input_tokens"))
+                cache_read = _integer(event.get("cache_read_tokens"))
+                cache_write = _integer(event.get("cache_write_tokens", event.get("cache_creation_tokens", 0)))
+                out = _integer(event.get("output_tokens"))
+                total_input = uncached_in + cache_read + cache_write
+                total = total_input + out
+                if total <= 0:
+                    continue
+                step_idx = event.get("step_index") if event.get("step_index") is not None else line_no
+                rows.append({
+                    "at": at,
+                    "model": f"antigravity/{model}" if "/" not in model else model,
+                    "session": f"antigravity:{conv_id}",
+                    "record_id": f"agy:{conv_id}:{step_idx}",
+                    "requests": 1,
+                    "channel": "antigravity",
+                    "provider": "antigravity",
+                    "price_provider": "antigravity",
+                    "input": total_input,
+                    "output": out,
+                    "cache_read": cache_read,
+                    "cache_write": cache_write,
+                    "reasoning": None,
+                    "total": total,
+                })
+        return rows
+
+    def records(self, now=None):
+        now_ts = (now or datetime.now(timezone.utc)).timestamp()
+        with self._lock:
+            dirs = self._resolve_dirs()
+            if not dirs:
+                return []
+            live = set()
+            seen_records = set()
+            all_rows = []
+            for root in dirs:
+                for directory, _, names in os.walk(root):
+                    for name in names:
+                        if name != "transcript.jsonl":
+                            continue
+                        path = Path(directory) / name
+                        try:
+                            st = path.stat()
+                        except OSError:
+                            continue
+                        key = str(path)
+                        live.add(key)
+                        # Use relative path from root (minus .system_generated/logs) as conversation identifier
+                        try:
+                            rel_parts = list(path.relative_to(root).parts)
+                            conv_id = rel_parts[0] if len(rel_parts) >= 2 else str(path.parent.name)
+                        except ValueError:
+                            conv_id = str(path.parent.name)
+                        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                        cached = self._cache.get(key)
+                        if cached is None or cached[0] != sig:
+                            try:
+                                parsed = self._read_file(path, conv_id)
+                            except OSError:
+                                continue
+                            self._cache[key] = (sig, parsed)
+                            cached = self._cache[key]
+                        for row in cached[1]:
+                            rid = row["record_id"]
+                            if rid not in seen_records:
+                                seen_records.add(rid)
+                                all_rows.append(row)
+            for stale in list(self._cache.keys()):
+                if stale not in live:
+                    del self._cache[stale]
+            return [row for row in all_rows if row["at"] <= now_ts + 60]
+
+
+class WorkBuddyGatewayUsageReader:
+    """Directly read request-level token usage from local WorkBuddy Gateway stats.json."""
+
+    def __init__(self, stats_path=None):
+        self.stats_path = Path(stats_path) if stats_path is not None else (
+            Path.home() / "Library/Application Support/WorkBuddy Gateway/stats.json"
+        )
+        self._lock = threading.Lock()
+        self._signature = None
+        self._rows = []
+
+    def is_available(self):
+        return self.stats_path.is_file()
+
+    def _read(self):
+        data = json.loads(self.stats_path.read_text(encoding="utf-8", errors="ignore"))
+        reqs = data.get("requests") if isinstance(data, dict) else None
+        if not isinstance(reqs, list):
+            return []
+        rows = []
+        for idx, req in enumerate(reqs):
+            if not isinstance(req, dict):
+                continue
+            status = req.get("status")
+            if status is not None and str(status) != "200":
+                continue
+            model = str(req.get("model") or "").strip()
+            if not model:
+                continue
+            at = _epoch(req.get("at"))
+            if at is None:
+                continue
+            inp = _integer(req.get("inputTokens"))
+            out = _integer(req.get("outputTokens"))
+            read = min(inp, _integer(req.get("cachedTokens")))
+            total = max(inp + out, _integer(req.get("totalTokens")))
+            if total <= 0:
+                continue
+            rows.append({
+                "at": at,
+                "model": f"workbuddy/{model}" if "/" not in model else model,
+                "session": "workbuddy-gateway",
+                "record_id": f"wb:{idx}:{req.get('at')}:{model}",
+                "requests": 1,
+                "channel": "workbuddy",
+                "provider": "workbuddy",
+                "price_provider": "workbuddy",
+                "input": inp,
+                "output": out,
+                "cache_read": read,
+                "cache_write": 0,
+                "reasoning": None,
+                "total": total,
+            })
+        return rows
+
+    def records(self, now=None):
+        now_ts = (now or datetime.now(timezone.utc)).timestamp()
+        with self._lock:
+            try:
+                st = self.stats_path.stat()
+            except OSError:
+                return []
+            sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+            if self._signature != sig:
+                try:
+                    self._rows = self._read()
+                except (OSError, ValueError):
+                    return []
+                self._signature = sig
+            return [row for row in self._rows if row["at"] <= now_ts + 60]
+
+
+class PiUsageReader:
+    """Read per-message token usage from ~/.pi/agent/sessions/**/*.jsonl."""
+
+    def __init__(self, sessions_dir=None, skip_providers=()):
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else (Path.home() / ".pi/agent/sessions")
+        self.skip_providers = {str(p).strip().casefold() for p in skip_providers if str(p).strip()}
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def _read_file(self, path):
+        rows = []
+        session = str(path.relative_to(self.sessions_dir))
+        with path.open(encoding="utf-8", errors="ignore") as handle:
+            for line_no, raw in enumerate(handle, 1):
+                if '"usage"' not in raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                msg = event.get("message") if isinstance(event.get("message"), dict) else event
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                prov = str(msg.get("provider") or "").strip().casefold()
+                if prov in ("codex", "openai-codex") or prov in self.skip_providers:
+                    continue
+                if not prov:
+                    prov = "pi"
+                model = str(msg.get("model") or "unknown").strip() or "unknown"
+                inp = _integer(usage.get("input", usage.get("inputTokens")))
+                out = _integer(usage.get("output", usage.get("outputTokens")))
+                read = _integer(usage.get("cacheRead", usage.get("cachedInputTokens", 0)))
+                write = _integer(usage.get("cacheWrite", usage.get("cacheCreationTokens", 0)))
+                raw_reasoning = usage.get("reasoning", usage.get("reasoningTokens"))
+                reasoning = _integer(raw_reasoning) if raw_reasoning is not None else None
+                # Pi reports input = uncached input, totalTokens = input + output + cacheRead + cacheWrite.
+                total_input = inp + read + write
+                total = max(total_input + out, _integer(usage.get("totalTokens", usage.get("total_tokens"))))
+                if total <= 0:
+                    continue
+                at = _epoch(event.get("timestamp") or msg.get("timestamp"))
+                if at is None:
+                    ts = msg.get("timestamp")
+                    if isinstance(ts, (int, float)) and ts > 10**11:
+                        at = float(ts) / 1000.0
+                    elif isinstance(ts, (int, float)) and ts > 10**8:
+                        at = float(ts)
+                if at is None:
+                    continue
+                rows.append({
+                    "at": at,
+                    "model": f"{prov}/{model}" if "/" not in model else model,
+                    "session": f"pi:{session}",
+                    "record_id": f"pi:{session}:{line_no}",
+                    "requests": 1,
+                    "channel": prov,
+                    "provider": prov,
+                    "price_provider": prov,
+                    "input": total_input,
+                    "output": out,
+                    "cache_read": min(total_input, read),
+                    "cache_write": min(max(0, total_input - read), write),
+                    "reasoning": reasoning,
+                    "total": total,
+                })
+        return rows
+
+    def records(self, now=None):
+        with self._lock:
+            if not self.sessions_dir.is_dir():
+                return []
+            files = []
+            for directory, _, names in os.walk(self.sessions_dir):
+                for name in names:
+                    if name.endswith(".jsonl"):
+                        files.append(Path(directory) / name)
+            live = set()
+            all_rows = []
+            for path in files:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                key = str(path)
+                live.add(key)
+                sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = self._cache.get(key)
+                if cached is None or cached[0] != sig:
+                    try:
+                        parsed = self._read_file(path)
+                    except OSError:
+                        continue
+                    self._cache[key] = (sig, parsed)
+                    cached = self._cache[key]
+                all_rows.extend(cached[1])
+            for stale in list(self._cache.keys()):
+                if stale not in live:
+                    del self._cache[stale]
+            now = (now or datetime.now(timezone.utc)).timestamp()
+            return [row for row in all_rows if row["at"] <= now + 60]
+
+
+def _cost(row, channel, model, price_book):
+    raw_provider = str(row.get("provider") or "")
+    price_provider = str(row.get("price_provider") or ("codex" if channel == "OpenAI" else channel))
+    bare = model.split("/", 1)[-1]
+    if price_book and raw_provider and price_book.has_custom(raw_provider, bare):
+        rate = price_book.resolve(raw_provider, bare, row["at"], row["input"])
+    else:
+        rate = price_book.resolve(price_provider, bare, row["at"], row["input"]) if price_book else None
+    if not rate and price_book and raw_provider and raw_provider.casefold() != price_provider.casefold():
+        rate = price_book.resolve(raw_provider, bare, row["at"], row["input"])
+    if not rate or (rate[1] != "USD" and not (rate[1] == "CNY" and price_book.fx > 0)):
+        return None
+    rates = rate[0]
+    uncached = max(0, row["input"] - row["cache_read"] - row["cache_write"])
+    value = (uncached * rates["input"] + row["output"] * rates["output"]
+             + row["cache_read"] * rates["cacheRead"] + row["cache_write"] * rates["cacheWrite"]) / 1_000_000
+    return value / price_book.fx if rate[1] == "CNY" else value
+
+
+def daily_activity(records, now, price_book=None):
+    """Only recorded events; absent days are never asserted to be zero usage."""
+    now = now.astimezone(TZ)
+    today = now.date()
+    start = today - timedelta(days=today.weekday() + 25 * 7)
+    grouped = {}
+    for row in records:
+        day = datetime.fromtimestamp(row["at"], TZ).date()
+        if day < start or day > today or row["at"] > now.timestamp():
+            continue
+        model = row["model"]
+        channel, provider = _row_channel(row), _row_provider(row)
+        group = grouped.setdefault(day.isoformat(), {})
+        key = (provider, model)
+        item = group.setdefault(key, {"model": model, "channel": channel, "provider": provider, "total": 0,
+                                      "requests": 0, "cost": 0.0, "priced": True})
+        item["total"] += row["total"]
+        item["requests"] += row.get("requests", 1)
+        cost = _cost(row, channel, model, price_book)
+        if cost is None:
+            item["priced"] = False
+        else:
+            item["cost"] += cost
+    days = []
+    for day, models in sorted(grouped.items()):
+        entries = sorted(models.values(), key=lambda x: -x["total"])
+        days.append({"date": day, "models": [{"id": x["provider"] + ":" + x["model"],
+                    "name": x["model"].split("/", 1)[-1],
+                    "providerID": x["provider"],
+                    "source": channel_label(x["channel"]), "tokenCount": x["total"], "requestCount": x["requests"],
+                    "estimatedCostUSD": x["cost"] if x["priced"] else None} for x in entries]})
+    return {"startDate": start.isoformat(), "endDate": today.isoformat(), "days": days}
+
+
+def summarize(records, now, price_book=None):
+    now = now.astimezone(TZ)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    previous_month_end = month - timedelta(days=1)
+    periods = {"today": (today, today + timedelta(days=1), 24),
+               "week": (week, week + timedelta(days=7), 7),
+               "month": (month, (month.replace(day=28) + timedelta(days=4)).replace(day=1),
+                         ((month.replace(day=28) + timedelta(days=4)).replace(day=1) - month).days)}
+    results = {}
+    for period, (start, end, bucket_count) in periods.items():
+        previous_start = (today - timedelta(days=1) if period == "today" else
+                          week - timedelta(days=7) if period == "week" else previous_month_end.replace(day=1))
+        # Compare the same elapsed time, not a partial current period against a full old one.
+        previous_end = min(start, previous_start + (now - start))
+        models = {}
+        previous_total = 0
+        previous_models = {}
+        for row in records:
+            at = datetime.fromtimestamp(row["at"], TZ)
+            if previous_start <= at <= previous_end:
+                previous_total += row["total"]
+                previous_key = (_row_provider(row), row["model"])
+                previous_models[previous_key] = previous_models.get(previous_key, 0) + row["total"]
+            if not start <= at < end or at > now:
+                continue
+            model = row["model"]
+            channel = _row_channel(row)
+            provider = _row_provider(row)
+            key = (provider, model)
+            if key not in models:
+                models[key] = {"model": model, "channel": channel, "provider": provider, "requests": 0,
+                               "input": 0, "output": 0, "cache_read": 0,
+                               "cache_write": 0, "reasoning": 0, "reasoning_complete": True, "total": 0,
+                               "buckets": [0] * bucket_count, "cost_usd": 0.0, "priced": True}
+            item = models[key]
+            item["requests"] += row.get("requests", 1)
+            for field in ("input", "output", "cache_read", "cache_write", "total"):
+                item[field] += row[field]
+            if row["reasoning"] is None:
+                item["reasoning_complete"] = False
+            else:
+                item["reasoning"] += row["reasoning"]
+            index = at.hour if period == "today" else at.weekday() if period == "week" else at.day - 1
+            item["buckets"][index] += row["total"]
+            cost = _cost(row, channel, model, price_book)
+            if cost is None: item["priced"] = False
+            else: item["cost_usd"] += cost
+        for key, item in models.items():
+            item["previous_total"] = previous_models.get(key, 0)
+        by_channel = {}
+        for (provider, _), amount in previous_models.items():
+            by_channel[provider] = by_channel.get(provider, 0) + amount
+        results[period] = {"previous_total": previous_total, "previous_by_channel": by_channel,
+                           "models": sorted(models.values(), key=lambda x: -x["total"])}
+    return results

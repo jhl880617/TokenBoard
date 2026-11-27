@@ -1,0 +1,12 @@
+.DS_Store
+build/
+*.xcuserstate
+xcuserdata/
+.swiftpm/
+__pycache__/
+*.pyc
+.venv/
+*.log
+dist/
+*.egg-info/
+evidence/
