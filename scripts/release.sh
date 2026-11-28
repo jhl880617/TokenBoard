@@ -48,7 +48,7 @@ cat > "$NOTES" <<EOF
 - 附件：\`$(basename "$IPA")\`
 - SHA256：\`$(shasum -a 256 "$IPA" | cut -d' ' -f1)\`
 - 系统要求：iOS 26.0 及以上（工程 deployment target 为 26.0）
-- 小组件：自签后共享钥匙串 entitlement 通常会失效，主 App 可用、小组件可能显示离线
+- 小组件：**本 IPA 没有小组件**——重签后共享钥匙串 / App Group entitlement 必然失效，小组件停在离线占位，主 App 不受影响；需要小组件请 clone 后用自己的 Team 编译
 - 保真方式：clone 仓库，用自己的 Team 编译（见 README「构建与验证」）
 EOF
 

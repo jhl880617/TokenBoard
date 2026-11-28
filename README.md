@@ -73,7 +73,7 @@ xcrun simctl list devices available
 bash scripts/run-simulator.sh <模拟器-UDID>
 ```
 
-### 4. 打包未签名 IPA（供他人自签安装）
+### 4. 打包未签名 IPA（供他人自签安装，**无小组件**）
 
 ```sh
 bash scripts/build-ipa.sh        # 只打包 → dist/TokenBoard-<版本>-unsigned.ipa
@@ -83,7 +83,8 @@ bash scripts/release.sh v1.0.0   # 打包 + push + 打 tag + 建 Release 并挂�
 - IPA **不进 git 历史**，只作为 GitHub Release 附件发布（`dist/` 已在 `.gitignore` 中）。
 - 未签名包不含构建者证书与 provisioning profile，用 Sideloadly / Esign / AltStore 等以自己的 Apple ID 重签即可安装。
 - **系统要求 iOS 26.0 及以上**（工程 deployment target 为 26.0）。
-- 自签后共享钥匙串 / App Group 的 entitlement 通常会失效：主 App 正常，小组件可能显示离线。想保留小组件，请按第 3 节 clone 后用自己的 Team 编译。
+- ⚠️ **自签安装的 IPA 没有小组件**：包里虽然带着 `TokenBoardWidget.appex`，但小组件要靠共享钥匙串 / App Group 读取快照，这组 entitlement 绑定构建者的 Team（`AR87SV64X8`），重签后必然失效——小组件会一直停在离线占位，主 App 功能不受影响。
+- 需要小组件：不要用这个 IPA，按第 3 节 clone 仓库，用**你自己的 Team** 编译安装。
 
 ## 开源协议
 
