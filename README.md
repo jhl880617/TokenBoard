@@ -73,6 +73,18 @@ xcrun simctl list devices available
 bash scripts/run-simulator.sh <模拟器-UDID>
 ```
 
+### 4. 打包未签名 IPA（供他人自签安装）
+
+```sh
+bash scripts/build-ipa.sh        # 只打包 → dist/TokenBoard-<版本>-unsigned.ipa
+bash scripts/release.sh v1.0.0   # 打包 + push + 打 tag + 建 Release 并挂上 IPA
+```
+
+- IPA **不进 git 历史**，只作为 GitHub Release 附件发布（`dist/` 已在 `.gitignore` 中）。
+- 未签名包不含构建者证书与 provisioning profile，用 Sideloadly / Esign / AltStore 等以自己的 Apple ID 重签即可安装。
+- **系统要求 iOS 26.0 及以上**（工程 deployment target 为 26.0）。
+- 自签后共享钥匙串 / App Group 的 entitlement 通常会失效：主 App 正常，小组件可能显示离线。想保留小组件，请按第 3 节 clone 后用自己的 Team 编译。
+
 ## 开源协议
 
 本项目采用 [MIT License](LICENSE) 开源，可自由 Fork、修改与分发。第三方组件许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
