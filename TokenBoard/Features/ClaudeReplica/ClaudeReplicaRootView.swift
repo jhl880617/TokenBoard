@@ -32,6 +32,7 @@ struct ClaudeReplicaRootView: View {
     @State private var connectionStage = AppConnectionStage.unpaired
 
     @State private var dockMenuTab: ClaudeDockTab?
+    @State private var dockBarVisualHeight: CGFloat = 0
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
 
@@ -339,6 +340,9 @@ struct ClaudeReplicaRootView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
+        }
         .padding(.bottom, -6)
         .background(ClaudePalette.canvas)
     }
@@ -678,6 +682,7 @@ struct ClaudeReplicaRootView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .environment(\.boardBottomBarHeight, showsDock(for: rootPage) ? dockBarVisualHeight : 0)
                 .frame(width: viewportWidth)
                 .frame(maxHeight: .infinity)
                 .background(ClaudePalette.canvas.ignoresSafeArea())

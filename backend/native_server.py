@@ -37,6 +37,7 @@ if __package__:
         summarize,
     )
     from .pricing import PriceBook, _num
+    from .fx_rates import FxRateStore
     from .quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
     from .remote_prices import RemotePriceCatalog
     from .workbuddy_points import WorkBuddyPoints
@@ -56,6 +57,7 @@ else:
         summarize,
     )
     from pricing import PriceBook, _num
+    from fx_rates import FxRateStore
     from quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
     from remote_prices import RemotePriceCatalog
     from workbuddy_points import WorkBuddyPoints
@@ -363,6 +365,7 @@ class SnapshotSource:
         self.remote_catalog = RemotePriceCatalog(self.config_dir)
         self._lock = threading.Lock()
         self._price_lock = threading.Lock()
+        self.fx_store = FxRateStore(self.config_dir, lock=self._price_lock)
         self._last = None
         self._last_at = 0
         self._retry_at = 0
@@ -497,6 +500,7 @@ class SnapshotSource:
         official, custom, merged = self._load_price_tables()
         book = PriceBook(merged)
         official_list = []
+        listed_keys = set()
         off_cur_map = {str(k).lower(): str(v).upper() for k, v in (official.get("providerCurrency") or {}).items()}
         for prov, spec in (official.get("providers") or {}).items():
             if not isinstance(spec, dict):
@@ -508,7 +512,24 @@ class SnapshotSource:
                     continue
                 rates = self._extract_preview_rates(mod_val, prov_cur)
                 if rates:
-                    official_list.append({"provider": prov, "model": mod_name, **rates})
+                    official_list.append({"provider": prov, "model": mod_name,
+                                          "source": "builtin", **rates})
+                    listed_keys.add((str(prov).casefold(), str(mod_name).casefold()))
+
+        # 线上价格库（litellm / openrouter）也纳入列表：用户能从库里挑模型，而不是手填价格。
+        remote_list = []
+        for prov, spec in (self.remote_catalog.load_cached().get("providers") or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            prov_cur = str(spec.get("currency") or "USD").upper()
+            models = spec.get("models") if isinstance(spec.get("models"), dict) else spec
+            for mod_name, mod_val in models.items():
+                if (str(prov).casefold(), str(mod_name).casefold()) in listed_keys:
+                    continue
+                rates = self._extract_preview_rates(mod_val, prov_cur)
+                if rates:
+                    remote_list.append({"provider": prov, "model": mod_name,
+                                        "source": "litellm", **rates})
 
         custom_list = []
         for prov, spec in (custom.get("providers") or {}).items():
@@ -519,9 +540,11 @@ class SnapshotSource:
             for mod_name, mod_val in models.items():
                 rates = self._extract_preview_rates(mod_val, prov_cur)
                 if rates:
-                    custom_list.append({"provider": prov, "model": mod_name, **rates})
+                    custom_list.append({"provider": prov, "model": mod_name,
+                                         "source": "custom", **rates})
 
         unpriced_map = {}
+        used_providers = set()
         snap = None
         try:
             snap = self.read()
@@ -533,7 +556,11 @@ class SnapshotSource:
                 if not isinstance(period_block, dict):
                     continue
                 for m in period_block.get("models") or []:
-                    if not isinstance(m, dict) or m.get("estimatedCostUSD") is not None:
+                    if not isinstance(m, dict):
+                        continue
+                    if str(m.get("providerID") or "").strip():
+                        used_providers.add(str(m["providerID"]).strip().lower())
+                    if m.get("estimatedCostUSD") is not None:
                         continue
                     prov = str(m.get("providerID") or "").strip()
                     name = str(m.get("name") or "").strip()
@@ -555,6 +582,8 @@ class SnapshotSource:
                 if not isinstance(day, dict):
                     continue
                 for m in day.get("models") or []:
+                    # 不再从历史日历收集 provider：那里有半年前的一次性记录，
+                    # 会让选择器出现早已不用、也没装的来源。
                     if not isinstance(m, dict) or m.get("estimatedCostUSD") is not None:
                         continue
                     prov = str(m.get("providerID") or "").strip()
@@ -572,11 +601,17 @@ class SnapshotSource:
                         }
         unpriced_list = sorted(unpriced_map.values(), key=lambda x: (-x["tokenCount"], x["provider"], x["model"]))
         remote_doc = self.remote_catalog.load_cached()
+        fx = self.fx_store.load()
         return {
             "fxUsdCny": book.fx,
+            "fxUpdatedAt": fx.get("updatedAt"),
+            "fxSource": fx.get("source"),
             "official": official_list,
+            "remote": remote_list,
             "custom": custom_list,
             "unpriced": unpriced_list,
+            # 实际读到过的 CLI 来源：价格页的 provider 选择只该列这些。
+            "providers": sorted(used_providers),
             "remoteSyncedAt": remote_doc.get("syncedAt"),
             "remoteSource": remote_doc.get("source"),
             "remoteModelCount": int(remote_doc.get("modelCount") or 0),
@@ -584,6 +619,7 @@ class SnapshotSource:
 
     def sync_remote_prices(self):
         self.remote_catalog.sync(force=True)
+        self.fx_store.sync(force=True)
         self.invalidate_cache()
         return self.prices_payload()
 
@@ -1533,11 +1569,13 @@ def main(*, host: str | None = None, port: int | None = None):
     secret = ensure_api_token(CONF)
     source = build_default_source(CONF)
     source.remote_catalog.sync_if_stale_async(source.invalidate_cache)
+    source.fx_store.sync_if_stale_async(source.invalidate_cache)
 
     def archive_loop():
         while True:
             try:
                 source.remote_catalog.sync_if_stale_async(source.invalidate_cache)
+                source.fx_store.sync_if_stale_async(source.invalidate_cache)
                 source.read()
             except Exception:
                 # The API retries and reports unavailable if archival still fails.

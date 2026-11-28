@@ -27,14 +27,24 @@ class QuotaCollectorsChecks(unittest.TestCase):
                     },
                 },
             }) + "\n", encoding="utf-8")
-            acc = collect_codex_account(codex_cli="/nonexistent/codex", sessions_dir=sessions)
+            import quota_collectors as _qc
+            _qc._ENDPOINT_CACHE.clear()
+            acc = collect_codex_account(
+                codex_cli="/nonexistent/codex",
+                sessions_dir=sessions,
+                auth_path=sessions / "no-auth.json",
+            )
             self.assertIsNotNone(acc)
             self.assertEqual(acc["id"], "codex")
             self.assertEqual(acc["plan"], "Plus")
             self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.85)
             self.assertAlmostEqual(acc["windows"][1]["remaining"], 0.20)
 
-            self.assertIsNone(collect_codex_account(codex_cli="/nonexistent/codex", sessions_dir=Path(directory) / "missing"))
+            self.assertIsNone(collect_codex_account(
+                codex_cli="/nonexistent/codex",
+                sessions_dir=Path(directory) / "missing",
+                auth_path=Path(directory) / "no-auth.json",
+            ))
 
     def test_workbuddy_status_direct_and_points_integration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -60,3 +70,175 @@ class QuotaCollectorsChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EndpointQuotaChecks(unittest.TestCase):
+    """Grok / Antigravity / Codex 官方额度端点：只靠登录态，不需要 API Key。"""
+
+    def setUp(self):
+        import os as _os
+        from unittest import mock
+        self.os = _os
+        self.mock = mock
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+        import quota_collectors as qc
+        self.qc = qc
+        qc._ENDPOINT_CACHE.clear()
+
+    def tearDown(self):
+        self.qc._ENDPOINT_CACHE.clear()
+
+    def test_grok_billing_credits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "auth.json").write_text(json.dumps({"tokens": {"access_token": "abc"}}), encoding="utf-8")
+            seen = {}
+
+            def fake_http(url, **kwargs):
+                seen["url"] = url
+                seen["token"] = kwargs.get("token")
+                return {"creditUsagePercent": 28, "plan": "X Premium", "periodEnd": 1796201181}
+
+            with self.mock.patch.object(self.qc, "_http_json", fake_http):
+                acc = self.qc.collect_grok_account(root)
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["id"], "grok")
+            self.assertEqual(acc["plan"], "X Premium")
+            self.assertEqual(seen["token"], "abc")
+            self.assertIn("/v1/billing", seen["url"])
+            self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.72)
+            self.assertEqual(acc["windows"][0]["id"], "weekly-0")
+            self.assertEqual(acc["windows"][0]["resetAt"], "2026-12-02T08:46:21Z")
+
+    def test_grok_without_login_or_percentage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(self.qc.collect_grok_account(root))
+            (root / "auth.json").write_text(json.dumps({"access_token": "abc"}), encoding="utf-8")
+            with self.mock.patch.object(self.qc, "_http_json", lambda *a, **k: {"creditUsagePercent": 40}):
+                self.qc._ENDPOINT_CACHE.clear()
+                acc = self.qc.collect_grok_account(root)
+            self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.6)
+            with self.mock.patch.object(self.qc, "_http_json", lambda *a, **k: {"unexpected": 1}):
+                self.qc._ENDPOINT_CACHE.clear()
+                self.assertIsNone(self.qc.collect_grok_account(root))
+
+    def test_antigravity_quota_buckets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "oauth_creds.json").write_text(json.dumps({"access_token": "g-token"}), encoding="utf-8")
+            now = datetime.now(timezone.utc).timestamp()
+
+            def fake_http(url, **kwargs):
+                if url.endswith("loadCodeAssist"):
+                    return {"cloudaicompanionProject": "proj-1", "currentTier": {"name": "Google AI Pro"}}
+                return {"buckets": [
+                    {"modelId": "gemini-4-neon", "remainingFraction": 0.92, "resetsAt": now + 3600},
+                    {"modelId": "gemini-4-neon", "remainingFraction": 0.59, "resetsAt": now + 5 * 86400},
+                    {"modelId": "claude-sonnet", "remainingFraction": 0.8, "resetsAt": now + 3 * 86400},
+                    {"modelId": "bad", "remainingFraction": None},
+                ]}
+
+            with self.mock.patch.object(self.qc, "_http_json", fake_http):
+                acc = self.qc.collect_antigravity_account(root)
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["id"], "antigravity")
+            self.assertEqual(acc["plan"], "Google AI Pro")
+            windows = {w["id"]: w for w in acc["windows"]}
+            self.assertEqual(list(windows), ["gemini-5h", "gemini-weekly", "3p-weekly"])
+            self.assertAlmostEqual(windows["gemini-5h"]["remaining"], 0.92)
+            self.assertAlmostEqual(windows["gemini-weekly"]["remaining"], 0.59)
+            self.assertAlmostEqual(windows["3p-weekly"]["remaining"], 0.8)
+            self.assertEqual(windows["gemini-5h"]["title"], "5 小时额度")
+
+    def test_codex_usage_endpoint_preferred(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            auth = root / "codex-auth.json"
+            auth.write_text(json.dumps({"tokens": {"access_token": "t", "account_id": "acc-1"}}), encoding="utf-8")
+            payload = {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 21, "limit_window_seconds": 18000, "reset_at": 1795851441},
+                    "secondary_window": {"used_percent": 44, "limit_window_seconds": 604800, "reset_at": 1796201181},
+                },
+                "credits": {"available_count": 2},
+            }
+            seen = {}
+
+            def fake_http(url, **kwargs):
+                seen["url"] = url
+                seen["headers"] = kwargs.get("headers") or {}
+                return payload
+
+            with self.mock.patch.object(self.qc, "_http_json", fake_http):
+                acc = self.qc.collect_codex_account(
+                    codex_cli="/nonexistent/codex",
+                    sessions_dir=root / "missing",
+                    auth_path=auth,
+                )
+            self.assertIn("/backend-api/wham/usage", seen["url"])
+            self.assertEqual(seen["headers"].get("chatgpt-account-id"), "acc-1")
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["plan"], "Plus")
+            self.assertEqual(acc["resetCredits"], 2)
+            self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.79)
+            self.assertAlmostEqual(acc["windows"][1]["remaining"], 0.56)
+
+    def test_native_accounts_include_endpoint_providers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            grok = root / "grok"
+            gemini = root / "gemini"
+            grok.mkdir()
+            gemini.mkdir()
+            (grok / "auth.json").write_text(json.dumps({"access_token": "g"}), encoding="utf-8")
+            (gemini / "oauth_creds.json").write_text(json.dumps({"access_token": "a"}), encoding="utf-8")
+
+            def fake_http(url, **kwargs):
+                if url.endswith("loadCodeAssist"):
+                    return {"cloudaicompanionProject": "p"}
+                if url.endswith("retrieveUserQuota"):
+                    return {"buckets": [{"modelId": "gemini-4", "remainingFraction": 1.0}]}
+                return {"creditUsagePercent": 0.1, "plan": "X Premium"}
+
+            with self.mock.patch.object(self.qc, "_http_json", fake_http):
+                accounts, balances, _ = self.qc.collect_native_accounts(
+                    codex_cli="/nonexistent/codex",
+                    codex_sessions_dir=root / "missing",
+                    kiro_cli="/nonexistent/kiro-cli",
+                    kiro_dir=root / "missing",
+                    include_workbuddy=False,
+                    grok_dir=grok,
+                    gemini_dir=gemini,
+                )
+            ids = [a["id"] for a in accounts]
+            self.assertIn("grok", ids)
+            self.assertIn("antigravity", ids)
+            self.assertEqual(balances, [])
+
+    def test_antigravity_cli_usage_table(self):
+        output = (
+            "Gemini Models\tWeekly Limit Remaining\t59%\t2026-12-03T14:23:09Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t92%\t2026-11-28T06:33:28Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        )
+        acc = self.qc.parse_antigravity_usage(output)
+        self.assertIsNotNone(acc)
+        windows = {w["id"]: w for w in acc["windows"]}
+        self.assertEqual(list(windows), ["gemini-5h", "gemini-weekly"])
+        self.assertAlmostEqual(windows["gemini-5h"]["remaining"], 0.92)
+        self.assertEqual(windows["gemini-weekly"]["resetAt"], "2026-12-03T14:23:09Z")
+        self.assertIsNone(self.qc.parse_antigravity_usage("Usage unavailable"))
+        self.assertIsNone(self.qc.parse_antigravity_usage("Gemini Models\tWeekly Limit Remaining\tn/a\t2026-12-03T14:23:09Z"))
+
+    def test_antigravity_falls_back_to_cli_after_endpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.qc._AGY_STATE.update({"value": {"id": "antigravity", "name": "Antigravity", "plan": "Antigravity",
+                                                 "symbol": "circle", "windows": []}, "updated": 1e12, "thread": None})
+            acc = self.qc.collect_antigravity_account(root)
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["id"], "antigravity")
+            self.qc._AGY_STATE.update({"value": None, "updated": 0.0, "thread": None})

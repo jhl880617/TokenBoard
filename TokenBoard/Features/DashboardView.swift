@@ -17,6 +17,7 @@ struct DashboardView: View {
     @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
     var body: some View {
         if onOpenSidebar != nil {
@@ -141,6 +142,11 @@ struct DashboardView: View {
                     scrollProxy.scrollTo("dashboard.scroll.footer", anchor: .bottom)
                 }
                 #endif
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // dock 是叠在页面之上的，外层安全区不会传进 NavigationStack；
+                // 这里按实测 dock 高度让出空间，避免「更新于」被底部 dock 盖住。
+                Color.clear.frame(height: bottomBarHeight)
             }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let onOpenSidebar {

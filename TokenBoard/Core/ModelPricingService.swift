@@ -10,6 +10,8 @@ struct ModelPriceEntry: Codable, Identifiable, Hashable, Sendable {
     var cacheWrite: Double
     var hasSchedule: Bool? = nil
     var hasTiers: Bool? = nil
+    /// builtin / custom / litellm —— 这一行价格从哪来
+    var source: String? = nil
 
     var id: String { "\(provider.lowercased())::\(model.lowercased())" }
 
@@ -31,8 +33,13 @@ struct UnpricedModelItem: Codable, Identifiable, Hashable, Sendable {
 struct ModelPricesPayload: Codable, Equatable, Sendable {
     let fxUsdCny: Double
     let official: [ModelPriceEntry]
+    var remote: [ModelPriceEntry] = []
     let custom: [ModelPriceEntry]
     let unpriced: [UnpricedModelItem]
+    /// 实际读到过使用记录的 CLI 来源（后端采集），provider 选择器只列这些
+    var providers: [String] = []
+    var fxUpdatedAt: String? = nil
+    var fxSource: String? = nil
     var remoteSyncedAt: String? = nil
     var remoteSource: String? = nil
     var remoteModelCount: Int? = nil

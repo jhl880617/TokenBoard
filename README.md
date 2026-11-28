@@ -10,7 +10,7 @@
 
 | 模块 | 当前能力 |
 |---|---|
-| **订阅额度与直读探测** | 电脑安装 `tbcode` 后直接探测实时剩余额度（Codex、Kiro）并直读本机已登录 CLI（Claude Code、Codex、Pi、Grok、Antigravity 等）的本地用量账本，无需依赖第三方额度常驻工具 |
+| **订阅额度与直读探测** | 电脑安装 `tbcode` 后直接探测实时剩余额度（Codex、Grok、Antigravity、Kiro）并直读本机已登录 CLI（Claude Code、Codex、Pi、Grok、Antigravity 等）的本地用量账本，无需依赖第三方额度常驻工具 |
 | **万能余额与机场流量** | 内置通用端点/字段/币种自动探测，支持官方 API（OpenAI / Anthropic / DeepSeek / OpenRouter 等）与第三方中转站；支持直接输入或扫码导入 VPN 机场订阅，按 `GB` 流量自动显示进度条与到期时间；兼容读取本机代理积分 |
 | **模型用量与远端定价** | 近 26 周每日活动热力图、按来源与周期筛选统计；内置 `backend/official_prices.json` 并每日自动拉取官方 API 定价（LiteLLM 主源 + OpenRouter 兜底），未知价格标注 **「价格待填写」**，支持 App 内一键补录或批量填充 |
 | **Chat（双通道）** | **直连 API（手机独立可用）**：无需连接 Mac，钥匙串加密保存 API Key，直连 OpenAI / DeepSeek / OpenRouter / Anthropic / Google Gemini 或兼容中转，支持官方原生联网搜索（`web_search_preview` / `web_search_20250305` / `google_search` / OpenRouter Web）与通用检索 / Tavily 兜底<br>**Mac 网关**：连接本地 `tbcode` 守护，复用 Mac 上 `pi` 的模型配置、AnySearch 联网搜索与 SQLite 会话历史 |

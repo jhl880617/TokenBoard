@@ -11,30 +11,62 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
 
 
+# 各家 CLI 给模型名加的“脚手架”后缀：不是模型本身的差别，价格与基座模型一致。
+# 例：grok-4.7-build → grok-4.7；gemini-4-hydrogen-tiered-high → gemini-4-hydrogen。
+_SCAFFOLD_SUFFIXES = (
+    "-tiered-low",
+    "-tiered-medium",
+    "-tiered-high",
+    "-tiered-max",
+    "-tiered-xhigh",
+    "-build",
+    "-agy",
+    "-low",
+    "-medium",
+    "-high",
+    "-max",
+    "-xhigh",
+)
+
+
+def _strip_scaffold_suffix(core):
+    """剥掉一层脚手架后缀；剥不动时返回 None。"""
+    low = core.casefold()
+    for suffix in _SCAFFOLD_SUFFIXES:
+        if low.endswith(suffix) and len(core) > len(suffix):
+            return core[: -len(suffix)]
+    return None
+
+
 def _candidate_keys(model):
-    """生成模型名查找候选顺序：原始名 → 去 provider/ 前缀 → 数字间 . 与 - 互换 → 剥离档位后缀。"""
+    """生成模型名查找候选顺序：原始名 → 去 provider/ 前缀 → 数字间 . 与 - 互换 → 逐层剥离脚手架后缀。"""
     raw = str(model or "").strip()
     if not raw:
         return []
     candidates = [raw]
-    bare = raw.split("/", 1)[-1] if "/" in raw else raw
-    if bare not in candidates:
-        candidates.append(bare)
-    dot_ver = re.sub(r"(?<=\d)-(?=\d)", ".", bare)
-    dash_ver = re.sub(r"(?<=\d)\.(?=\d)", "-", bare)
-    for variant in (dot_ver, dash_ver):
-        if variant not in candidates:
-            candidates.append(variant)
-    # Strip trailing effort suffixes like -low / -medium / -high / -max / -xhigh
-    stripped = re.sub(r"-(low|medium|high|max|xhigh)$", "", bare, flags=re.IGNORECASE)
-    if stripped and stripped != bare:
+
+    def add(name):
+        if not name:
+            return
         for variant in (
-            stripped,
-            re.sub(r"(?<=\d)-(?=\d)", ".", stripped),
-            re.sub(r"(?<=\d)\.(?=\d)", "-", stripped),
+            name,
+            re.sub(r"(?<=\d)-(?=\d)", ".", name),
+            re.sub(r"(?<=\d)\.(?=\d)", "-", name),
         ):
             if variant not in candidates:
                 candidates.append(variant)
+
+    bare = raw.split("/", 1)[-1] if "/" in raw else raw
+    if bare not in candidates:
+        candidates.append(bare)
+    add(bare)
+    core = bare
+    for _ in range(6):
+        stripped = _strip_scaffold_suffix(core)
+        if not stripped:
+            break
+        core = stripped
+        add(core)
     return candidates
 
 

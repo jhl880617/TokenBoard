@@ -5,6 +5,7 @@ struct ModelPricingView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
     @State private var payload: ModelPricesPayload?
     @State private var isLoading = false
@@ -65,17 +66,85 @@ struct ModelPricingView: View {
         }
     }
 
-    private var filteredOfficial: [ModelPriceEntry] {
-        guard let official = payload?.official else { return [] }
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = official.sorted {
+    private var libraryEntries: [ModelPriceEntry] {
+        guard let payload else { return [] }
+        var seen = Set<String>()
+        var merged: [ModelPriceEntry] = []
+        for entry in payload.official + payload.remote where seen.insert(entry.id).inserted {
+            merged.append(entry)
+        }
+        return merged
+    }
+
+    /// 价格库 = 内置官方价格 + 线上同步价格（litellm/openrouter），去重后展示。
+    private var filteredLibrary: [ModelPriceEntry] {
+        let base = libraryEntries.sorted {
             if $0.provider != $1.provider { return $0.provider < $1.provider }
             return $0.model < $1.model
         }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
         return base.filter {
             $0.model.lowercased().contains(q) || $0.provider.lowercased().contains(q)
         }
+    }
+
+    /// 只列真正读到过使用记录的 CLI 来源（后端 `providers`），没装/没数据的不出现。
+    private var providerOptions: [String] {
+        var seen = Set<String>()
+        var detected: [String] = []
+        for id in payload?.providers ?? [] {
+            let key = id.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            detected.append(key)
+        }
+        let order = Self.providerOrder
+        return detected.sorted { lhs, rhs in
+            let l = order.firstIndex(of: lhs) ?? order.count
+            let r = order.firstIndex(of: rhs) ?? order.count
+            return l == r ? lhs < rhs : l < r
+        }
+    }
+
+    private static let providerOrder = [
+        "claude-code", "codex", "antigravity", "grok", "workbuddy", "deepseek", "kimi", "openrouter"
+    ]
+
+    static func providerTitle(_ id: String) -> String {
+        switch id.lowercased() {
+        case "claude-code", "claude_code": return "Claude Code"
+        case "codex", "openai-codex": return "Codex"
+        case "antigravity": return "Antigravity"
+        case "grok": return "Grok"
+        case "workbuddy": return "WorkBuddy"
+        case "deepseek": return "DeepSeek"
+        case "kimi", "moonshot": return "Kimi"
+        case "openrouter": return "OpenRouter"
+        case "ciyuan": return "Ciyuan"
+        case "command-code": return "Command Code"
+        case "trytokenfactory": return "Token Factory"
+        case "devin": return "Devin"
+        default: return id
+        }
+    }
+
+    static func numberText(_ value: Double) -> String {
+        if value == 0 { return "0" }
+        var text = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), value)
+        while text.last == "0" { text.removeLast() }
+        if text.last == "." { text.removeLast() }
+        return text
+    }
+
+    private var fxAutoUpdateNote: String? {
+        guard let payload else { return nil }
+        var parts: [String] = []
+        if let source = payload.fxSource, !source.isEmpty { parts.append(source) }
+        if let raw = payload.fxUpdatedAt,
+           let date = Self.isoFractionalFormatter.date(from: raw) ?? Self.isoFormatter.date(from: raw) {
+            parts.append(date.formatted(.relative(presentation: .named)))
+        }
+        return parts.isEmpty ? nil : "汇率自动更新 · " + parts.joined(separator: " · ")
     }
 
     private var customList: [ModelPriceEntry] {
@@ -90,8 +159,9 @@ struct ModelPricingView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
                     if let errorMessage {
                         Text(errorMessage)
                             .font(BoardFont.sans(13))
@@ -128,7 +198,7 @@ struct ModelPricingView: View {
 
                         officialHeaderRow
                         if showOfficialSection {
-                            officialCard
+                            libraryCard
                         }
                     } else if dashboardStore.snapshot?.isDemo == true {
                         demoUnavailableCard
@@ -140,10 +210,28 @@ struct ModelPricingView: View {
                         isRefreshing: isLoading || isSyncingRemote
                     )
                     .padding(.top, 18)
+                    .id("pricing.footer")
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
                 .padding(.bottom, 36)
+            }
+            .task(id: payload?.remoteSyncedAt) {
+                #if DEBUG
+                guard ProcessInfo.processInfo.arguments.contains("--claude-pricing-bottom") else { return }
+                try? await Task.sleep(for: .milliseconds(300))
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { scrollProxy.scrollTo("pricing.footer", anchor: .bottom) }
+                #endif
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // 底部 dock 叠在页面之上，导航栈级别的安全区传不进这层 ScrollView，
+                // 推入的价格页只能自己让出高度，否则最后一屏（「更新于」）会被盖住。
+                if bottomBarHeight > 0 {
+                    Color.clear.frame(height: bottomBarHeight)
+                }
+            }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(title: "模型价格", leading: .back { dismiss() }) {
@@ -191,6 +279,8 @@ struct ModelPricingView: View {
         .sheet(item: $editorTarget) { target in
             ModelPriceEditorSheet(
                 draft: target,
+                library: libraryEntries,
+                providers: providerOptions,
                 onSaved: { updated in
                     payload = updated
                     Task { await dashboardStore.reloadNow() }
@@ -215,12 +305,17 @@ struct ModelPricingView: View {
                     .font(BoardFont.sans(13, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
                 if let count = payload?.remoteModelCount, count > 0 {
-                    Text("已同步 \(payload?.remoteSource ?? "官方") 价格库（\(count) 个模型），自定义优先")
+                    Text("价格库 \(count) 个模型（\(payload?.remoteSource ?? "线上")），查不到才需手填")
                         .font(BoardFont.sans(12))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                 } else {
                     Text("自定义规则覆盖内置官方价格，保存后自动重算账单")
                         .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                }
+                if let note = fxAutoUpdateNote {
+                    Text(note)
+                        .font(BoardFont.sans(11))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                 }
             }
@@ -313,8 +408,7 @@ struct ModelPricingView: View {
         .claudeCard()
     }
 
-    private var officialHeaderRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var officialHeaderRow: some View {        VStack(alignment: .leading, spacing: 10) {
             Button {
                 ClaudeHaptics.impact()
                 withAnimation(.snappy(duration: 0.22)) {
@@ -322,7 +416,7 @@ struct ModelPricingView: View {
                 }
             } label: {
                 HStack {
-                    ClaudeSectionHeader(title: "官方参考价格（\(filteredOfficial.count)）", leading: 4, top: 22, bottom: 0)
+                    ClaudeSectionHeader(title: "模型价格库（\(filteredLibrary.count)）", leading: 4, top: 22, bottom: 0)
                     Spacer()
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
@@ -339,7 +433,7 @@ struct ModelPricingView: View {
                 HStack(spacing: 8) {
                     ClaudeGlyph.search.sized(15)
                         .foregroundStyle(ClaudePalette.tertiaryInk)
-                    TextField("搜索模型名或来源（如 opus、antigravity）", text: $searchQuery)
+                    TextField("搜索模型名或来源（如 opus、grok）", text: $searchQuery)
                         .font(BoardFont.sans(14))
                         .foregroundStyle(ClaudePalette.ink)
                         .autocorrectionDisabled()
@@ -364,19 +458,19 @@ struct ModelPricingView: View {
         }
     }
 
-    private var officialCard: some View {
+    private var libraryCard: some View {
         LazyVStack(spacing: 0) {
-            if filteredOfficial.isEmpty {
-                Text("未找到匹配的官方模型价格")
+            if filteredLibrary.isEmpty {
+                Text("未找到匹配的模型价格")
                     .font(BoardFont.sans(13))
                     .foregroundStyle(ClaudePalette.tertiaryInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 16)
             } else {
-                ForEach(Array(filteredOfficial.enumerated()), id: \.element.id) { index, entry in
+                ForEach(Array(filteredLibrary.enumerated()), id: \.element.id) { index, entry in
                     priceRow(entry: entry, isCustom: false)
-                    if index + 1 < filteredOfficial.count {
+                    if index + 1 < filteredLibrary.count {
                         ClaudeDivider(leading: 18, trailing: 18)
                     }
                 }
@@ -462,7 +556,7 @@ struct ModelPricingView: View {
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-pricing-demo") || args.contains("--claude-pricing-editor-demo") {
-            payload = Self.debugSamplePayload
+            payload = args.contains("--claude-pricing-many-proof") ? Self.manyProofPayload : Self.debugSamplePayload
             if args.contains("--claude-pricing-editor-demo"), editorTarget == nil, let first = Self.debugSamplePayload.unpriced.first {
                 editorTarget = PriceEditorDraft(
                     provider: first.provider,
@@ -504,16 +598,54 @@ struct ModelPricingView: View {
             ModelPriceEntry(provider: "antigravity", model: "claude-sonnet-5-5", currency: "USD", input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75),
             ModelPriceEntry(provider: "codex", model: "gpt-5.3-codex", currency: "USD", input: 1.75, output: 14, cacheRead: 0.175, cacheWrite: 0)
         ],
+        remote: [
+            ModelPriceEntry(provider: "grok", model: "grok-4.7", currency: "USD", input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0, source: "litellm"),
+            ModelPriceEntry(provider: "grok", model: "grok-4.7-latest", currency: "USD", input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0, source: "litellm"),
+            ModelPriceEntry(provider: "antigravity", model: "gemini-4-hydrogen", currency: "USD", input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0, source: "litellm")
+        ],
         custom: [
             ModelPriceEntry(provider: "workbuddy", model: "deepseek-v4.1-flash", currency: "CNY", input: 1.2, output: 2.4, cacheRead: 0.2, cacheWrite: 0)
         ],
         unpriced: [
             UnpricedModelItem(provider: "antigravity", model: "gemini-pro-orchestrator-neon", source: "Antigravity", tokenCount: 1_840_000, requestCount: 42)
         ],
+        providers: ["antigravity", "codex", "deepseek", "devin", "grok", "workbuddy"],
+        fxUpdatedAt: "2026-11-28T09:00:00Z",
+        fxSource: "open.er-api.com",
         remoteSyncedAt: "2026-11-25T02:00:00Z",
         remoteSource: "litellm",
         remoteModelCount: 1850
     )
+
+    /// 长列表样本：只用于在模拟器里验证「最后一屏不被 dock 遮住」。
+    private static var manyProofPayload: ModelPricesPayload {
+        var rows: [ModelPriceEntry] = []
+        for index in 1...40 {
+            rows.append(ModelPriceEntry(
+                provider: index.isMultiple(of: 2) ? "codex" : "antigravity",
+                model: "proof-model-\(index)",
+                currency: "USD",
+                input: Double(index),
+                output: Double(index) * 3,
+                cacheRead: Double(index) / 10,
+                cacheWrite: 0
+            ))
+        }
+        let base = debugSamplePayload
+        return ModelPricesPayload(
+            fxUsdCny: base.fxUsdCny,
+            official: base.official + rows,
+            remote: base.remote,
+            custom: base.custom,
+            unpriced: base.unpriced,
+            providers: base.providers,
+            fxUpdatedAt: base.fxUpdatedAt,
+            fxSource: base.fxSource,
+            remoteSyncedAt: base.remoteSyncedAt,
+            remoteSource: base.remoteSource,
+            remoteModelCount: base.remoteModelCount
+        )
+    }
     #endif
 
     private func syncRemotePrices() async {
@@ -545,22 +677,39 @@ struct ModelPricingView: View {
     }
 
     private func formatNumber(_ value: Double) -> String {
-        if value == 0 { return "0" }
-        var text = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), value)
-        while text.last == "0" { text.removeLast() }
-        if text.last == "." { text.removeLast() }
-        return text
+        Self.numberText(value)
     }
 }
 
 private struct ModelPriceEditorSheet: View {
     @State var draft: ModelPricingView.PriceEditorDraft
+    let library: [ModelPriceEntry]
+    let providers: [String]
     let onSaved: (ModelPricesPayload) -> Void
     let onDeleted: (ModelPricesPayload) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var usesCustomProvider = false
+    @State private var showsModelPicker = false
+    @State private var pickedEntry: ModelPriceEntry?
+
+    init(
+        draft: ModelPricingView.PriceEditorDraft,
+        library: [ModelPriceEntry],
+        providers: [String],
+        onSaved: @escaping (ModelPricesPayload) -> Void,
+        onDeleted: @escaping (ModelPricesPayload) -> Void
+    ) {
+        _draft = State(initialValue: draft)
+        self.library = library
+        self.providers = providers
+        self.onSaved = onSaved
+        self.onDeleted = onDeleted
+        let isKnown = providers.contains { $0.caseInsensitiveCompare(draft.provider) == .orderedSame }
+        _usesCustomProvider = State(initialValue: !isKnown && !draft.provider.isEmpty)
+    }
 
     private var canSave: Bool {
         !draft.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -590,19 +739,79 @@ private struct ModelPriceEditorSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        fieldLabel("来源 Provider（如 antigravity / codex）")
-                        TextField("provider", text: $draft.provider)
-                            .font(BoardFont.mono(14))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .padding(.horizontal, 15)
-                            .frame(height: 46)
-                            .background(ClaudePalette.surface, in: Capsule())
-                            .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
+                        fieldLabel("来源 Provider")
+                        if providers.isEmpty || usesCustomProvider {
+                            TextField("provider", text: $draft.provider)
+                                .font(BoardFont.mono(14))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .padding(.horizontal, 15)
+                                .frame(height: 46)
+                                .background(ClaudePalette.surface, in: Capsule())
+                                .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
+                            if !providers.isEmpty {
+                                Button {
+                                    usesCustomProvider = false
+                                } label: {
+                                    Text("从常见来源中选择")
+                                        .font(BoardFont.sans(12, weight: .semibold))
+                                        .foregroundStyle(BoardTheme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.leading, 8)
+                            }
+                        } else {
+                            Menu {
+                                ForEach(providers, id: \.self) { id in
+                                    Button {
+                                        draft.provider = id
+                                    } label: {
+                                        if id.caseInsensitiveCompare(draft.provider) == .orderedSame {
+                                            Label(ModelPricingView.providerTitle(id), systemImage: "checkmark")
+                                        } else {
+                                            Text(ModelPricingView.providerTitle(id))
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("手动输入…") { usesCustomProvider = true }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ProviderIcon(id: draft.provider, symbol: "circle", size: 24)
+                                    Text(ModelPricingView.providerTitle(draft.provider))
+                                        .font(BoardFont.sans(15, weight: .medium))
+                                        .foregroundStyle(ClaudePalette.ink)
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                                }
+                                .padding(.horizontal, 15)
+                                .frame(height: 46)
+                                .background(ClaudePalette.surface, in: Capsule())
+                                .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        fieldLabel("模型名 Model")
+                        HStack {
+                            fieldLabel("模型名 Model")
+                            Spacer(minLength: 8)
+                            if !library.isEmpty {
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    showsModelPicker = true
+                                } label: {
+                                    Text("从价格库选择")
+                                        .font(BoardFont.sans(12, weight: .semibold))
+                                        .foregroundStyle(BoardTheme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 8)
+                            }
+                        }
                         TextField("如 claude-opus-5-5", text: $draft.model)
                             .font(BoardFont.mono(14))
                             .autocorrectionDisabled()
@@ -611,6 +820,12 @@ private struct ModelPriceEditorSheet: View {
                             .frame(height: 46)
                             .background(ClaudePalette.surface, in: Capsule())
                             .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
+                        if let pickedEntry {
+                            Text("已按价格库填入 \(pickedEntry.provider) · \(pickedEntry.model)，可修改后保存")
+                                .font(BoardFont.sans(11))
+                                .foregroundStyle(ClaudePalette.tertiaryInk)
+                                .padding(.leading, 8)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -695,6 +910,34 @@ private struct ModelPriceEditorSheet: View {
             }
         }
         .presentationBackground(ClaudePalette.canvas)
+        .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--claude-pricing-picker-demo") {
+                showsModelPicker = true
+            }
+            #endif
+        }
+        .sheet(isPresented: $showsModelPicker) {
+            ModelLibraryPickerSheet(entries: library, preferProvider: draft.provider) { entry in
+                applyPick(entry)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(36)
+            .presentationBackground(ClaudePalette.canvas)
+        }
+    }
+
+    private func applyPick(_ entry: ModelPriceEntry) {
+        draft.provider = entry.provider
+        draft.model = entry.model
+        draft.currency = entry.currency.uppercased()
+        draft.input = ModelPricingView.numberText(entry.input)
+        draft.output = ModelPricingView.numberText(entry.output)
+        draft.cacheRead = ModelPricingView.numberText(entry.cacheRead)
+        draft.cacheWrite = ModelPricingView.numberText(entry.cacheWrite)
+        pickedEntry = entry
+        usesCustomProvider = false
+        ClaudeHaptics.impact()
     }
 
     private func fieldLabel(_ title: String) -> some View {
@@ -775,5 +1018,117 @@ private struct ModelPriceEditorSheet: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+private struct ModelLibraryPickerSheet: View {
+    let entries: [ModelPriceEntry]
+    let preferProvider: String
+    let onPick: (ModelPriceEntry) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var filtered: [ModelPriceEntry] {
+        let base = entries.sorted { lhs, rhs in
+            let lhsPreferred = lhs.provider.caseInsensitiveCompare(preferProvider) == .orderedSame
+            let rhsPreferred = rhs.provider.caseInsensitiveCompare(preferProvider) == .orderedSame
+            if lhsPreferred != rhsPreferred { return lhsPreferred }
+            if lhs.provider != rhs.provider { return lhs.provider < rhs.provider }
+            return lhs.model < rhs.model
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.model.lowercased().contains(q) || $0.provider.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    ClaudeGlyph.search.sized(15)
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                    TextField("搜索模型名（如 grok-4.7）", text: $query)
+                        .font(BoardFont.sans(14))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(ClaudePalette.tertiaryInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background(ClaudePalette.surface, in: Capsule())
+                .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+
+                if filtered.isEmpty {
+                    Text("价格库里没有匹配的模型")
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(filtered.enumerated()), id: \.element.id) { index, entry in
+                                Button {
+                                    onPick(entry)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(entry.model)
+                                                .font(BoardFont.sans(15, weight: .medium))
+                                                .foregroundStyle(ClaudePalette.ink)
+                                                .lineLimit(1)
+                                            Text("\(ModelPricingView.providerTitle(entry.provider)) · 入 \(entry.currencySymbol)\(ModelPricingView.numberText(entry.input)) / 出 \(entry.currencySymbol)\(ModelPricingView.numberText(entry.output))")
+                                                .font(BoardFont.mono(12))
+                                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 8)
+                                        Image(systemName: "plus.circle")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(BoardTheme.accent)
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if index + 1 < filtered.count {
+                                    ClaudeDivider(leading: 18, trailing: 18)
+                                }
+                            }
+                        }
+                        .padding(.bottom, 20)
+                    }
+                }
+            }
+            .background(ClaudePalette.canvas)
+            .navigationTitle("从价格库选择")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭价格库") {
+                        dismiss()
+                    }
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+        .presentationBackground(ClaudePalette.canvas)
     }
 }

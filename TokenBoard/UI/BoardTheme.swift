@@ -221,6 +221,18 @@ extension View {
     }
 }
 
+private struct BoardBottomBarHeightKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    /// 底部悬浮 dock 的实际遮挡高度。被 dock 覆盖的滚动容器要在末尾预留这段空间，否则末尾内容会被盖住。
+    var boardBottomBarHeight: CGFloat {
+        get { self[BoardBottomBarHeightKey.self] }
+        set { self[BoardBottomBarHeightKey.self] = newValue }
+    }
+}
+
 struct PeriodPicker: View {
     @Binding var selection: UsagePeriod
     let identifier: String

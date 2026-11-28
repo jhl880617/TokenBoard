@@ -14,6 +14,15 @@ struct TokenBoardApp: App {
         if ProcessInfo.processInfo.arguments.contains("--claude-usage-live-proof") {
             return DashboardStore(repository: LiveProofSnapshotRepository())
         }
+        if ProcessInfo.processInfo.arguments.contains("--claude-usage-short-proof") {
+            return DashboardStore(repository: ShortProofSnapshotRepository())
+        }
+        if ProcessInfo.processInfo.arguments.contains("--claude-usage-tiny-proof") {
+            return DashboardStore(repository: TinyProofSnapshotRepository())
+        }
+        if ProcessInfo.processInfo.arguments.contains("--claude-usage-minimal-proof") {
+            return DashboardStore(repository: MinimalProofSnapshotRepository())
+        }
         if ProcessInfo.processInfo.arguments.contains("--splash-demo") {
             return DashboardStore(repository: DemoSnapshotRepository())
         }

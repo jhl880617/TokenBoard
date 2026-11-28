@@ -190,4 +190,44 @@ struct ManySubscriptionsProofRepository: SnapshotRepository {
         )
     }
 }
+/// 仅调试：内容接近一屏（1 个订阅 + 1 个余额），用于验证底部「更新于」在不同内容高度下的落点。
+struct ShortProofSnapshotRepository: SnapshotRepository {
+    func fetchSnapshot() async throws -> DashboardSnapshot {
+        let base = try await DemoSnapshotRepository().fetchSnapshot()
+        return DashboardSnapshot(
+            generatedAt: .now,
+            isDemo: false,
+            accounts: Array(base.accounts.prefix(1)),
+            balances: Array(base.balances.prefix(1)),
+            usage: base.usage
+        )
+    }
+}
+/// 仅调试：内容只有用量卡与空余额按钮，用于验证「更新于」紧跟最后一张卡片。
+struct MinimalProofSnapshotRepository: SnapshotRepository {
+    func fetchSnapshot() async throws -> DashboardSnapshot {
+        let base = try await DemoSnapshotRepository().fetchSnapshot()
+        return DashboardSnapshot(
+            generatedAt: .now,
+            isDemo: false,
+            accounts: [],
+            balances: [],
+            usage: base.usage
+        )
+    }
+}
+
+/// 仅调试：内容明显不足一屏（1 个订阅 + 空余额），用于验证「更新于」是否紧贴最后一张卡片。
+struct TinyProofSnapshotRepository: SnapshotRepository {
+    func fetchSnapshot() async throws -> DashboardSnapshot {
+        let base = try await DemoSnapshotRepository().fetchSnapshot()
+        return DashboardSnapshot(
+            generatedAt: .now,
+            isDemo: false,
+            accounts: Array(base.accounts.prefix(1)),
+            balances: [],
+            usage: base.usage
+        )
+    }
+}
 #endif
