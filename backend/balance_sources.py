@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -103,6 +104,27 @@ def _normalized_port(parsed) -> int | None:
     return None
 
 
+# Clash / Surge 等 TUN 模式的 fake-ip 段：本地 DNS 会把所有域名解析到这里（198.18.0.0/15），
+# 真实出网仍由代理完成，因此放行；10/8、172.16/12、192.168/16、127/8、链路本地等真实内网段继续拒绝。
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _describe_fetch_error(exc: BaseException) -> str:
+    """把异常压成能显示在卡片副标题上的一句中文。"""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "请求超时"
+    if isinstance(exc, socket.gaierror):
+        return "域名解析失败"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS 校验失败"
+    if isinstance(exc, HTTPError) and getattr(exc, "code", None):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, URLError):
+        return f"网络错误：{getattr(exc, 'reason', exc)}"
+    text = str(exc).strip() or exc.__class__.__name__
+    return text if len(text) <= 40 else text[:40] + "…"
+
+
 def _assert_safe_public_url(url: str) -> None:
     if os.environ.get("TOKENBOARD_ALLOW_PRIVATE_PROBE") == "1":
         return
@@ -124,6 +146,8 @@ def _assert_safe_public_url(url: str) -> None:
         raw_ip = info[4][0].split("%", 1)[0]
         ip = ipaddress.ip_address(raw_ip)
         unwrapped = getattr(ip, "ipv4_mapped", None) or ip
+        if unwrapped.version == 4 and unwrapped in _FAKE_IP_NETWORK:
+            continue
         if not unwrapped.is_global:
             raise ValueError(f"出于安全限制，默认禁止访问内网/保留地址（{host}）")
 
@@ -589,16 +613,21 @@ def fetch_api_balance(source: dict, *, opener=None) -> dict:
         "remainingAmount": None,
         "totalAmount": None,
     }
+    def failed(reason: str) -> dict:
+        # 保留占位数值，但把原因写进 caption，避免界面只剩一个「—」。
+        return {**base_result, "caption": f"账户余额 · {reason}"}
+
     if not base or not api_key:
-        return base_result
+        return failed("未配置地址或 API Key")
 
     url = _build_url_candidates(base, sub)
     try:
         status, payload, snippet = _request_json(url, api_key, timeout=12.0, opener=opener)
-    except Exception:
-        return base_result
+    except Exception as exc:
+        return failed(_describe_fetch_error(exc))
     if not (200 <= status < 300) or payload is None:
-        return base_result
+        hint = "（需用户访问令牌）" if status in (401, 403) else ""
+        return failed(f"HTTP {status}{hint}")
     amt, cur = _evaluate_json_amount(
         payload,
         service_type=service_type,
@@ -607,7 +636,7 @@ def fetch_api_balance(source: dict, *, opener=None) -> dict:
         explicit_currency=explicit_cur,
     )
     if amt is None:
-        return base_result
+        return failed("未能在返回的 JSON 中解析出余额")
     return {
         "id": source_id,
         "name": name,
@@ -637,22 +666,41 @@ def fetch_vpn_subscription(url: str, *, source_id: str = "vpn", name: str = "订
     }
     parsed = urlsplit(clean_url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        return result
+        return {**result, "caption": "剩余流量 · 仅支持 https 订阅链接"}
     if opener is None:
         _assert_safe_public_url(clean_url)
     client = opener or build_opener(SameHostRedirect())
     with client.open(Request(clean_url, headers={"User-Agent": "Clash"}), timeout=8) as response:
         header = response.headers.get("subscription-userinfo", "")
+    if not header.strip():
+        raise ValueError("订阅响应缺少 subscription-userinfo 头")
     parts = dict(part.strip().split("=", 1) for part in header.split(";") if "=" in part)
-    total, upload, download = (int(parts[x]) for x in ("total", "upload", "download"))
-    if total <= 0 or min(upload, download) < 0 or upload + download > total:
-        return result
-    remaining_gb = (total - upload - download) / 1024**3
-    total_gb = total / 1024**3
+    try:
+        total, upload, download = (int(parts[x]) for x in ("total", "upload", "download"))
+    except KeyError as exc:
+        raise ValueError(f"订阅响应缺少 {exc.args[0]} 字段") from exc
+    except (ValueError, TypeError) as exc:
+        raise ValueError("订阅响应中的流量数值无法解析") from exc
+    if min(upload, download) < 0 or total < 0:
+        raise ValueError("订阅响应中的流量数值为负数")
     try:
         expires_at = iso_timestamp(int(parts.get("expire", "0")))
     except (ValueError, TypeError, OverflowError):
         expires_at = None
+    if total == 0:
+        # 部分机场用 total=0 表示不限量，此时只能展示已用流量。
+        used_gb = (upload + download) / 1024**3
+        return {
+            **result,
+            "value": f"{used_gb:,.2f}",
+            "caption": "已用流量 · 不限量",
+            "observedAt": iso_timestamp(time.time()),
+            "expiresAt": expires_at,
+        }
+    if upload + download > total:
+        raise ValueError("订阅返回的已用流量超过总量")
+    remaining_gb = (total - upload - download) / 1024**3
+    total_gb = total / 1024**3
     result.update(
         value=f"{remaining_gb:,.2f}",
         remainingAmount=remaining_gb,
@@ -860,14 +908,14 @@ class BalanceSourceStore:
                         name=str(src.get("name") or "订阅流量"),
                         opener=opener,
                     ))
-                except Exception:
+                except Exception as exc:
                     out.append({
                         "id": str(src.get("id") or "vpn"),
                         "name": str(src.get("name") or "订阅流量"),
                         "symbol": "cloud",
                         "value": "—",
                         "unit": "GB",
-                        "caption": "剩余流量",
+                        "caption": f"剩余流量 · {_describe_fetch_error(exc)}",
                         "usedCaption": "已用流量",
                         "remainingAmount": None,
                         "totalAmount": None,
@@ -890,9 +938,21 @@ def probe_source(payload: dict, *, opener=None) -> dict:
         try:
             bal = fetch_vpn_subscription(raw_url, source_id="probe", name=str(payload.get("name") or "订阅流量"), opener=opener)
         except Exception as exc:
-            return {"ok": False, "kind": kind, "error": f"订阅请求失败: {exc}"}
+            return {"ok": False, "kind": kind, "error": f"订阅请求失败: {_describe_fetch_error(exc)}"}
         if bal.get("remainingAmount") is None:
-            return {"ok": False, "kind": kind, "error": "未能从响应头 subscription-userinfo 解析剩余流量"}
+            if bal.get("value", "—") == "—":
+                return {"ok": False, "kind": kind, "error": bal.get("caption") or "未能从响应头 subscription-userinfo 解析剩余流量"}
+            used = float(str(bal["value"]).replace(",", ""))
+            return {
+                "ok": True,
+                "kind": kind,
+                "resolvedUrl": raw_url,
+                "amount": used,
+                "formattedValue": bal["value"],
+                "unit": bal["unit"],
+                "expiresAt": bal.get("expiresAt"),
+                "note": f"订阅不限量，已用 {bal['value']} GB",
+            }
         return {
             "ok": True,
             "kind": kind,

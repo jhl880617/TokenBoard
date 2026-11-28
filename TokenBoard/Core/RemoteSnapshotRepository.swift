@@ -216,14 +216,39 @@ enum ConnectionSettings {
         return value
     }
 
+    /// 小组件读取共享钥匙串失败时的提示，保存后由设置页展示（不静默吞掉）。
+    static var sharedStoreWarning: String? {
+        guard let text = SharedStorage.preferences.string(forKey: sharedWarningKey), !text.isEmpty else { return nil }
+        return text
+    }
+
+    private static let sharedWarningKey = "connection.sharedKeychainWarning"
+
+    private static func recordSharedStore(warning: String?) {
+        SharedStorage.preferences.set(warning ?? "", forKey: sharedWarningKey)
+    }
+
     static func save(url: String, token: String) throws {
         let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let credential = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = URLComponents(string: value), allowed(parsed), credential.count >= 32 else { throw ConnectionError.invalid }
         try saveToken(credential, simulatorTest: parsed.scheme?.lowercased() == "http" && isPrivateOrLocalHost(parsed.host ?? ""))
-        try? saveSharedToken(credential)
+        var warning: String?
+        var sharedOK = (try? saveSharedToken(credential)) != nil
+        if !sharedOK {
+            // 设备刚解锁 / 首次写入时可能瞬时失败，重试一次再判定。
+            sharedOK = (try? saveSharedToken(credential)) != nil
+        }
+        if !sharedOK {
+            warning = "小组件拿不到访问令牌（共享钥匙串写入失败），小组件会显示离线；解锁设备后重新保存可修复。"
+        }
         SharedStorage.preferences.set(value, forKey: urlKey)
-        try? SharedStorage.publishSettings()
+        do {
+            try SharedStorage.publishSettings()
+        } catch {
+            warning = warning ?? "小组件设置未能同步（共享钥匙串写入失败），小组件可能显示旧配置。"
+        }
+        recordSharedStore(warning: warning)
     }
 
     static func saveRoutes(

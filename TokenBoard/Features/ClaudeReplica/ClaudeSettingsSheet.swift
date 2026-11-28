@@ -1132,6 +1132,9 @@ struct ClaudeConnectorsPage: View {
         } else {
             statusMessage = "已保存三路配置，但暂未连通，请确认 Mac 守护进程运行中且设备可访问"
         }
+        if let warning = ConnectionSettings.sharedStoreWarning {
+            statusMessage = (statusMessage.map { $0 + "；" } ?? "") + warning
+        }
     }
 }
 

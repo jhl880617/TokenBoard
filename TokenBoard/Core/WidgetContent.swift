@@ -38,7 +38,7 @@ struct TokenWidgetView: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: "BrandRelay"
+        default: (account?.id ?? balance?.id ?? "").hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
         }
     }
     var body: some View {

@@ -60,7 +60,8 @@ python3 -m unittest discover -s Tests -p "test_*.py"
 
 ```sh
 swiftc -D TOKENBOARD_SNAPSHOT_CHECKS -parse-as-library TokenBoard/Core/DashboardSnapshot.swift TokenBoard/Core/DemoSnapshotRepository.swift Tests/UsageFilteringChecks.swift -o /tmp/tb-usage-checks && /tmp/tb-usage-checks
-swiftc -parse-as-library TokenBoard/Core/{DashboardSnapshot,DirectChatUsageStore,RemoteSnapshotRepository,SharedStorage}.swift \
+swiftc -parse-as-library TokenBoard/Core/VpnTrafficHeader.swift Tests/VpnTrafficChecks.swift -o /tmp/tb-vpn-checks && /tmp/tb-vpn-checks
+swiftc -parse-as-library TokenBoard/Core/{DashboardSnapshot,DirectChatUsageStore,RemoteSnapshotRepository,SharedStorage,VpnTrafficHeader,VpnTrafficService}.swift \
   TokenBoard/Features/ClaudeReplica/DirectChatService.swift Tests/DirectChatChecks.swift \
   -o /tmp/tb-direct-checks && /tmp/tb-direct-checks
 ```

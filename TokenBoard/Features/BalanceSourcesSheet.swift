@@ -7,10 +7,37 @@ struct BalanceSourcesSheet: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var payload: BalanceSourcesPayload?
+    @State private var localSources: [VpnSubscriptionSource] = []
+    @State private var localRecords: [String: VpnTrafficRecord] = [:]
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showsEditor = false
-    @State private var itemToDelete: BalanceSourceItem?
+    @State private var pendingDeletion: PendingDeletion?
+
+    /// 本机机场来源与 Mac 端余额来源合并展示，删除时按来源类型分流。
+    private enum PendingDeletion: Identifiable {
+        case local(VpnSubscriptionSource)
+        case remote(BalanceSourceItem)
+
+        var id: String {
+            switch self {
+            case .local(let source): return "local-" + source.id
+            case .remote(let item): return "remote-" + item.id
+            }
+        }
+
+        var name: String {
+            switch self {
+            case .local(let source): return source.name
+            case .remote(let item): return item.name
+            }
+        }
+
+        var isLocal: Bool {
+            if case .local = self { return true }
+            return false
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -30,7 +57,7 @@ struct BalanceSourcesSheet: View {
                             .padding(.bottom, 14)
                     }
 
-                    if isLoading && payload == nil {
+                    if isLoading && payload == nil && localSources.isEmpty {
                         VStack(spacing: 14) {
                             ProgressView()
                             Text("正在读取余额与订阅来源…")
@@ -60,7 +87,7 @@ struct BalanceSourcesSheet: View {
                         .buttonStyle(.plain)
                         .padding(.top, 20)
 
-                        Text("支持 DeepSeek、OpenAI、OpenRouter、New API / One API 中转站（自动探测端点与币种）以及 Clash / 机场订阅（支持扫码解析）。")
+                        Text("机场订阅由手机直接读取（链接只存本机钥匙串），不再经过 Mac；DeepSeek、OpenAI、OpenRouter、New API / One API 中转站仍由 Mac 探测端点与币种。支持扫码解析 Clash 订阅。")
                             .font(BoardFont.sans(12.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                             .padding(.horizontal, 6)
@@ -95,12 +122,11 @@ struct BalanceSourcesSheet: View {
                 .sharedBackgroundVisibility(.hidden)
             }
             .task { await loadSources() }
-            .refreshable { await loadSources() }
+            .refreshable { await refreshEverything() }
             .sheet(isPresented: $showsEditor) {
                 BalanceSourceEditorSheet(
-                    onSaved: { updated in
-                        payload = updated
-                        Task { await dashboardStore.reloadNow() }
+                    onSaved: {
+                        Task { await refreshEverything() }
                     }
                 )
                 .environment(\.colorScheme, colorScheme)
@@ -112,21 +138,28 @@ struct BalanceSourcesSheet: View {
             .confirmationDialog(
                 "删除来源？",
                 isPresented: Binding(
-                    get: { itemToDelete != nil },
-                    set: { if !$0 { itemToDelete = nil } }
+                    get: { pendingDeletion != nil },
+                    set: { if !$0 { pendingDeletion = nil } }
                 ),
                 titleVisibility: .visible,
-                presenting: itemToDelete
-            ) { item in
-                Button("删除「\(item.name)」", role: .destructive) {
-                    itemToDelete = nil
-                    Task { await deleteItem(item.id) }
+                presenting: pendingDeletion
+            ) { pending in
+                Button("删除「\(pending.name)」", role: .destructive) {
+                    pendingDeletion = nil
+                    Task {
+                        switch pending {
+                        case .local(let source): await deleteLocal(source)
+                        case .remote(let item): await deleteRemote(item.id)
+                        }
+                    }
                 }
                 Button("取消", role: .cancel) {
-                    itemToDelete = nil
+                    pendingDeletion = nil
                 }
-            } message: { item in
-                Text("删除后将清除保存的凭据与余额记录。")
+            } message: { pending in
+                Text(pending.isLocal
+                     ? "删除后将从本机钥匙串移除订阅链接与最近一次流量记录。"
+                     : "删除后将清除保存的凭据与余额记录。")
             }
         }
     }
@@ -155,10 +188,32 @@ struct BalanceSourcesSheet: View {
         .claudeCard()
     }
 
+    /// 本机机场订阅与 Mac 端来源合并后的行模型。
+    private enum SourceRow: Identifiable {
+        case local(VpnSubscriptionSource, VpnTrafficRecord?)
+        case remote(BalanceSourceItem)
+
+        var id: String {
+            switch self {
+            case .local(let source, _): return "local-" + source.id
+            case .remote(let item): return "remote-" + item.id
+            }
+        }
+    }
+
+    /// 本机订阅优先；本机已有机场来源时不再显示 Mac 端那张卡，避免同一订阅出现两张。
+    private var sourceRows: [SourceRow] {
+        let local = localSources.map { SourceRow.local($0, localRecords[$0.id]) }
+        let remote = (payload?.sources ?? [])
+            .filter { $0.kind != "vpn_subscription" || localSources.isEmpty }
+            .map { SourceRow.remote($0) }
+        return local + remote
+    }
+
     private var sourcesCard: some View {
-        let items = payload?.sources ?? []
+        let rows = sourceRows
         return VStack(spacing: 0) {
-            if items.isEmpty {
+            if rows.isEmpty {
                 Text("尚未添加外部 API 余额或机场订阅，点击下方按钮添加。")
                     .font(BoardFont.sans(13.5))
                     .foregroundStyle(ClaudePalette.tertiaryInk)
@@ -166,54 +221,9 @@ struct BalanceSourcesSheet: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 18)
             } else {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                    HStack(spacing: 12) {
-                        Image(systemName: item.kind == "vpn_subscription" ? "cloud" : "creditcard")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(item.kind == "vpn_subscription" ? Color.blue : BoardTheme.accent)
-                            .frame(width: 28)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(item.name)
-                                    .font(BoardFont.sans(15.5, weight: .medium))
-                                    .foregroundStyle(ClaudePalette.ink)
-                                Text(item.kind == "vpn_subscription" ? "订阅流量" : (item.currency ?? "AUTO"))
-                                    .font(BoardFont.sans(11, weight: .medium))
-                                    .foregroundStyle(ClaudePalette.secondaryInk)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(ClaudePalette.warmSand, in: Capsule())
-                            }
-                            if let base = item.baseUrl, !base.isEmpty {
-                                Text(base)
-                                    .font(BoardFont.mono(12))
-                                    .foregroundStyle(ClaudePalette.tertiaryInk)
-                                    .lineLimit(1)
-                            } else if let masked = item.maskedSecret, !masked.isEmpty {
-                                Text(masked)
-                                    .font(BoardFont.mono(12))
-                                    .foregroundStyle(ClaudePalette.tertiaryInk)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Button {
-                            ClaudeHaptics.impact()
-                            itemToDelete = item
-                        } label: {
-                            ClaudeGlyph.trash.sized(16)
-                                .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("删除 \(item.name)")
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-
-                    if idx + 1 < items.count {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    sourceRowView(row)
+                    if index + 1 < rows.count {
                         ClaudeDivider(leading: 58, trailing: 18)
                     }
                 }
@@ -222,17 +232,146 @@ struct BalanceSourcesSheet: View {
         .claudeCard()
     }
 
+    @ViewBuilder
+    private func sourceRowView(_ row: SourceRow) -> some View {
+        switch row {
+        case .local(let source, let record):
+            localRow(source, record: record)
+        case .remote(let item):
+            remoteRow(item)
+        }
+    }
+
+    /// 机场订阅统一用像素云（BrandLiangxin），与仪表盘余额卡保持一致。
+    @ViewBuilder private func sourceIcon(vpn: Bool) -> some View {
+        if vpn {
+            Image("BrandLiangxin")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 18, height: 18)
+                .foregroundStyle(Color.blue)
+                .frame(width: 28)
+        } else {
+            Image(systemName: "creditcard")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(BoardTheme.accent)
+                .frame(width: 28)
+        }
+    }
+
+    private func localRow(_ source: VpnSubscriptionSource, record: VpnTrafficRecord?) -> some View {
+        HStack(spacing: 12) {
+            sourceIcon(vpn: true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(source.name)
+                        .font(BoardFont.sans(15.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("本机直连")
+                        .font(BoardFont.sans(11, weight: .medium))
+                        .foregroundStyle(ClaudePalette.statusGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(ClaudePalette.statusGreen.opacity(0.14), in: Capsule())
+                }
+                if let record, let info = record.info {
+                    Text("\(info.unlimited ? "已用" : "剩余") \(VpnTrafficInfo.format(gb: info.remainingGB ?? info.usedGB)) GB · \(source.hostDescription)")
+                        .font(BoardFont.mono(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .lineLimit(2)
+                } else if let message = record?.errorMessage {
+                    Text(message)
+                        .font(BoardFont.mono(12))
+                        .foregroundStyle(ClaudePalette.destructive)
+                        .lineLimit(3)
+                } else {
+                    Text(source.hostDescription)
+                        .font(BoardFont.mono(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                ClaudeHaptics.impact()
+                pendingDeletion = .local(source)
+            } label: {
+                ClaudeGlyph.trash.sized(16)
+                    .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除 \(source.name)")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    private func remoteRow(_ item: BalanceSourceItem) -> some View {
+        HStack(spacing: 12) {
+            sourceIcon(vpn: item.kind == "vpn_subscription")
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.name)
+                        .font(BoardFont.sans(15.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text(item.kind == "vpn_subscription" ? "Mac 读取" : (item.currency ?? "AUTO"))
+                        .font(BoardFont.sans(11, weight: .medium))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(ClaudePalette.warmSand, in: Capsule())
+                }
+                if let base = item.baseUrl, !base.isEmpty {
+                    Text(base)
+                        .font(BoardFont.mono(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .lineLimit(1)
+                } else if let masked = item.maskedSecret, !masked.isEmpty {
+                    Text(masked)
+                        .font(BoardFont.mono(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                ClaudeHaptics.impact()
+                pendingDeletion = .remote(item)
+            } label: {
+                ClaudeGlyph.trash.sized(16)
+                    .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除 \(item.name)")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
     private func loadSources() async {
         guard !isLoading else { return }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--claude-sources-demo") {
             payload = Self.debugSample
+            localSources = []
+            localRecords = [:]
             return
         }
         #endif
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
+        let local = await VpnTrafficStore.shared.sources()
+        let records = await VpnTrafficStore.shared.records()
+        localSources = local
+        localRecords = records
         do {
             payload = try await BalanceSourcesClient.shared.fetchSources()
         } catch {
@@ -240,13 +379,33 @@ struct BalanceSourcesSheet: View {
                 #if DEBUG
                 payload = Self.debugSample
                 #endif
-            } else {
+            } else if local.isEmpty {
                 errorMessage = error.localizedDescription
+            } else {
+                // 本机订阅照常可用，只提示 Mac 端那部分读不到。
+                errorMessage = "Mac 端来源暂时读不到（\(error.localizedDescription)），不影响本机机场订阅。"
             }
         }
     }
 
-    private func deleteItem(_ id: String) async {
+    /// 下拉刷新：先用真实网络重读本机机场订阅，再刷新 Mac 端来源。
+    private func refreshEverything() async {
+        _ = await VpnTrafficStore.shared.refreshAll(force: true)
+        await loadSources()
+        await dashboardStore.reloadNow()
+    }
+
+    private func deleteLocal(_ source: VpnSubscriptionSource) async {
+        do {
+            localSources = try await VpnTrafficStore.shared.delete(id: source.id)
+            localRecords = await VpnTrafficStore.shared.records()
+            await dashboardStore.reloadNow()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteRemote(_ id: String) async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--claude-sources-demo") {
             if let existing = payload {
@@ -318,7 +477,7 @@ private enum BalanceSourceKind: String, CaseIterable, Identifiable {
 }
 
 private struct BalanceSourceEditorSheet: View {
-    let onSaved: (BalanceSourcesPayload) -> Void
+    let onSaved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var kind: BalanceSourceKind = .apiBalance
@@ -433,6 +592,11 @@ private struct BalanceSourceEditorSheet: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("扫码读取订阅链接")
                             }
+                            Text("链接只保存在本机钥匙串，由手机直连机场读取流量，不再经过 Mac。")
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.tertiaryInk)
+                                .padding(.leading, 8)
+                                .padding(.top, 2)
                         }
                     }
 
@@ -572,6 +736,39 @@ private struct BalanceSourceEditorSheet: View {
         isProbing = true
         errorMessage = nil
         defer { isProbing = false }
+        if kind == .vpnSubscription {
+            // 机场流量由手机自己请求，不依赖 Mac 的 DNS / 代理环境。
+            do {
+                let info = try await VpnTrafficStore.fetchTraffic(urlString: vpnUrl)
+                let expiry = info.expiresAt.map { ISO8601DateFormatter().string(from: $0) }
+                if let remaining = info.remainingGB, let total = info.totalGB {
+                    probeResult = BalanceSourceProbeResult(
+                        ok: true,
+                        amount: remaining,
+                        totalAmount: total,
+                        formattedValue: VpnTrafficInfo.format(gb: remaining),
+                        unit: "GB",
+                        expiresAt: expiry,
+                        note: "手机直连读取成功"
+                    )
+                } else {
+                    probeResult = BalanceSourceProbeResult(
+                        ok: true,
+                        amount: info.usedGB,
+                        formattedValue: VpnTrafficInfo.format(gb: info.usedGB),
+                        unit: "GB",
+                        expiresAt: expiry,
+                        note: "订阅不限量，已用 \(VpnTrafficInfo.format(gb: info.usedGB)) GB"
+                    )
+                }
+            } catch {
+                probeResult = BalanceSourceProbeResult(
+                    ok: false,
+                    error: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                )
+            }
+            return
+        }
         do {
             let res = try await BalanceSourcesClient.shared.probeSource(
                 kind: kind.rawValue,
@@ -599,8 +796,27 @@ private struct BalanceSourceEditorSheet: View {
         isSaving = true
         errorMessage = nil
         defer { isSaving = false }
+        if kind == .vpnSubscription {
+            let trimmedURL = vpnUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let source = VpnSubscriptionSource(
+                id: "vpnlocal-" + UUID().uuidString.prefix(8).lowercased(),
+                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                url: trimmedURL
+            )
+            do {
+                try await VpnTrafficStore.shared.save(source)
+                // 存完立刻读一次，把失败原因留在卡片上，而不是存完才发现读不到。
+                _ = await VpnTrafficStore.shared.refreshAll(force: true)
+                ClaudeHaptics.impact()
+                onSaved()
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
         do {
-            let updated = try await BalanceSourcesClient.shared.saveSource(
+            _ = try await BalanceSourcesClient.shared.saveSource(
                 kind: kind.rawValue,
                 name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                 baseUrl: kind == .apiBalance ? baseUrl.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
@@ -612,7 +828,7 @@ private struct BalanceSourceEditorSheet: View {
                 vpnUrl: kind == .vpnSubscription ? vpnUrl.trimmingCharacters(in: .whitespacesAndNewlines) : nil
             )
             ClaudeHaptics.impact()
-            onSaved(updated)
+            onSaved()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

@@ -123,6 +123,13 @@ struct DashboardSnapshot: Codable, Sendable {
         for account in balances where names[account.id] != nil { names[account.id] = account.name }
         return names.map { (id: $0.key, name: $0.value) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+
+    /// 只替换余额卡片，其余字段原样保留（用于合并手机直连读到的机场流量）。
+    func replacingBalances(_ balances: [BalanceAccount]) -> DashboardSnapshot {
+        DashboardSnapshot(generatedAt: generatedAt, isDemo: isDemo, accounts: accounts, balances: balances,
+                          usage: usage, dailyActivity: dailyActivity, isStale: isStale,
+                          kiroUsage: kiroUsage, matchKeys: matchKeys)
+    }
 }
 
 struct KiroUsage: Codable, Sendable {
@@ -512,14 +519,32 @@ enum UsageFormat {
 final class DashboardStore {
     private let repository: any SnapshotRepository
     private var remoteSnapshot: DashboardSnapshot?
+    #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+    /// 手机自己读取的机场流量，优先于 Mac 快照里的同名卡片。
+    private var vpnBalances: [BalanceAccount] = []
+    #endif
     var hasRemoteSnapshot: Bool { remoteSnapshot != nil }
     var snapshot: DashboardSnapshot? {
         #if WIDGET_EXTENSION || TOKENBOARD_SNAPSHOT_CHECKS
         return remoteSnapshot
         #else
-        return DirectChatUsageStore.shared.merge(with: remoteSnapshot, includeLocal: DirectChatSettings.isConfigured)
+        return DirectChatUsageStore.shared.merge(with: snapshotApplyingVPN(remoteSnapshot),
+                                                 includeLocal: DirectChatSettings.isConfigured)
         #endif
     }
+
+    #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+    /// 本地已有机场来源时丢掉 Mac 快照里的机场卡片，避免同一订阅出现两张卡。
+    private func snapshotApplyingVPN(_ base: DashboardSnapshot?) -> DashboardSnapshot? {
+        guard let base, !vpnBalances.isEmpty else { return base }
+        let kept = base.balances.filter { !Self.isVPNSource($0.id) }
+        return base.replacingBalances(kept + vpnBalances)
+    }
+
+    nonisolated static func isVPNSource(_ id: String) -> Bool {
+        id.hasPrefix("vpn-") || id.hasPrefix("vpnlocal-")
+    }
+    #endif
 
     #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
     var usesGatewayRepository: Bool { repository is RemoteSnapshotRepository }
@@ -568,6 +593,9 @@ final class DashboardStore {
             return
         }
         #endif
+        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll()
+        #endif
         if remoteSnapshot == nil {
             remoteSnapshot = await repository.cachedSnapshot()
             if snapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
@@ -586,6 +614,11 @@ final class DashboardStore {
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
         if DirectChatSettings.isConfigured {
             await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: remoteSnapshot)
+        }
+        vpnBalances = await vpnRefresh
+        if let merged = snapshot, !merged.isDemo {
+            // 小组件没有钥匙串里那套请求逻辑，直接复用合并后的快照。
+            try? SharedStorage.save(merged)
         }
         #endif
     }
