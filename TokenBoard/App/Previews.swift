@@ -126,7 +126,7 @@ struct WidgetProofHost: View {
         let id: String
         let label: String
         let snapshot: DashboardSnapshot
-        let serviceID: String
+        let serviceID: String?
     }
 
     private var cases: [CardCase] {
@@ -169,14 +169,16 @@ struct WidgetProofHost: View {
 
         let fullSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [fullAntigravity, codex, grok], balances: [], usage: [])
         let collapsedSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [collapsedAntigravity], balances: [], usage: [])
+        // 模拟 Codex 订阅掉线、但 Grok 仍在快照里：绑定 Codex 的小组件必须保持 Codex 骨架，绝不被 Grok 顶替。
+        let droppedCodexSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [grok], balances: [], usage: [])
 
         return [
             CardCase(id: "ag-4", label: "Antigravity · 4 额度", snapshot: fullSnap, serviceID: "quota:antigravity"),
             CardCase(id: "ag-3", label: "Antigravity · 周耗尽折叠 3 额度", snapshot: collapsedSnap, serviceID: "quota:antigravity"),
+            CardCase(id: "codex-dropped", label: "Codex 掉线 · 保持骨架不顶替", snapshot: droppedCodexSnap, serviceID: "quota:codex"),
+            CardCase(id: "unconfigured", label: "未选服务 · 引导骨架", snapshot: fullSnap, serviceID: nil),
             CardCase(id: "ag-gemini", label: "轨道子项 · Gemini", snapshot: fullSnap, serviceID: "quota:antigravity#gemini"),
-            CardCase(id: "ag-3p", label: "轨道子项 · Claude & GPT", snapshot: fullSnap, serviceID: "quota:antigravity#3p"),
-            CardCase(id: "codex", label: "Codex · 双周期对照", snapshot: fullSnap, serviceID: "quota:codex"),
-            CardCase(id: "grok", label: "Grok · 单额度对照", snapshot: fullSnap, serviceID: "quota:grok")
+            CardCase(id: "ag-3p", label: "轨道子项 · Claude & GPT", snapshot: fullSnap, serviceID: "quota:antigravity#3p")
         ]
     }
 

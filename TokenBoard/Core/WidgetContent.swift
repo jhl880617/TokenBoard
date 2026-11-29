@@ -5,6 +5,7 @@ struct TokenEntry: TimelineEntry {
     let date: Date
     let snapshot: DashboardSnapshot?
     let serviceID: String?
+    var serviceName: String? = nil
     let isOffline: Bool
     let showUsed: Bool
     let hideAmounts: Bool
@@ -26,9 +27,75 @@ struct WidgetServiceTarget {
         return WidgetServiceTarget(accountID: raw, trackKey: nil)
     }
 
+    static func parseBalanceID(_ serviceID: String?) -> String? {
+        guard let serviceID, serviceID.hasPrefix("balance:") else { return nil }
+        let raw = String(serviceID.dropFirst("balance:".count))
+        return raw.isEmpty ? nil : raw
+    }
+
     static func makeQuotaID(accountID: String, trackKey: String? = nil) -> String {
         guard let trackKey, !trackKey.isEmpty else { return "quota:" + accountID }
         return "quota:\(accountID)#\(trackKey)"
+    }
+
+    static func fallbackEntityName(for serviceID: String) -> String {
+        if let target = parseQuota(serviceID) {
+            let provider = fallbackProviderName(for: target.accountID)
+            if let trackKey = target.trackKey {
+                let track = fallbackTrackName(providerID: target.accountID, trackKey: trackKey)
+                return track.isEmpty ? provider : "\(provider) · \(track)"
+            }
+            return provider
+        }
+        if let balanceID = parseBalanceID(serviceID) {
+            return fallbackProviderName(for: balanceID)
+        }
+        return "TokenBoard"
+    }
+
+    static func fallbackHeaderName(for serviceID: String, savedName: String?) -> String {
+        if let target = parseQuota(serviceID) {
+            if let trackKey = target.trackKey {
+                let track = fallbackTrackName(providerID: target.accountID, trackKey: trackKey)
+                if !track.isEmpty { return track }
+            }
+            if let savedName, !savedName.isEmpty { return savedName }
+            return fallbackProviderName(for: target.accountID)
+        }
+        if let savedName, !savedName.isEmpty { return savedName }
+        if let balanceID = parseBalanceID(serviceID) {
+            return fallbackProviderName(for: balanceID)
+        }
+        return "TokenBoard"
+    }
+
+    private static func fallbackProviderName(for id: String) -> String {
+        switch id.lowercased() {
+        case "codex": "Codex"
+        case "claude": "Claude"
+        case "antigravity": "Antigravity"
+        case "grok": "Grok"
+        case "museai": "Muse"
+        case "workbuddy": "WorkBuddy"
+        case "liangxin": "良心云"
+        case "deepseek": "DeepSeek"
+        case "kiro": "Kiro"
+        case "devin": "Devin"
+        case "cursor": "Cursor"
+        case "windsurf": "Windsurf"
+        default: id.hasPrefix("vpn") ? "机场订阅" : id
+        }
+    }
+
+    private static func fallbackTrackName(providerID: String, trackKey: String) -> String {
+        if providerID.lowercased() == "antigravity" {
+            switch trackKey.lowercased() {
+            case "gemini": return "Gemini"
+            case "3p": return "Claude & GPT"
+            default: break
+            }
+        }
+        return trackKey
     }
 }
 
@@ -37,11 +104,9 @@ struct TokenWidgetView: View {
     private var colorScheme: ColorScheme? {
         switch entry.appearance { case "浅色": .light; case "深色": .dark; default: nil }
     }
+    /// 严格按已绑定的 serviceID 匹配，绝不自动替补为 accounts.first，避免某订阅掉线或新增服务时顶掉现有小组件。
     private var quotaTarget: WidgetServiceTarget? {
-        guard let snapshot = entry.snapshot else { return nil }
-        if let parsed = WidgetServiceTarget.parseQuota(entry.serviceID) { return parsed }
-        guard entry.serviceID == nil, let first = snapshot.accounts.first else { return nil }
-        return WidgetServiceTarget(accountID: first.id, trackKey: nil)
+        WidgetServiceTarget.parseQuota(entry.serviceID)
     }
     private var account: ProviderAccount? {
         guard let snapshot = entry.snapshot, let target = quotaTarget else { return nil }
@@ -52,12 +117,16 @@ struct TokenWidgetView: View {
         account?.visibleWindows(forTrack: selectedTrackKey) ?? []
     }
     private var balance: BalanceAccount? {
-        guard let snapshot = entry.snapshot else { return nil }
-        let id = entry.serviceID ?? (snapshot.accounts.isEmpty ? snapshot.balances.first.map { "balance:" + $0.id } : nil)
-        return snapshot.balances.first { id == "balance:" + $0.id }
+        guard let snapshot = entry.snapshot, let balanceID = WidgetServiceTarget.parseBalanceID(entry.serviceID) else {
+            return nil
+        }
+        return snapshot.balances.first { $0.id == balanceID }
+    }
+    private var resolvedEntityID: String? {
+        account?.id ?? balance?.id ?? quotaTarget?.accountID ?? WidgetServiceTarget.parseBalanceID(entry.serviceID)
     }
     private var icon: String {
-        switch account?.id ?? balance?.id {
+        switch resolvedEntityID {
         case "codex": "BrandCodex"
         case "claude": "BrandClaude"
         case "antigravity": "BrandAntigravity"
@@ -68,7 +137,7 @@ struct TokenWidgetView: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: (account?.id ?? balance?.id ?? "").hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
+        default: (resolvedEntityID ?? "").hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
         }
     }
     var body: some View {
@@ -113,7 +182,7 @@ struct TokenWidgetView: View {
         return balance?.id == "workbuddy" || 15 + 10 + nameWidth + 4 + timeWidth > width
     }
     @ViewBuilder private func content(timestampAtBottom: Bool) -> some View {
-        if let account {
+        if let account, !displayedWindows.isEmpty {
             let windows = displayedWindows
             let trackGroups = selectedTrackKey == nil ? account.visibleTrackGroups : []
             VStack(alignment: .leading, spacing: 0) {
@@ -139,15 +208,81 @@ struct TokenWidgetView: View {
                 header(balance.name, timestampAtBottom: timestampAtBottom)
                 balanceContent(balance, timestampAtBottom: timestampAtBottom)
             }.watermark(icon)
+        } else if let serviceID = entry.serviceID {
+            missingServiceSkeleton(serviceID: serviceID)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("TokenBoard").font(BoardFont.font(14, weight: .semibold))
-                Spacer()
-                Text(entry.snapshot == nil ? "打开 App 更新数据" : "请编辑小组件选择服务")
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
+            unconfiguredSkeleton
         }
+    }
+    private func missingServiceSkeleton(serviceID: String) -> some View {
+        let title = WidgetServiceTarget.fallbackHeaderName(for: serviceID, savedName: entry.serviceName)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 5) {
+                WidgetProviderIcon(asset: icon)
+                    .foregroundStyle(.secondary)
+                Text(title)
+                    .font(BoardFont.font(12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 2)
+                Text(entry.isOffline ? "离线" : "暂无")
+                    .font(BoardFont.font(10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            .frame(height: 16)
+            Spacer(minLength: 10)
+            skeletonQuotaBlock
+            Spacer(minLength: 10)
+            skeletonQuotaBlock
+            Spacer(minLength: 4)
+        }
+        .watermark(icon)
+    }
+    private var unconfiguredSkeleton: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 5) {
+                Image("BrandTokenBoard")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 15, height: 15)
+                    .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("TokenBoard")
+                    .font(BoardFont.font(12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 16)
+            Spacer(minLength: 8)
+            skeletonQuotaBlock
+            Spacer(minLength: 8)
+            Text(entry.snapshot == nil ? "打开 App 更新数据" : "长按编辑选择服务")
+                .font(BoardFont.font(10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+    private var skeletonQuotaBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    skeletonPill(width: 52, height: 7)
+                    skeletonPill(width: 38, height: 5)
+                }
+                Spacer(minLength: 4)
+                skeletonPill(width: 32, height: 15, cornerRadius: 4)
+            }
+            SegmentedMeter(fraction: 0, color: .secondary.opacity(0.65), height: 9)
+        }
+    }
+    private func skeletonPill(width: CGFloat, height: CGFloat, cornerRadius: CGFloat = 3) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.primary.opacity(0.08))
+            .frame(width: width, height: height)
     }
     private func header(_ name: String, timestampAtBottom: Bool, compactTimestamp: Bool = false) -> some View {
         HStack(spacing: 5) {

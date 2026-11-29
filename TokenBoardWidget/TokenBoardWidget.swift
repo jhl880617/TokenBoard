@@ -12,7 +12,11 @@ struct WidgetService: AppEntity {
 
 struct ServiceQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws -> [WidgetService] {
-        all().filter { identifiers.contains($0.id) }
+        let liveByID = Dictionary(uniqueKeysWithValues: all().map { ($0.id, $0) })
+        // 即使某项订阅暂时掉线不在当前快照里，也要保留已绑定的实体 ID，避免 WidgetKit 将其清空或顶替成别的服务。
+        return identifiers.map { id in
+            liveByID[id] ?? WidgetService(id: id, name: WidgetServiceTarget.fallbackEntityName(for: id))
+        }
     }
     func suggestedEntities() async throws -> [WidgetService] { all() }
     func entities(matching string: String) async throws -> [WidgetService] {
@@ -47,9 +51,9 @@ struct ChooseService: WidgetConfigurationIntent {
 
 struct TokenProvider: AppIntentTimelineProvider {
     init() { BoardFont.register() }
-    private func entry(snapshot: DashboardSnapshot?, serviceID: String?, offline: Bool, date: Date = .now) -> TokenEntry {
+    private func entry(snapshot: DashboardSnapshot?, serviceID: String?, serviceName: String? = nil, offline: Bool, date: Date = .now) -> TokenEntry {
         let settings = SharedStorage.readSettings()
-        return TokenEntry(date: date, snapshot: snapshot, serviceID: serviceID, isOffline: offline,
+        return TokenEntry(date: date, snapshot: snapshot, serviceID: serviceID, serviceName: serviceName, isOffline: offline,
                           showUsed: settings.showUsedQuota,
                           hideAmounts: settings.hideAmounts,
                           appearance: settings.appearance)
@@ -59,7 +63,13 @@ struct TokenProvider: AppIntentTimelineProvider {
     }
     func snapshot(for configuration: ChooseService, in context: Context) async -> TokenEntry {
         let snapshot = SharedStorage.load()
-        return entry(snapshot: snapshot, serviceID: configuration.service?.id, offline: snapshot?.isStale == true)
+        // 仅在“添加小组件”画廊预览时展示首个可用服务；桌面实装小组件绝不自动替补别的服务。
+        let previewFallbackID: String? = context.isPreview
+            ? (snapshot?.accounts.first.map { WidgetServiceTarget.makeQuotaID(accountID: $0.id) }
+                ?? snapshot?.balances.first.map { "balance:" + $0.id })
+            : nil
+        let serviceID = configuration.service?.id ?? previewFallbackID
+        return entry(snapshot: snapshot, serviceID: serviceID, serviceName: configuration.service?.name, offline: snapshot?.isStale == true)
     }
     func timeline(for configuration: ChooseService, in context: Context) async -> Timeline<TokenEntry> {
         let result: DashboardSnapshot?
@@ -73,15 +83,14 @@ struct TokenProvider: AppIntentTimelineProvider {
         }
         let now = Date.now
         let serviceID = configuration.service?.id
-        var entries = [entry(snapshot: result, serviceID: serviceID, offline: offline, date: now)]
+        let serviceName = configuration.service?.name
+        var entries = [entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: now)]
         var reloadAt = now.addingTimeInterval(30 * 60)
-        let target = WidgetServiceTarget.parseQuota(serviceID)
-            ?? (serviceID == nil ? result?.accounts.first.map { WidgetServiceTarget(accountID: $0.id, trackKey: nil) } : nil)
-        if let target,
+        if let target = WidgetServiceTarget.parseQuota(serviceID),
            let account = result?.accounts.first(where: { $0.id == target.accountID }),
            let reset = account.visibleWindows(forTrack: target.trackKey).compactMap(\.resetAt).filter({ $0 > now && $0 < reloadAt }).min() {
             if reset.timeIntervalSince(now) >= 5 * 60 {
-                entries.append(entry(snapshot: result, serviceID: serviceID, offline: offline, date: reset))
+                entries.append(entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: reset))
             }
             reloadAt = max(now.addingTimeInterval(5 * 60), reset.addingTimeInterval(5))
         }
