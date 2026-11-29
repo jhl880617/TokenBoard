@@ -118,11 +118,116 @@ struct RefreshProofHost: View {
     var body: some View { DashboardView(store: store).task { await store.load() } }
 }
 
+struct WidgetProofHost: View {
+    let showUsed: Bool
+    private let sampleDate = Date(timeIntervalSince1970: 1_793_059_200)
+
+    private struct CardCase: Identifiable {
+        let id: String
+        let label: String
+        let snapshot: DashboardSnapshot
+        let serviceID: String
+    }
+
+    private var cases: [CardCase] {
+        let now = sampleDate
+        let fullAntigravity = ProviderAccount(
+            id: "antigravity", name: "Antigravity", plan: "Pro", symbol: "sparkles",
+            windows: [
+                QuotaWindow(id: "gemini-5h", title: "5 小时额度", remaining: 0.52, resetDescription: "2 小时 10 分后重置", kind: "fiveHour"),
+                QuotaWindow(id: "gemini-weekly", title: "本周额度", remaining: 0.51, resetDescription: "3 天后重置", kind: "weekly"),
+                QuotaWindow(id: "3p-5h", title: "5 小时额度", remaining: 0.84, resetDescription: "4 小时 15 分后重置", kind: "fiveHour"),
+                QuotaWindow(id: "3p-weekly", title: "本周额度", remaining: 0.22, resetDescription: "4 天后重置", kind: "weekly")
+            ],
+            observedAt: now
+        )
+        let collapsedAntigravity = ProviderAccount(
+            id: "antigravity", name: "Antigravity", plan: "Pro", symbol: "sparkles",
+            windows: [
+                QuotaWindow(id: "gemini-5h", title: "5 小时额度", remaining: 0.52, resetDescription: "2 小时 10 分后重置", kind: "fiveHour"),
+                QuotaWindow(id: "gemini-weekly", title: "本周额度", remaining: 0.51, resetDescription: "3 天后重置", kind: "weekly"),
+                QuotaWindow(id: "3p-5h", title: "5 小时额度", remaining: 1.0, resetDescription: "5 小时后重置", kind: "fiveHour"),
+                QuotaWindow(id: "3p-weekly", title: "本周额度", remaining: 0.0, resetDescription: "4 天后重置", kind: "weekly")
+            ],
+            observedAt: now
+        )
+        let codex = ProviderAccount(
+            id: "codex", name: "Codex", plan: "Plus", symbol: "command",
+            windows: [
+                QuotaWindow(id: "five-hour", title: "5 小时额度", remaining: 0.72, resetDescription: "2 小时 18 分后重置", kind: "fiveHour"),
+                QuotaWindow(id: "weekly", title: "本周额度", remaining: 0.46, resetDescription: "周五 16:00 重置", kind: "weekly")
+            ],
+            observedAt: now
+        )
+        let grok = ProviderAccount(
+            id: "grok", name: "Grok", plan: "订阅", symbol: "bolt",
+            windows: [
+                QuotaWindow(id: "weekly", title: "本周额度", remaining: 0.92, resetDescription: "3 天后重置", kind: "weekly")
+            ],
+            observedAt: now
+        )
+
+        let fullSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [fullAntigravity, codex, grok], balances: [], usage: [])
+        let collapsedSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [collapsedAntigravity], balances: [], usage: [])
+
+        return [
+            CardCase(id: "ag-4", label: "Antigravity · 4 额度", snapshot: fullSnap, serviceID: "quota:antigravity"),
+            CardCase(id: "ag-3", label: "Antigravity · 周耗尽折叠 3 额度", snapshot: collapsedSnap, serviceID: "quota:antigravity"),
+            CardCase(id: "ag-gemini", label: "轨道子项 · Gemini", snapshot: fullSnap, serviceID: "quota:antigravity#gemini"),
+            CardCase(id: "ag-3p", label: "轨道子项 · Claude & GPT", snapshot: fullSnap, serviceID: "quota:antigravity#3p"),
+            CardCase(id: "codex", label: "Codex · 双周期对照", snapshot: fullSnap, serviceID: "quota:codex"),
+            CardCase(id: "grok", label: "Grok · 单额度对照", snapshot: fullSnap, serviceID: "quota:grok")
+        ]
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("2×2 小组件预览").font(BoardFont.sans(18, weight: .semibold))
+                    Spacer()
+                    Text(showUsed ? "已用模式" : "剩余模式")
+                        .font(BoardFont.sans(12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+                LazyVGrid(columns: [GridItem(.fixed(170), spacing: 14), GridItem(.fixed(170), spacing: 14)], spacing: 16) {
+                    ForEach(cases) { item in
+                        VStack(spacing: 6) {
+                            TokenWidgetView(entry: TokenEntry(
+                                date: sampleDate,
+                                snapshot: item.snapshot,
+                                serviceID: item.serviceID,
+                                isOffline: false,
+                                showUsed: showUsed,
+                                hideAmounts: false,
+                                appearance: "跟随系统"
+                            ))
+                            .frame(width: 170, height: 170)
+                            .background(BoardTheme.card, in: RoundedRectangle(cornerRadius: 25, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                                    .stroke(BoardTheme.line.opacity(0.6), lineWidth: 0.5)
+                            )
+                            Text(item.label)
+                                .font(BoardFont.sans(11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(18)
+        }
+        .background(BoardTheme.background.ignoresSafeArea())
+    }
+}
+
 struct WidgetProofSheet: View {
     let snapshot: DashboardSnapshot
     let showUsed: Bool
     var hideAmounts = false
-    let ids = ["quota:grok", "quota:codex", "balance:workbuddy", "balance:deepseek", "balance:vpn-demo"]
+    let ids = ["quota:antigravity", "quota:antigravity#gemini", "quota:grok", "quota:codex", "balance:workbuddy", "balance:vpn-demo"]
     var body: some View {
         LazyVGrid(columns: [GridItem(.fixed(170)), GridItem(.fixed(170))], spacing: 14) {
             ForEach(ids, id: \.self) { id in

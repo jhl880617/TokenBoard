@@ -386,13 +386,17 @@ struct ModelIcon: View {
 struct SegmentedMeter: View {
     let fraction: Double
     var color: Color = BoardTheme.accent
+    var height: CGFloat = 13
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Canvas { context, size in
-            let count = max(20, Int(size.width / 6))
-            let spacing: CGFloat = 2
+            let isCompact = size.width < 95
+            let spacing: CGFloat = isCompact ? 1.5 : 2
+            let minCount = isCompact ? 10 : 20
+            let count = max(minCount, Int(size.width / 6))
             let barWidth = max(1, (size.width - spacing * CGFloat(count - 1)) / CGFloat(count))
+            let cornerRadius = min(1.5, max(0.8, size.height * 0.28))
             let clamped = min(1, max(0, fraction))
             let inactiveOpacity = contrast == .increased ? 0.3 : 0.14
             let activeStyle = GraphicsContext.Shading.color(color)
@@ -401,12 +405,12 @@ struct SegmentedMeter: View {
             for i in 0..<count {
                 let x = CGFloat(i) * (barWidth + spacing)
                 let rect = CGRect(x: x, y: 0, width: barWidth, height: size.height)
-                let path = Path(roundedRect: rect, cornerRadius: 1.5)
+                let path = Path(roundedRect: rect, cornerRadius: cornerRadius)
                 let isFilled = Double(i) / Double(count) < clamped
                 context.fill(path, with: isFilled ? activeStyle : inactiveStyle)
             }
         }
-        .frame(height: 13)
+        .frame(height: height)
         .accessibilityHidden(true)
     }
 }

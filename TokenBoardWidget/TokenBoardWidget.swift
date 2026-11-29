@@ -20,7 +20,21 @@ struct ServiceQuery: EntityStringQuery {
     }
     private func all() -> [WidgetService] {
         guard let snapshot = SharedStorage.load() else { return [] }
-        return snapshot.accounts.map { WidgetService(id: "quota:" + $0.id, name: $0.displayName) }
+        let quotaServices = snapshot.accounts.flatMap { account -> [WidgetService] in
+            var items = [WidgetService(id: WidgetServiceTarget.makeQuotaID(accountID: account.id), name: account.displayName)]
+            let tracks = account.allTrackGroups
+            if tracks.count > 1 {
+                items += tracks.compactMap { group -> WidgetService? in
+                    guard !group.title.isEmpty else { return nil }
+                    return WidgetService(
+                        id: WidgetServiceTarget.makeQuotaID(accountID: account.id, trackKey: group.id),
+                        name: "\(account.displayName) · \(group.title)"
+                    )
+                }
+            }
+            return items
+        }
+        return quotaServices
             + snapshot.balances.map { WidgetService(id: "balance:" + $0.id, name: $0.name) }
     }
 }
@@ -61,9 +75,11 @@ struct TokenProvider: AppIntentTimelineProvider {
         let serviceID = configuration.service?.id
         var entries = [entry(snapshot: result, serviceID: serviceID, offline: offline, date: now)]
         var reloadAt = now.addingTimeInterval(30 * 60)
-        let accountID = serviceID ?? result?.accounts.first.map { "quota:" + $0.id }
-        if let account = result?.accounts.first(where: { "quota:" + $0.id == accountID }),
-           let reset = account.windows.compactMap(\.resetAt).filter({ $0 > now && $0 < reloadAt }).min() {
+        let target = WidgetServiceTarget.parseQuota(serviceID)
+            ?? (serviceID == nil ? result?.accounts.first.map { WidgetServiceTarget(accountID: $0.id, trackKey: nil) } : nil)
+        if let target,
+           let account = result?.accounts.first(where: { $0.id == target.accountID }),
+           let reset = account.visibleWindows(forTrack: target.trackKey).compactMap(\.resetAt).filter({ $0 > now && $0 < reloadAt }).min() {
             if reset.timeIntervalSince(now) >= 5 * 60 {
                 entries.append(entry(snapshot: result, serviceID: serviceID, offline: offline, date: reset))
             }

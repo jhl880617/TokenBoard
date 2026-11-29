@@ -299,10 +299,48 @@ extension QuotaWindow {
         return "default"
     }
 
+    func trackDisplayName(for providerID: String) -> String {
+        if providerID.lowercased() == "antigravity" {
+            let key = quotaTrackKey(for: providerID)
+            if key == "gemini" { return "Gemini" }
+            if key == "3p" { return "Claude & GPT" }
+        }
+        let displayed = displayTitle(for: providerID)
+        if let range = displayed.range(of: "·") {
+            return displayed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    func compactPeriodLabel(for providerID: String) -> String {
+        switch periodTier {
+        case .fiveHour: return "5h"
+        case .daily: return "今日"
+        case .weekly: return "本周"
+        case .monthly: return "本月"
+        case nil:
+            let displayed = displayTitle(for: providerID)
+            let base: String
+            if let range = displayed.range(of: "·") {
+                base = displayed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                base = displayed
+            }
+            let stripped = base.replacingOccurrences(of: "额度", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return stripped.isEmpty ? base : stripped
+        }
+    }
+
     var isExhaustedForDisplay: Bool {
         guard remaining.isFinite, (0...1).contains(remaining) else { return false }
         return (QuotaDisplay.percentage(remaining: remaining, showUsed: true) ?? 0) >= 100
     }
+}
+
+struct QuotaTrackGroup: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let windows: [QuotaWindow]
 }
 
 enum QuotaPeriodTier: Int, Comparable, Sendable {
@@ -341,6 +379,37 @@ extension ProviderAccount {
                 return true
             }
             return tier >= highestExhausted
+        }
+    }
+
+    func visibleWindows(forTrack trackKey: String?) -> [QuotaWindow] {
+        guard let trackKey, !trackKey.isEmpty else { return visibleWindows }
+        return visibleWindows.filter { $0.quotaTrackKey(for: id) == trackKey }
+    }
+
+    var allTrackGroups: [QuotaTrackGroup] {
+        trackGroups(from: windows)
+    }
+
+    var visibleTrackGroups: [QuotaTrackGroup] {
+        trackGroups(from: visibleWindows)
+    }
+
+    private func trackGroups(from source: [QuotaWindow]) -> [QuotaTrackGroup] {
+        var order: [String] = []
+        var grouped: [String: [QuotaWindow]] = [:]
+        var titles: [String: String] = [:]
+        for window in source {
+            let key = window.quotaTrackKey(for: id)
+            if grouped[key] == nil {
+                order.append(key)
+                titles[key] = window.trackDisplayName(for: id)
+            }
+            grouped[key, default: []].append(window)
+        }
+        return order.compactMap { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            return QuotaTrackGroup(id: key, title: titles[key] ?? "", windows: items)
         }
     }
 }
