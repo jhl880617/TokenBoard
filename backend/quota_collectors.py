@@ -1,4 +1,4 @@
-"""Direct native quota and local proxy status collectors (zero Pulse dependency)."""
+"""Direct native quota and local proxy status collectors (100% official CLI & local logs; zero credential scraping or private API calls)."""
 from __future__ import annotations
 
 import json
@@ -10,8 +10,6 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,179 +48,6 @@ def _epoch_value(value) -> float | None:
     return None
 
 
-def parse_kiro_credits(output: str) -> dict | None:
-    match = re.search(r"Credits\s*\(([\d,.]+)\s+of\s+([\d,.]+)\s+covered in plan\)", output, re.I)
-    if not match:
-        return None
-    try:
-        used, total = (float(value.replace(",", "")) for value in match.groups())
-    except ValueError:
-        return None
-    if not (math.isfinite(used) and math.isfinite(total) and used >= 0 and total > 0):
-        return None
-    return {"used": used, "total": total, "remaining": round(max(0, total - used), 2)}
-
-
-def kiro_credits(timeout: int = 12, kiro_cli: str | None = None) -> dict | None:
-    exe = kiro_cli or shutil.which("kiro-cli") or str(Path.home() / ".local/bin/kiro-cli")
-    if not exe or not os.access(exe, os.X_OK):
-        return None
-    process = None
-    try:
-        process = subprocess.Popen(
-            [exe, "chat", "--v2", "--no-interactive", "/usage"],
-            cwd="/tmp",
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline, output = time.monotonic() + timeout, b""
-        while time.monotonic() < deadline and len(output) < 65536:
-            ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
-            if not ready:
-                break
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            output += chunk
-            result = parse_kiro_credits(output.decode("utf-8", errors="replace"))
-            if result is not None:
-                return result
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    finally:
-        if process is not None:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            if process.stdout:
-                process.stdout.close()
-    return None
-
-
-def _window_kind_from_mins(mins) -> tuple[str, str]:
-    try:
-        m = int(mins)
-    except (TypeError, ValueError):
-        return "quota", "额度"
-    if m <= 360:
-        return "fiveHour", "5 小时额度"
-    if m <= 1500:
-        return "daily", "今日额度"
-    if m <= 10080:
-        return "weekly", "本周额度"
-    return "monthly", "本月额度"
-
-
-def _format_plan(raw_plan) -> str:
-    raw = str(raw_plan or "").strip()
-    if not raw:
-        return "订阅"
-    mapping = {
-        "plus": "Plus",
-        "pro": "Pro",
-        "team": "Team",
-        "enterprise": "Enterprise",
-        "free": "Free",
-    }
-    return mapping.get(raw.casefold(), raw.title() if raw.islower() else raw)
-
-
-# ---------------------------------------------------------------- 网络与登录态
-
-_HTTP_USER_AGENT = "TokenBoard/1.0"
-_ENDPOINT_CACHE: dict[str, tuple[float, dict]] = {}
-_LAST_GOOD_ACCOUNTS: dict[str, dict] = {}
-_GROK_PLAN_CACHE: dict[str, tuple[float, str]] = {}
-_LAST_HTTP_ERROR = threading.local()
-_ISSUE_CACHE_TTL = 30.0
-_PLAN_CACHE_TTL = 1800.0
-
-
-def _cache_ttl() -> float:
-    try:
-        return max(0.0, float(os.environ.get("TOKENBOARD_QUOTA_TTL", "90")))
-    except ValueError:
-        return 90.0
-
-
-def _cached(key: str) -> dict | None:
-    hit = _ENDPOINT_CACHE.get(key)
-    if hit is None:
-        return None
-    stamp, value = hit
-    ttl = _ISSUE_CACHE_TTL if not value.get("windows") else _cache_ttl()
-    return dict(value) if time.monotonic() - stamp < ttl else None
-
-
-def _store(key: str, value: dict | None) -> dict | None:
-    if value is not None:
-        copied = dict(value)
-        _ENDPOINT_CACHE[key] = (time.monotonic(), copied)
-        if copied.get("windows"):
-            _LAST_GOOD_ACCOUNTS[key] = copied
-    return value
-
-
-def _last_good(key: str) -> dict | None:
-    hit = _LAST_GOOD_ACCOUNTS.get(key)
-    return dict(hit) if hit is not None else None
-
-
-def _last_http_error() -> tuple[str, int | None] | None:
-    return getattr(_LAST_HTTP_ERROR, "error", None)
-
-
-def _upstream_issue_from_http(error: tuple[str, int | None] | None) -> tuple[str, str] | None:
-    if not error:
-        return None
-    kind, status = error
-    if kind == "upstream_auth":
-        return "upstream_auth", "官方凭证失效"
-    if kind == "upstream_rate_limit":
-        return "upstream_rate_limit", "官方限流中"
-    if kind == "upstream_error":
-        return "upstream_error", f"官方接口异常 ({status})" if status else "官方接口异常"
-    if kind == "upstream_bad_payload":
-        return "upstream_bad_payload", "官方返回异常"
-    return None
-
-
-def _account_issue(
-    account_id: str,
-    name: str,
-    plan: str,
-    *,
-    status_code: str | None = None,
-    status_message: str | None = None,
-) -> dict:
-    account = {
-        "id": account_id,
-        "name": name,
-        "plan": plan,
-        "symbol": "circle",
-        "observedAt": iso_timestamp(time.time()),
-        "windows": [],
-    }
-    if status_code:
-        account["statusCode"] = status_code
-    if status_message:
-        account["statusMessage"] = status_message
-    return account
-
-
-def _read_json(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def _deep_find(obj, keys: tuple[str, ...]):
     """在任意层级的 JSON 里找指定键（大小写不敏感），返回第一个非空值。"""
     wanted = {k.casefold() for k in keys}
@@ -245,57 +70,8 @@ def _deep_find(obj, keys: tuple[str, ...]):
     return None
 
 
-def _http_json(
-    url: str,
-    *,
-    token: str | None = None,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    body: dict | None = None,
-    timeout: float = 10.0,
-) -> dict | None:
-    _LAST_HTTP_ERROR.error = None
-    payload = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(url, data=payload, method=method)
-    request.add_header("Accept", "application/json")
-    request.add_header("User-Agent", _HTTP_USER_AGENT)
-    if payload is not None:
-        request.add_header("Content-Type", "application/json")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    for key, value in (headers or {}).items():
-        request.add_header(key, value)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read(1_048_576)
-    except urllib.error.HTTPError as exc:
-        code = getattr(exc, "code", None)
-        if code in (401, 403):
-            _LAST_HTTP_ERROR.error = ("upstream_auth", code)
-        elif code == 429:
-            _LAST_HTTP_ERROR.error = ("upstream_rate_limit", code)
-        else:
-            _LAST_HTTP_ERROR.error = ("upstream_error", code)
-        return None
-    except (urllib.error.URLError, OSError):
-        _LAST_HTTP_ERROR.error = ("network", None)
-        return None
-    except ValueError:
-        _LAST_HTTP_ERROR.error = ("upstream_bad_payload", None)
-        return None
-    try:
-        data = json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError:
-        _LAST_HTTP_ERROR.error = ("upstream_bad_payload", None)
-        return None
-    if not isinstance(data, dict):
-        _LAST_HTTP_ERROR.error = ("upstream_bad_payload", None)
-        return None
-    return data
-
-
 def _fraction(value) -> float | None:
-    """把 0.28 / 28 / \"28%\" 统一成 0…1 的使用比例。"""
+    """把 0.28 / 28 / "28%" 统一成 0…1 的使用比例。"""
     if isinstance(value, str):
         value = value.strip().rstrip("%")
         try:
@@ -314,7 +90,112 @@ def _fraction(value) -> float | None:
     return None
 
 
-def _normalize_codex_rate_limits(rate_limits: dict, *, reset_credits: int | None = None, observed_at: str | None = None) -> dict | None:
+def _clean_plan(raw_plan, *, provider_name: str) -> str:
+    if not isinstance(raw_plan, str):
+        return ""
+    plan = raw_plan.strip()
+    if not plan or plan.casefold() == provider_name.casefold():
+        return ""
+    return plan
+
+
+def _window_kind_from_mins(mins) -> tuple[str, str]:
+    try:
+        m = int(mins)
+    except (TypeError, ValueError):
+        return "quota", "额度"
+    if m <= 360:
+        return "fiveHour", "5 小时额度"
+    if m <= 1500:
+        return "daily", "今日额度"
+    if m <= 10080:
+        return "weekly", "本周额度"
+    return "monthly", "本月额度"
+
+
+def _format_plan(raw_plan) -> str:
+    raw = str(raw_plan or "").strip()
+    if not raw:
+        return ""
+    mapping = {
+        "plus": "Plus",
+        "pro": "Pro",
+        "team": "Team",
+        "enterprise": "Enterprise",
+        "free": "Free",
+    }
+    return mapping.get(raw.casefold(), raw.title() if raw.islower() else raw)
+
+
+# ---------------------------------------------------------------- 缓存与状态卡
+
+_CLI_CACHE: dict[str, tuple[float, dict | None]] = {}
+_LAST_GOOD_ACCOUNTS: dict[str, dict] = {}
+_ISSUE_CACHE_TTL = 30.0
+
+
+def _cache_ttl() -> float:
+    try:
+        return max(0.0, float(os.environ.get("TOKENBOARD_QUOTA_TTL", "90")))
+    except ValueError:
+        return 90.0
+
+
+def _cached(key: str) -> tuple[bool, dict | None]:
+    hit = _CLI_CACHE.get(key)
+    if hit is None:
+        return False, None
+    stamp, value = hit
+    ttl = _ISSUE_CACHE_TTL if (value is None or not value.get("windows")) else _cache_ttl()
+    if time.monotonic() - stamp < ttl:
+        return True, (dict(value) if value is not None else None)
+    return False, None
+
+
+def _store(key: str, value: dict | None) -> dict | None:
+    copied = dict(value) if value is not None else None
+    _CLI_CACHE[key] = (time.monotonic(), copied)
+    if copied is not None and copied.get("windows"):
+        _LAST_GOOD_ACCOUNTS[key] = copied
+    return value
+
+
+def _last_good(key: str) -> dict | None:
+    hit = _LAST_GOOD_ACCOUNTS.get(key)
+    return dict(hit) if hit is not None else None
+
+
+def _account_issue(
+    account_id: str,
+    name: str,
+    plan: str = "",
+    *,
+    status_code: str | None = None,
+    status_message: str | None = None,
+) -> dict:
+    account = {
+        "id": account_id,
+        "name": name,
+        "plan": plan,
+        "symbol": "circle",
+        "observedAt": iso_timestamp(time.time()),
+        "windows": [],
+    }
+    if status_code:
+        account["statusCode"] = status_code
+    if status_message:
+        account["statusMessage"] = status_message
+    return account
+
+
+# ---------------------------------------------------------------- Codex（官方 CLI app-server + 本地 sessions）
+
+def _normalize_codex_rate_limits(
+    rate_limits: dict,
+    *,
+    reset_credits: int | None = None,
+    observed_at: str | None = None,
+) -> dict | None:
     if not isinstance(rate_limits, dict):
         return None
     windows = []
@@ -365,6 +246,7 @@ def _normalize_codex_rate_limits(rate_limits: dict, *, reset_credits: int | None
 
 
 def _codex_app_server_rate_limits(codex_cli: str, timeout: int = 8) -> tuple[dict | None, int | None]:
+    """调用官方 `codex app-server --stdio` 公开 RPC 读取额度，不触碰本地凭据文件或网页私有端点。"""
     process = None
     try:
         process = subprocess.Popen(
@@ -403,28 +285,30 @@ def _codex_app_server_rate_limits(codex_cli: str, timeout: int = 8) -> tuple[dic
                     resp = json.loads(line)
                 except ValueError:
                     continue
-                if resp.get("id") != 2 or not isinstance(resp.get("result"), dict):
+                if resp.get("id") != 2:
                     continue
-                result = resp["result"]
+                result = resp.get("result")
+                if not isinstance(result, dict):
+                    return None, None
                 rl = result.get("rateLimits")
                 if not isinstance(rl, dict):
                     by_id = result.get("rateLimitsByLimitId")
                     if isinstance(by_id, dict) and by_id:
                         rl = by_id.get("codex") or next(iter(by_id.values()))
-                credits_obj = result.get("rateLimitResetCredits") or {}
-                avail = credits_obj.get("availableCount")
-                reset_credits = int(avail) if _finite(avail) and avail >= 0 else None
-                return rl if isinstance(rl, dict) else None, reset_credits
+                reset_credits = None
+                if isinstance(rl, dict):
+                    credits = rl.get("credits")
+                    if isinstance(credits, dict) and _finite(credits.get("balance")):
+                        reset_credits = int(credits["balance"])
+                    elif isinstance(credits, dict) and _finite(credits.get("availableCount")):
+                        reset_credits = int(credits["availableCount"])
+                if reset_credits is None and _finite(result.get("resetCredits")):
+                    reset_credits = int(result["resetCredits"])
+                return (rl if isinstance(rl, dict) else None), reset_credits
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        return None, None
     finally:
         if process is not None:
-            for pipe in (process.stdin, process.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -432,28 +316,29 @@ def _codex_app_server_rate_limits(codex_cli: str, timeout: int = 8) -> tuple[dic
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-            else:
-                try:
-                    process.wait(timeout=0.5)
-                except subprocess.SubprocessError:
-                    pass
+            for stream in (process.stdin, process.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
     return None, None
 
 
 def _codex_jsonl_rate_limits(sessions_dir: Path) -> tuple[dict | None, str | None]:
     if not sessions_dir.is_dir():
         return None, None
-    candidates = []
-    for root, _, names in os.walk(sessions_dir):
-        for name in names:
-            if name.endswith(".jsonl"):
-                p = Path(root) / name
-                try:
-                    candidates.append((p.stat().st_mtime, p))
-                except OSError:
-                    continue
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    for _, path in candidates[:8]:
+    files = []
+    try:
+        for path in sessions_dir.rglob("*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    except OSError:
+        return None, None
+    files.sort(reverse=True)
+    for _, path in files[:16]:
         last_rl = None
         last_obs = None
         try:
@@ -481,62 +366,10 @@ def _codex_jsonl_rate_limits(sessions_dir: Path) -> tuple[dict | None, str | Non
     return None, None
 
 
-def _codex_usage_endpoint(
-    auth_path: Path,
-    timeout: float = 8.0,
-) -> tuple[dict | None, int | None, tuple[str, str] | None, str | None, bool]:
-    """官方 wham/usage 端点：一次拿到 plan 与两个窗口百分比；区分未登录、官方异常与本地网络错误。"""
-    auth = _read_json(auth_path)
-    if auth is None:
-        return None, None, None, None, False
-    token = _deep_find(auth, ("access_token", "accessToken"))
-    if not isinstance(token, str) or not token.strip():
-        return None, None, None, None, False
-    cached = _cached("codex-usage")
-    if cached is not None:
-        return cached.get("rate_limit"), cached.get("reset_credits"), cached.get("issue"), cached.get("plan"), True
-    headers = {"User-Agent": "codex-cli"}
-    account_id = _deep_find(auth, ("account_id", "accountId", "chatgpt_account_id"))
-    if isinstance(account_id, str) and account_id.strip():
-        headers["chatgpt-account-id"] = account_id.strip()
-    data = _http_json(
-        "https://chatgpt.com/backend-api/wham/usage",
-        token=token.strip(),
-        headers=headers,
-        timeout=timeout,
-    )
-    if data is None:
-        issue = _upstream_issue_from_http(_last_http_error())
-        if issue is not None:
-            _store("codex-usage", {"rate_limit": None, "reset_credits": None, "issue": issue, "plan": None})
-        return None, None, issue, None, True
-    payload = data.get("rate_limit")
-    if not isinstance(payload, dict):
-        payload = data
-    raw_plan = data.get("plan_type") or payload.get("plan_type")
-    plan_hint = _format_plan(raw_plan) if raw_plan else None
-    normalized: dict = {"plan_type": raw_plan}
-    for key, target in (("primary_window", "primary"), ("primary", "primary"),
-                        ("secondary_window", "secondary"), ("secondary", "secondary")):
-        win = payload.get(key)
-        if isinstance(win, dict) and target not in normalized:
-            normalized[target] = win
-    if not (normalized.get("primary") or normalized.get("secondary")):
-        issue = ("upstream_missing_data", "官方未下发额度")
-        _store("codex-usage", {"rate_limit": None, "reset_credits": None, "issue": issue, "plan": plan_hint})
-        return None, None, issue, plan_hint, True
-    credits = data.get("credits")
-    available = credits.get("available_count") if isinstance(credits, dict) else None
-    reset_credits = int(available) if _finite(available) and available >= 0 else None
-    _store("codex-usage", {"rate_limit": normalized, "reset_credits": reset_credits, "issue": None, "plan": plan_hint})
-    return normalized, reset_credits, None, plan_hint, True
-
-
 def collect_codex_account(
     codex_cli: str | None = None,
     sessions_dir: Path | None = None,
     timeout: int = 8,
-    auth_path: Path | None = None,
 ) -> dict | None:
     cli = codex_cli
     if cli is None:
@@ -553,109 +386,56 @@ def collect_codex_account(
     reset_credits = None
     rl = None
     observed_at = None
-    credentials = auth_path if auth_path is not None else Path(
-        os.environ.get("TOKENBOARD_CODEX_AUTH", str(Path.home() / ".codex/auth.json"))
-    )
-    rl, reset_credits, endpoint_issue, plan_hint, has_login = _codex_usage_endpoint(credentials, timeout=float(timeout))
-    if rl is not None:
-        observed_at = iso_timestamp(time.time())
-    if rl is None and cli and os.access(cli, os.X_OK):
+    has_cli = bool(cli and os.access(cli, os.X_OK))
+    if has_cli:
         rl, reset_credits = _codex_app_server_rate_limits(cli, timeout=timeout)
         if rl is not None:
             observed_at = iso_timestamp(time.time())
     if rl is None:
         rl, observed_at = _codex_jsonl_rate_limits(sess_dir)
     if rl is None:
-        if not has_login:
-            return None
-        if endpoint_issue is not None:
-            return _account_issue(
-                "codex",
-                "Codex",
-                plan_hint or "",
-                status_code=endpoint_issue[0],
-                status_message=endpoint_issue[1],
-            )
-        return _last_good("codex") or _account_issue("codex", "Codex", plan_hint or "")
+        if has_cli and sess_dir.is_dir():
+            return _last_good("codex") or _account_issue("codex", "Codex")
+        return None
     account = _normalize_codex_rate_limits(rl, reset_credits=reset_credits, observed_at=observed_at)
     if account is not None:
         _LAST_GOOD_ACCOUNTS["codex"] = dict(account)
         return account
-    if not has_login:
+    if has_cli and sess_dir.is_dir():
+        return _account_issue("codex", "Codex", status_code="upstream_missing_data", status_message="官方未下发额度")
+    return None
+
+
+# ---------------------------------------------------------------- Grok（仅官方 CLI `grok usage --json`）
+
+def _grok_cli_path() -> str | None:
+    cli = os.environ.get("TOKENBOARD_GROK_CLI") or shutil.which("grok")
+    if cli and os.access(cli, os.X_OK):
+        return cli
+    for candidate in ("/opt/homebrew/bin/grok", "/usr/local/bin/grok", str(Path.home() / ".local/bin/grok")):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def parse_grok_cli_usage(output: str) -> dict | None:
+    """解析官方 `grok usage --json` 输出，不触碰本地凭据文件或私有端点。"""
+    try:
+        billing = json.loads(output)
+    except ValueError:
         return None
-    return _account_issue("codex", "Codex", plan_hint or "", status_code="upstream_missing_data", status_message="官方未下发额度")
-
-
-def _clean_plan(raw_plan, *, provider_name: str) -> str:
-    if not isinstance(raw_plan, str):
-        return ""
-    plan = raw_plan.strip()
-    if not plan or plan.casefold() == provider_name.casefold():
-        return ""
-    return plan
-
-
-def _grok_subscription_plan(token: str, timeout: float = 8.0) -> str:
-    cached = _GROK_PLAN_CACHE.get(token)
-    if cached is not None and time.monotonic() - cached[0] < _PLAN_CACHE_TTL:
-        return cached[1]
-    settings = _http_json(
-        "https://cli-chat-proxy.grok.com/v1/settings",
-        token=token,
-        timeout=min(timeout, 6.0),
-    )
-    if not isinstance(settings, dict):
-        return cached[1] if cached is not None else ""
-    raw = _deep_find(settings, (
-        "subscription_tier_display", "subscriptionTierDisplay",
-        "planName", "plan_name", "subscription_tier", "subscriptionTier",
-    ))
-    plan = _clean_plan(raw, provider_name="Grok")
-    if plan:
-        _GROK_PLAN_CACHE[token] = (time.monotonic(), plan)
-    return plan
-
-
-def collect_grok_account(grok_dir: Path | None = None, timeout: float = 8.0) -> dict | None:
-    """读 ~/.grok/auth.json 的登录态，直连 Grok CLI 计费端点拿本周期用量；官方未下发或异常时保留状态卡。"""
-    cached = _cached("grok")
-    if cached is not None:
-        return cached
-    root = Path(grok_dir) if grok_dir is not None else Path(
-        os.environ.get("TOKENBOARD_GROK_DIR", str(Path.home() / ".grok"))
-    )
-    auth = _read_json(root / "auth.json")
-    token = _deep_find(auth, ("access_token", "accessToken", "key", "token")) if auth else None
-    if not isinstance(token, str) or not token.strip():
+    if not isinstance(billing, dict):
         return None
-    token_str = token.strip()
-    billing = _http_json(
-        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
-        token=token_str,
-        timeout=timeout,
-    )
-    if billing is None:
-        issue = _upstream_issue_from_http(_last_http_error())
-        plan = _grok_subscription_plan(token_str, timeout=timeout)
-        if issue is not None:
-            return _store(
-                "grok",
-                _account_issue("grok", "Grok", plan, status_code=issue[0], status_message=issue[1]),
-            )
-        return _last_good("grok") or _account_issue("grok", "Grok", plan)
     plan_raw = _deep_find(billing, (
         "subscription_tier_display", "subscriptionTierDisplay",
         "planName", "plan_name", "plan", "tier", "subscription",
     ))
-    plan = _clean_plan(plan_raw, provider_name="Grok") or _grok_subscription_plan(token_str, timeout=timeout)
+    plan = _clean_plan(plan_raw, provider_name="Grok")
     used = _fraction(_deep_find(billing, (
         "creditUsagePercent", "credit_usage_percent", "usedPercent", "used_percent", "usagePercent",
     )))
     if used is None:
-        return _store(
-            "grok",
-            _account_issue("grok", "Grok", plan, status_code="upstream_missing_data", status_message="官方未下发额度"),
-        )
+        return _account_issue("grok", "Grok", plan, status_code="upstream_missing_data", status_message="官方未下发额度")
     cfg = billing.get("config") if isinstance(billing.get("config"), dict) else billing
     period = cfg.get("currentPeriod") if isinstance(cfg.get("currentPeriod"), dict) else {}
     reset_raw = (
@@ -677,7 +457,7 @@ def collect_grok_account(grok_dir: Path | None = None, timeout: float = 8.0) -> 
     else:
         window = "weekly" if reset_epoch is None or reset_epoch - time.time() <= 8 * 86400 else "monthly"
     titles = {"weekly": "本周额度", "monthly": "本月额度"}
-    account = {
+    return {
         "id": "grok",
         "name": "Grok",
         "plan": plan,
@@ -692,103 +472,37 @@ def collect_grok_account(grok_dir: Path | None = None, timeout: float = 8.0) -> 
             "resetAt": reset_at,
         }],
     }
+
+
+def collect_grok_account(grok_cli: str | None = None, timeout: float = 8.0) -> dict | None:
+    """只调用官方 `grok usage --json`；官方当前版本尚未对普通 shell 开放时直接不显示。"""
+    hit, cached = _cached("grok")
+    if hit:
+        return cached
+    exe = grok_cli if grok_cli is not None else _grok_cli_path()
+    if not exe or not os.access(exe, os.X_OK):
+        return None
+    try:
+        result = subprocess.run(
+            [exe, "usage", "--json"],
+            cwd="/tmp",
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return _last_good("grok")
+    if result.returncode != 0:
+        # 官方 CLI 尚未开放 shell 路线（"can't show your plan's usage here yet"）或未登录 → 静默跳过
+        return _store("grok", None)
+    account = parse_grok_cli_usage(result.stdout.decode("utf-8", errors="replace"))
     return _store("grok", account)
 
 
-CLOUDCODE_BASE = "https://cloudcode-pa.googleapis.com/v1internal:"
+# ---------------------------------------------------------------- Antigravity（仅官方 CLI `agy -p /usage`）
 
-
-def _antigravity_endpoint_account(
-    gemini_dir: Path | None,
-    timeout: float,
-) -> tuple[dict | None, tuple[str, str] | None, str, bool]:
-    root = Path(gemini_dir) if gemini_dir is not None else Path(
-        os.environ.get("TOKENBOARD_GEMINI_DIR", str(Path.home() / ".gemini"))
-    )
-    creds = _read_json(root / "oauth_creds.json")
-    token = _deep_find(creds, ("access_token", "accessToken")) if creds else None
-    if not isinstance(token, str) or not token.strip():
-        return None, None, "", False
-    assist = _http_json(
-        f"{CLOUDCODE_BASE}loadCodeAssist",
-        token=token.strip(),
-        method="POST",
-        body={"metadata": {"pluginType": "GEMINI_CLI", "platform": "DARWIN", "ideType": "IDE_UNSPECIFIED"}},
-        timeout=timeout,
-    )
-    if assist is None:
-        return None, _upstream_issue_from_http(_last_http_error()), "", True
-    tier = assist.get("currentTier") if isinstance(assist, dict) else None
-    if not isinstance(tier, dict) and isinstance(assist, dict):
-        tier = assist.get("current_tier")
-    plan = _clean_plan(tier.get("name"), provider_name="Antigravity") if isinstance(tier, dict) else ""
-    project = _deep_find(assist, ("cloudaicompanionProject", "cloud_ai_companion_project"))
-    if isinstance(project, dict):
-        project = project.get("id")
-    if not isinstance(project, str) or not project.strip():
-        return None, ("upstream_missing_data", "官方未下发额度"), plan, True
-    quota = _http_json(
-        f"{CLOUDCODE_BASE}retrieveUserQuota",
-        token=token.strip(),
-        method="POST",
-        body={"project": project.strip()},
-        timeout=timeout,
-    )
-    if quota is None:
-        return None, _upstream_issue_from_http(_last_http_error()), plan, True
-    buckets = quota.get("buckets") if isinstance(quota, dict) else None
-    if not isinstance(buckets, list) or not buckets:
-        return None, ("upstream_missing_data", "官方未下发额度"), plan, True
-    groups: dict[str, dict] = {}
-    now = time.time()
-    for bucket in buckets:
-        if not isinstance(bucket, dict):
-            continue
-        remaining = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
-        if not _finite(remaining):
-            continue
-        remaining = max(0.0, min(1.0, float(remaining)))
-        model = str(bucket.get("modelId") or bucket.get("model_id") or "").casefold()
-        family = "gemini" if ("gemini" in model or not model) else "3p"
-        reset_raw = bucket.get("resetsAt") or bucket.get("resetTime") or bucket.get("reset_time")
-        reset_epoch = _epoch_value(reset_raw)
-        window = "5h" if reset_epoch is not None and reset_epoch - now <= 6 * 3600 else "weekly"
-        key = f"{family}-{window}"
-        entry = groups.setdefault(key, {"remaining": 1.0, "resetAt": None, "epoch": None})
-        entry["remaining"] = min(entry["remaining"], remaining)
-        if reset_epoch is not None and (entry["epoch"] is None or reset_epoch < entry["epoch"]):
-            entry["epoch"] = reset_epoch
-            entry["resetAt"] = iso_timestamp(reset_epoch)
-    if not groups:
-        return None, ("upstream_missing_data", "官方未下发额度"), plan, True
-    labels = {"5h": ("fiveHour", "5 小时额度"), "weekly": ("weekly", "本周额度")}
-    windows = []
-    for key in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
-        entry = groups.get(key)
-        if entry is None:
-            continue
-        window = key.rsplit("-", 1)[1]
-        kind, title = labels[window]
-        windows.append({
-            "id": key,
-            "kind": kind,
-            "title": title,
-            "remaining": entry["remaining"],
-            "resetDescription": "重置时间暂不可用",
-            "resetAt": entry["resetAt"],
-        })
-    account = {
-        "id": "antigravity",
-        "name": "Antigravity",
-        "plan": plan,
-        "symbol": "circle",
-        "observedAt": iso_timestamp(time.time()),
-        "windows": windows,
-    }
-    return account, None, plan, True
-
-
-_AGY_STATE: dict = {"value": None, "updated": 0.0, "thread": None}
+_AGY_STATE: dict = {"value": None, "updated": 0.0, "thread": None, "issue": None}
 _AGY_LABEL_WINDOW = {"five hour limit remaining": "5h", "weekly limit remaining": "weekly"}
 _AGY_WINDOW_LABEL = {"5h": ("fiveHour", "5 小时额度"), "weekly": ("weekly", "本周额度")}
 
@@ -951,7 +665,7 @@ def _agy_refresh_worker() -> None:
 
 
 def _agy_usage_cached(refresh_interval: float = 600.0) -> dict | None:
-    """agy 启动约 8 秒，故后台刷新 + 立即返回上次结果（首次调用返回骨架占位）。"""
+    """agy 启动约 8 秒，故后台刷新 + 立即返回上次结果（首次调用返回中性骨架占位）。"""
     thread = _AGY_STATE.get("thread")
     if isinstance(thread, threading.Thread) and thread.is_alive():
         return _AGY_STATE.get("value")
@@ -971,28 +685,69 @@ def _agy_usage_cached(refresh_interval: float = 600.0) -> dict | None:
     return value
 
 
-def collect_antigravity_account(gemini_dir: Path | None = None, timeout: float = 8.0) -> dict | None:
-    """优先读 oauth 凭证文件；没有就走 agy CLI 的 /usage（macOS 钥匙串登录态）；官方异常时保留状态卡。"""
-    cached = _cached("antigravity")
-    if cached is not None:
-        return cached
-    endpoint, issue, plan, has_login = _antigravity_endpoint_account(gemini_dir, timeout)
-    if endpoint is not None:
-        return _store("antigravity", endpoint)
+def collect_antigravity_account() -> dict | None:
+    """只调用官方 `agy --output-format json -p /usage`，不触碰本地凭据文件或私有端点。"""
     cli_account = _agy_usage_cached()
-    if cli_account is not None and cli_account.get("windows"):
-        return cli_account
-    if has_login:
-        if issue is not None:
-            return _store(
-                "antigravity",
-                _account_issue("antigravity", "Antigravity", plan, status_code=issue[0], status_message=issue[1]),
-            )
-        return _last_good("antigravity") or _account_issue("antigravity", "Antigravity", plan)
     if cli_account is not None:
         return cli_account
     if _agy_cli_path() is not None:
         return _account_issue("antigravity", "Antigravity", "")
+    return None
+
+
+# ---------------------------------------------------------------- Kiro（仅官方 CLI）
+
+def parse_kiro_credits(output: str) -> dict | None:
+    match = re.search(r"Credits\s*\(([\d,.]+)\s+of\s+([\d,.]+)\s+covered in plan\)", output, re.I)
+    if not match:
+        return None
+    try:
+        used, total = (float(value.replace(",", "")) for value in match.groups())
+    except ValueError:
+        return None
+    if not (math.isfinite(used) and math.isfinite(total) and used >= 0 and total > 0):
+        return None
+    return {"used": used, "total": total, "remaining": round(max(0, total - used), 2)}
+
+
+def kiro_credits(timeout: int = 12, kiro_cli: str | None = None) -> dict | None:
+    exe = kiro_cli or shutil.which("kiro-cli") or str(Path.home() / ".local/bin/kiro-cli")
+    if not exe or not os.access(exe, os.X_OK):
+        return None
+    process = None
+    try:
+        process = subprocess.Popen(
+            [exe, "chat", "--v2", "--no-interactive", "/usage"],
+            cwd="/tmp",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline, output = time.monotonic() + timeout, b""
+        while time.monotonic() < deadline and len(output) < 65536:
+            ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            output += chunk
+            result = parse_kiro_credits(output.decode("utf-8", errors="replace"))
+            if result is not None:
+                return result
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            if process.stdout:
+                process.stdout.close()
     return None
 
 
@@ -1023,6 +778,8 @@ def collect_kiro_account(kiro_cli: str | None = None, kiro_dir: Path | None = No
         }],
     }
 
+
+# ---------------------------------------------------------------- WorkBuddy（本地状态文件）
 
 def collect_workbuddy_status(
     status_path: Path | None = None,
@@ -1096,23 +853,22 @@ def collect_native_accounts(
     *,
     codex_cli: str | None = None,
     codex_sessions_dir: Path | None = None,
+    grok_cli: str | None = None,
     kiro_cli: str | None = None,
     kiro_dir: Path | None = None,
     workbuddy_status_path: Path | None = None,
     include_workbuddy: bool = True,
-    grok_dir: Path | None = None,
-    gemini_dir: Path | None = None,
-    include_endpoint_accounts: bool = True,
+    include_cli_accounts: bool = True,
 ) -> tuple[list[dict], list[dict], dict | None]:
-    """Collect real subscription quotas and local proxy points directly from installed tools."""
+    """Collect real subscription quotas strictly via official CLIs and local files."""
     accounts = []
     codex = collect_codex_account(codex_cli=codex_cli, sessions_dir=codex_sessions_dir)
     if codex is not None:
         accounts.append(codex)
-    if include_endpoint_accounts:
+    if include_cli_accounts:
         for attempt in (
-            lambda: collect_grok_account(grok_dir),
-            lambda: collect_antigravity_account(gemini_dir),
+            lambda: collect_grok_account(grok_cli=grok_cli),
+            collect_antigravity_account,
         ):
             try:
                 account = attempt()
