@@ -208,35 +208,71 @@ struct TokenWidgetView: View {
                 header(balance.name, timestampAtBottom: timestampAtBottom)
                 balanceContent(balance, timestampAtBottom: timestampAtBottom)
             }.watermark(icon)
+        } else if let account, displayedWindows.isEmpty {
+            missingServiceSkeleton(
+                serviceID: entry.serviceID ?? WidgetServiceTarget.makeQuotaID(accountID: account.id, trackKey: selectedTrackKey),
+                account: account
+            )
         } else if let serviceID = entry.serviceID {
-            missingServiceSkeleton(serviceID: serviceID)
+            missingServiceSkeleton(serviceID: serviceID, account: nil)
         } else {
             unconfiguredSkeleton
         }
     }
-    private func missingServiceSkeleton(serviceID: String) -> some View {
-        let title = WidgetServiceTarget.fallbackHeaderName(for: serviceID, savedName: entry.serviceName)
+    private func missingServiceSkeleton(serviceID: String, account: ProviderAccount?) -> some View {
+        let title = account.map { _ in providerName }
+            ?? WidgetServiceTarget.fallbackHeaderName(for: serviceID, savedName: entry.serviceName)
+        let statusMessage = account?.normalizedStatusMessage
+        let isUpstream = account?.isUpstreamIssue == true
+        let statusAccent = Color(red: 0.71, green: 0.57, blue: 0.38)
+        let trailingText = statusMessage != nil ? updateTime : (entry.isOffline ? "离线" : "暂无")
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
                 WidgetProviderIcon(asset: icon)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(statusMessage != nil ? .primary : .secondary)
                 Text(title)
                     .font(BoardFont.font(12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(statusMessage != nil ? .primary : .secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 2)
-                Text(entry.isOffline ? "离线" : "暂无")
+                Text(trailingText)
                     .font(BoardFont.font(10))
+                    .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
             .frame(height: 16)
-            Spacer(minLength: 10)
-            skeletonQuotaBlock
-            Spacer(minLength: 10)
-            skeletonQuotaBlock
-            Spacer(minLength: 4)
+            if let statusMessage {
+                Spacer(minLength: 10)
+                skeletonQuotaBlock
+                Spacer(minLength: 10)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(isUpstream ? statusAccent : Color.secondary.opacity(0.6))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(statusMessage)
+                            .font(BoardFont.font(10.5, weight: .medium))
+                            .foregroundStyle(isUpstream ? Color.primary.opacity(0.85) : Color.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 0)
+                    }
+                    SegmentedMeter(
+                        fraction: 0,
+                        color: (isUpstream ? statusAccent : Color.secondary).opacity(0.7),
+                        height: 8
+                    )
+                }
+                Spacer(minLength: 2)
+            } else {
+                Spacer(minLength: 10)
+                skeletonQuotaBlock
+                Spacer(minLength: 10)
+                skeletonQuotaBlock
+                Spacer(minLength: 4)
+            }
         }
         .watermark(icon)
     }

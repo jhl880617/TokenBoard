@@ -84,9 +84,15 @@ class EndpointQuotaChecks(unittest.TestCase):
         import quota_collectors as qc
         self.qc = qc
         qc._ENDPOINT_CACHE.clear()
+        qc._LAST_GOOD_ACCOUNTS.clear()
+        qc._GROK_PLAN_CACHE.clear()
+        qc._LAST_HTTP_ERROR.error = None
 
     def tearDown(self):
         self.qc._ENDPOINT_CACHE.clear()
+        self.qc._LAST_GOOD_ACCOUNTS.clear()
+        self.qc._GROK_PLAN_CACHE.clear()
+        self.qc._LAST_HTTP_ERROR.error = None
 
     def test_grok_billing_credits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -119,9 +125,76 @@ class EndpointQuotaChecks(unittest.TestCase):
                 self.qc._ENDPOINT_CACHE.clear()
                 acc = self.qc.collect_grok_account(root)
             self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.6)
-            with self.mock.patch.object(self.qc, "_http_json", lambda *a, **k: {"unexpected": 1}):
+            # 官方 200 但未下发 creditUsagePercent 时，不隐藏卡片，而是带官方状态说明返回空窗口卡
+            with self.mock.patch.object(self.qc, "_http_json", lambda *a, **k: {"plan": "X Premium", "currentPeriod": {}}):
                 self.qc._ENDPOINT_CACHE.clear()
-                self.assertIsNone(self.qc.collect_grok_account(root))
+                issue_acc = self.qc.collect_grok_account(root)
+            self.assertIsNotNone(issue_acc)
+            self.assertEqual(issue_acc["id"], "grok")
+            self.assertEqual(issue_acc["plan"], "X Premium")
+            self.assertEqual(issue_acc["windows"], [])
+            self.assertEqual(issue_acc["statusCode"], "upstream_missing_data")
+            self.assertEqual(issue_acc["statusMessage"], "官方未下发额度")
+
+    def test_grok_upstream_http_error_vs_network_error(self):
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "auth.json").write_text(json.dumps({"access_token": "abc"}), encoding="utf-8")
+
+            def raise_401(*args, **kwargs):
+                raise urllib.error.HTTPError("https://cli-chat-proxy.grok.com/v1/billing", 401, "Unauthorized", {}, None)
+
+            with self.mock.patch.object(self.qc.urllib.request, "urlopen", side_effect=raise_401):
+                acc = self.qc.collect_grok_account(root)
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["windows"], [])
+            self.assertEqual(acc["statusCode"], "upstream_auth")
+            self.assertEqual(acc["statusMessage"], "官方凭证失效")
+
+            def raise_network(*args, **kwargs):
+                raise urllib.error.URLError("timed out")
+
+            self.qc._ENDPOINT_CACHE.clear()
+            self.qc._LAST_GOOD_ACCOUNTS.clear()
+            with self.mock.patch.object(self.qc.urllib.request, "urlopen", side_effect=raise_network):
+                net_acc = self.qc.collect_grok_account(root)
+            # 本地网络错误不归责为官方故障，但仍保留中性空卡不隐藏
+            self.assertIsNotNone(net_acc)
+            self.assertEqual(net_acc["windows"], [])
+            self.assertNotIn("statusMessage", net_acc)
+
+    def test_antigravity_and_codex_missing_data_keeps_status_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "oauth_creds.json").write_text(json.dumps({"access_token": "g-token"}), encoding="utf-8")
+
+            def empty_ag(url, **kwargs):
+                if url.endswith("loadCodeAssist"):
+                    return {"cloudaicompanionProject": "proj-1", "currentTier": {"name": "Google AI Pro"}}
+                return {"buckets": []}
+
+            with self.mock.patch.object(self.qc, "_http_json", empty_ag), \
+                 self.mock.patch.object(self.qc, "_agy_cli_path", lambda: None):
+                ag = self.qc.collect_antigravity_account(root)
+            self.assertIsNotNone(ag)
+            self.assertEqual(ag["windows"], [])
+            self.assertEqual(ag["plan"], "Google AI Pro")
+            self.assertEqual(ag["statusMessage"], "官方未下发额度")
+
+            auth = root / "codex-auth.json"
+            auth.write_text(json.dumps({"tokens": {"access_token": "t"}}), encoding="utf-8")
+            with self.mock.patch.object(self.qc, "_http_json", lambda *a, **k: {"plan_type": "plus"}):
+                codex = self.qc.collect_codex_account(
+                    codex_cli="/nonexistent/codex",
+                    sessions_dir=root / "missing",
+                    auth_path=auth,
+                )
+            self.assertIsNotNone(codex)
+            self.assertEqual(codex["windows"], [])
+            self.assertEqual(codex["plan"], "Plus")
+            self.assertEqual(codex["statusMessage"], "官方未下发额度")
 
     def test_antigravity_quota_buckets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -216,6 +289,53 @@ class EndpointQuotaChecks(unittest.TestCase):
             self.assertIn("grok", ids)
             self.assertIn("antigravity", ids)
             self.assertEqual(balances, [])
+
+    def test_grok_plan_from_settings_and_antigravity_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "auth.json").write_text(json.dumps({"access_token": "tok-settings"}), encoding="utf-8")
+
+            def fake_http(url, **kwargs):
+                if url.endswith("/v1/settings"):
+                    return {"subscription_tier_display": "X Premium", "allow_access": True}
+                return {"config": {"creditUsagePercent": 2.0, "billingPeriodEnd": "2026-12-05T10:36:40Z"}}
+
+            with self.mock.patch.object(self.qc, "_http_json", fake_http):
+                acc = self.qc.collect_grok_account(root)
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc["plan"], "X Premium")
+            self.assertAlmostEqual(acc["windows"][0]["remaining"], 0.98)
+
+        json_output = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.2477, "reset_time": "2026-12-03T14:23:09Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.6849, "reset_time": "2026-11-29T07:17:47Z"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+        ag = self.qc.parse_antigravity_usage(json_output)
+        self.assertIsNotNone(ag)
+        self.assertEqual(ag["plan"], "")
+        windows = {w["id"]: w for w in ag["windows"]}
+        self.assertEqual(list(windows), ["gemini-5h", "gemini-weekly"])
+        self.assertAlmostEqual(windows["gemini-5h"]["remaining"], 0.6849)
+        self.assertAlmostEqual(windows["gemini-weekly"]["remaining"], 0.2477)
 
     def test_antigravity_cli_usage_table(self):
         output = (

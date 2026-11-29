@@ -232,8 +232,27 @@ struct ProviderAccount: Identifiable, Codable, Sendable {
     var resetCredits: Int? = nil
     var creditRemaining: Double? = nil
     var creditTotal: Double? = nil
+    var statusCode: String? = nil
+    var statusMessage: String? = nil
 
     var displayName: String { id == "museai" ? "Muse" : name }
+    /// 真实会员/套餐名；若为空或与服务名重复（如 "Antigravity" / "Grok"），则不显示重复副标题。
+    var displayPlan: String? {
+        let trimmed = plan.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.caseInsensitiveCompare(displayName) == .orderedSame
+            || trimmed.caseInsensitiveCompare(name) == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+    var normalizedStatusMessage: String? {
+        guard let raw = statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+    var isUpstreamIssue: Bool {
+        statusCode?.hasPrefix("upstream_") == true
+    }
 }
 
 extension QuotaWindow {

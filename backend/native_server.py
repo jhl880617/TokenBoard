@@ -338,9 +338,14 @@ def widget_snapshot(snapshot):
                 "remaining": remaining if _finite(remaining) and 0 <= remaining <= 1 else None,
                 "resetAt": window.get("resetAt"),
             })
-        accounts.append({"id": account.get("id"), "name": account.get("name"),
-                         "plan": account.get("plan"), "observedAt": account.get("observedAt"),
-                         "windows": windows})
+        entry = {"id": account.get("id"), "name": account.get("name"),
+                 "plan": account.get("plan"), "observedAt": account.get("observedAt"),
+                 "windows": windows}
+        if account.get("statusCode"):
+            entry["statusCode"] = account.get("statusCode")
+        if account.get("statusMessage"):
+            entry["statusMessage"] = account.get("statusMessage")
+        accounts.append(entry)
     balances = []
     for balance in snapshot.get("balances", []):
         remaining, total = balance.get("remainingAmount"), balance.get("totalAmount")

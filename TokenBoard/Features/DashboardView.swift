@@ -380,8 +380,8 @@ private struct ProviderGroupedRow: View {
                     Text(account.displayName)
                         .font(BoardFont.sans(17, weight: .semibold))
                         .foregroundStyle(ClaudePalette.ink)
-                    if !account.plan.isEmpty {
-                        Text(account.plan)
+                    if let plan = account.displayPlan {
+                        Text(plan)
                             .font(BoardFont.sans(12))
                             .foregroundStyle(ClaudePalette.tertiaryInk)
                     }
@@ -390,12 +390,16 @@ private struct ProviderGroupedRow: View {
                 ClaudeGlyph.chevron.sized(12)
                     .foregroundStyle(ClaudePalette.tertiaryInk)
             }
-            VStack(spacing: 14) {
-                ForEach(Array(windows.enumerated()), id: \.element.id) { idx, window in
-                    let hasTrackChange = idx > 0 &&
-                        windows[idx - 1].quotaTrackKey(for: account.id) != window.quotaTrackKey(for: account.id)
-                    CompactQuotaRow(window: window, providerID: account.id)
-                        .padding(.top, hasTrackChange ? 4 : 0)
+            if windows.isEmpty {
+                QuotaStatusPlaceholderRow(account: account)
+            } else {
+                VStack(spacing: 14) {
+                    ForEach(Array(windows.enumerated()), id: \.element.id) { idx, window in
+                        let hasTrackChange = idx > 0 &&
+                            windows[idx - 1].quotaTrackKey(for: account.id) != window.quotaTrackKey(for: account.id)
+                        CompactQuotaRow(window: window, providerID: account.id)
+                            .padding(.top, hasTrackChange ? 4 : 0)
+                    }
                 }
             }
             if account.id == "kiro" {
@@ -411,6 +415,33 @@ private struct ProviderGroupedRow: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
         .contentShape(Rectangle())
+    }
+}
+
+private struct QuotaStatusPlaceholderRow: View {
+    let account: ProviderAccount
+
+    var body: some View {
+        let message = account.normalizedStatusMessage ?? "暂无额度数据"
+        let isUpstream = account.isUpstreamIssue
+        let accent = isUpstream ? Color(red: 0.71, green: 0.57, blue: 0.38) : ClaudePalette.placeholderInk
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Text(message)
+                    .font(BoardFont.sans(13, weight: .medium))
+                    .foregroundStyle(isUpstream ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 8)
+                Text("—")
+                    .font(BoardFont.sans(14, weight: .medium))
+                    .foregroundStyle(ClaudePalette.tertiaryInk)
+            }
+            ClaudeProgressBar(fraction: 0, tint: accent, height: 6)
+        }
     }
 }
 
@@ -757,13 +788,19 @@ struct ProviderCard: View {
             HStack(spacing: 11) {
                 ProviderIcon(id: account.id, symbol: account.symbol, color: account.id == "claude" ? BoardTheme.accent : ClaudePalette.ink)
                 Text(account.displayName).font(BoardType.cardTitle).foregroundStyle(ClaudePalette.ink)
-                PlanBadge(title: account.plan)
+                if let plan = account.displayPlan {
+                    PlanBadge(title: plan)
+                }
                 Spacer()
                 if showsChevron {
                     ClaudeGlyph.chevron.sized(13).foregroundStyle(ClaudePalette.placeholderInk)
                 }
             }
-            ForEach(account.visibleWindows) { window in QuotaRow(window: window, providerID: account.id) }
+            if account.visibleWindows.isEmpty {
+                QuotaStatusPlaceholderRow(account: account)
+            } else {
+                ForEach(account.visibleWindows) { window in QuotaRow(window: window, providerID: account.id) }
+            }
             if account.id == "kiro" {
                 ClaudeDivider()
                 HStack {

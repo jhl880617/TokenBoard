@@ -167,18 +167,34 @@ struct WidgetProofHost: View {
             observedAt: now
         )
 
+        let grokIssue = ProviderAccount(
+            id: "grok", name: "Grok", plan: "X Premium", symbol: "bolt",
+            windows: [],
+            observedAt: now,
+            statusCode: "upstream_missing_data",
+            statusMessage: "官方未下发额度"
+        )
+        let codexAuthIssue = ProviderAccount(
+            id: "codex", name: "Codex", plan: "Plus", symbol: "command",
+            windows: [],
+            observedAt: now,
+            statusCode: "upstream_auth",
+            statusMessage: "官方凭证失效"
+        )
+
         let fullSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [fullAntigravity, codex, grok], balances: [], usage: [])
         let collapsedSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [collapsedAntigravity], balances: [], usage: [])
+        let upstreamIssueSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [grokIssue, codexAuthIssue], balances: [], usage: [])
         // 模拟 Codex 订阅掉线、但 Grok 仍在快照里：绑定 Codex 的小组件必须保持 Codex 骨架，绝不被 Grok 顶替。
         let droppedCodexSnap = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [grok], balances: [], usage: [])
 
         return [
+            CardCase(id: "grok-issue", label: "Grok · 官方未下发额度", snapshot: upstreamIssueSnap, serviceID: "quota:grok"),
+            CardCase(id: "codex-auth", label: "Codex · 官方凭证失效", snapshot: upstreamIssueSnap, serviceID: "quota:codex"),
+            CardCase(id: "codex-dropped", label: "Codex 掉线 · 中性骨架不顶替", snapshot: droppedCodexSnap, serviceID: "quota:codex"),
             CardCase(id: "ag-4", label: "Antigravity · 4 额度", snapshot: fullSnap, serviceID: "quota:antigravity"),
             CardCase(id: "ag-3", label: "Antigravity · 周耗尽折叠 3 额度", snapshot: collapsedSnap, serviceID: "quota:antigravity"),
-            CardCase(id: "codex-dropped", label: "Codex 掉线 · 保持骨架不顶替", snapshot: droppedCodexSnap, serviceID: "quota:codex"),
-            CardCase(id: "unconfigured", label: "未选服务 · 引导骨架", snapshot: fullSnap, serviceID: nil),
-            CardCase(id: "ag-gemini", label: "轨道子项 · Gemini", snapshot: fullSnap, serviceID: "quota:antigravity#gemini"),
-            CardCase(id: "ag-3p", label: "轨道子项 · Claude & GPT", snapshot: fullSnap, serviceID: "quota:antigravity#3p")
+            CardCase(id: "unconfigured", label: "未选服务 · 引导骨架", snapshot: fullSnap, serviceID: nil)
         ]
     }
 
@@ -217,6 +233,16 @@ struct WidgetProofHost: View {
                                 .lineLimit(1)
                         }
                     }
+                }
+                if let grokIssue = cases.first(where: { $0.id == "grok-issue" })?.snapshot.accounts.first {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("用量页卡片 · 官方未下发状态")
+                            .font(BoardFont.sans(12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                        ProviderCard(account: grokIssue, showsChevron: true)
+                    }
+                    .padding(.top, 4)
                 }
             }
             .padding(18)
