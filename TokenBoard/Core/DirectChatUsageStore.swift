@@ -173,12 +173,14 @@ final class DirectChatUsageStore {
             }
             days[date, default: []].append(contentsOf: models)
         }
+        let dailyActivity = DailyActivity(startDate: min(activity?.startDate ?? firstDay, firstDay),
+                                          endDate: max(activity?.endDate ?? today, today),
+                                          days: days.keys.sorted().map { ActivityDay(date: $0, models: days[$0, default: []]) })
         return DashboardSnapshot(generatedAt: remote?.generatedAt ?? records.last?.timestamp ?? now, isDemo: false,
                                  accounts: remote?.accounts ?? [], balances: remote?.balances ?? [], usage: usage,
-                                 dailyActivity: DailyActivity(startDate: min(activity?.startDate ?? firstDay, firstDay),
-                                                              endDate: max(activity?.endDate ?? today, today),
-                                                              days: days.keys.sorted().map { ActivityDay(date: $0, models: days[$0, default: []]) }),
-                                 isStale: remote?.isStale, kiroUsage: remote?.kiroUsage, matchKeys: remote?.matchKeys)
+                                 dailyActivity: dailyActivity,
+                                 isStale: remote?.isStale, kiroUsage: remote?.kiroUsage, matchKeys: remote?.matchKeys,
+                                 monthlyActivity: dailyActivity.retainingHistory(from: remote?.monthlyActivity))
     }
 
     func balanceCard(config: DirectChatConfig, remote: DashboardSnapshot?) -> BalanceAccount? {

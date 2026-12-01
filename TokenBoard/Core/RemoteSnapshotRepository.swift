@@ -706,11 +706,16 @@ actor RemoteSnapshotRepository: SnapshotRepository {
         guard let data = loaded else { throw lastError }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let snapshot = try decoder.decode(DashboardSnapshot.self, from: data)
+        var snapshot = try decoder.decode(DashboardSnapshot.self, from: data)
         guard !snapshot.isDemo else { throw ConnectionError.badResponse }
+        let previous = readCachedSnapshot()
+        let history = previous?.monthlyActivity ?? previous?.dailyActivity
+        snapshot.monthlyActivity = snapshot.dailyActivity?.retainingHistory(from: history) ?? history
         lastCacheWarning = SnapshotCache.persist(file: {
             try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(snapshot).write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             var storedURL = cacheURL
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
@@ -725,6 +730,10 @@ actor RemoteSnapshotRepository: SnapshotRepository {
     func cacheWarning() async -> String? { lastCacheWarning }
 
     func cachedSnapshot() async -> DashboardSnapshot? {
+        readCachedSnapshot()
+    }
+
+    private func readCachedSnapshot() -> DashboardSnapshot? {
         guard let data = try? Data(contentsOf: cacheURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

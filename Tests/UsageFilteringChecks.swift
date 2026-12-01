@@ -84,6 +84,29 @@ struct UsageFilteringChecks {
         precondition(!allMonths[0].isPartial && !allMonths[1].isPartial && allMonths[2].isPartial)
         precondition(monthly.months(providerID: "workbuddy")[1].tokenCount == 50)
         precondition(!monthly.months(providerID: "workbuddy")[2].hasRecords)
+        precondition(allMonths[1].days.map(\.date) == ["2026-10-28"])
+        precondition(monthly.months(providerID: "workbuddy")[1].days.flatMap(\.models).map(\.id) == ["d"])
+
+        let reducedDay = ActivityDay(date: day.date, models: [
+            DailyModel(id: "a", name: "a", providerID: "codex", source: "OpenAI", tokenCount: 40, requestCount: 1, estimatedCostUSD: 0.4),
+        ])
+        let refresh = DailyActivity(startDate: "2026-10-01", endDate: "2026-11-03", days: [reducedDay])
+        let saved = refresh.retainingHistory(from: monthly)
+        var cached = DashboardSnapshot(generatedAt: .now, isDemo: false, accounts: [], balances: [], usage: [],
+                                       dailyActivity: refresh, monthlyActivity: saved)
+        let bytes = try JSONEncoder().encode(cached.replacingBalances([]))
+        cached = try JSONDecoder().decode(DashboardSnapshot.self, from: bytes)
+        let restored = refresh.retainingHistory(from: cached.monthlyActivity)
+        precondition(cached.dailyActivity?.days.first?.models.first?.tokenCount == 40)
+        precondition(cached.availableUsageProviders.map(\.id).sorted() == ["codex", "workbuddy"])
+        precondition(restored.months(providerID: nil).map(\.tokenCount) == [0, 150, 100])
+        precondition(restored.months(providerID: "codex")[1].days.first?.models.first?.estimatedCostUSD == 1)
+        let expandedDay = ActivityDay(date: day.date, models: [
+            DailyModel(id: "a", name: "a", providerID: "codex", source: "OpenAI", tokenCount: 120, requestCount: 3, estimatedCostUSD: 1.2),
+        ])
+        let expanded = DailyActivity(startDate: refresh.startDate, endDate: refresh.endDate, days: [expandedDay])
+            .retainingHistory(from: restored)
+        precondition(expanded.months(providerID: nil).map(\.tokenCount) == [0, 170, 100])
         precondition(QuotaDisplay.percentage(remaining: 0.72, showUsed: false) == 72)
         precondition(QuotaDisplay.percentage(remaining: 0.72, showUsed: true) == 28)
         precondition(QuotaDisplay.percentage(remaining: 1, showUsed: true) == 0)

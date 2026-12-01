@@ -100,6 +100,7 @@ struct DashboardSnapshot: Codable, Sendable {
     var isStale: Bool? = nil
     var kiroUsage: [KiroUsage]? = nil
     var matchKeys: [UsageMatchKey]? = nil
+    var monthlyActivity: DailyActivity? = nil
 
     func usageSummary(for period: UsagePeriod, providerID: String? = nil) -> UsageSummary? {
         guard let summary = usage.first(where: { $0.period == period }) else { return nil }
@@ -116,6 +117,9 @@ struct DashboardSnapshot: Codable, Sendable {
 
     var availableUsageProviders: [(id: String, name: String)] {
         var names: [String: String] = [:]
+        for day in (monthlyActivity ?? dailyActivity)?.days ?? [] {
+            for model in day.matching(nil) { names[model.providerID] = model.source }
+        }
         for model in usage.flatMap(\.models) where UsageSourcePolicy.isVisible(model.providerID) && (model.tokenCount > 0 || model.requestCount > 0) {
             names[model.providerID] = model.source
         }
@@ -128,7 +132,7 @@ struct DashboardSnapshot: Codable, Sendable {
     func replacingBalances(_ balances: [BalanceAccount]) -> DashboardSnapshot {
         DashboardSnapshot(generatedAt: generatedAt, isDemo: isDemo, accounts: accounts, balances: balances,
                           usage: usage, dailyActivity: dailyActivity, isStale: isStale,
-                          kiroUsage: kiroUsage, matchKeys: matchKeys)
+                          kiroUsage: kiroUsage, matchKeys: matchKeys, monthlyActivity: monthlyActivity)
     }
 }
 
@@ -170,11 +174,33 @@ struct DailyActivity: Codable, Sendable {
     let endDate: String
     let days: [ActivityDay]
 
+    func retainingHistory(from previous: DailyActivity?) -> DailyActivity {
+        guard let previous else { return self }
+        var history: [String: [String: DailyModel]] = [:]
+        for activity in [previous, self] {
+            for day in activity.days where day.date >= activity.startDate && day.date <= activity.endDate {
+                for model in day.models {
+                    if let saved = history[day.date]?[model.id] {
+                        guard model.requestCount >= saved.requestCount, model.tokenCount >= saved.tokenCount else { continue }
+                        if model.requestCount == saved.requestCount, model.tokenCount == saved.tokenCount,
+                           model.estimatedCostUSD == nil, saved.estimatedCostUSD != nil { continue }
+                    }
+                    history[day.date, default: [:]][model.id] = model
+                }
+            }
+        }
+        return DailyActivity(startDate: min(startDate, previous.startDate), endDate: max(endDate, previous.endDate),
+                             days: history.keys.sorted().map { date in
+            ActivityDay(date: date, models: history[date, default: [:]].values.sorted { $0.id < $1.id })
+        })
+    }
+
     struct Month: Identifiable {
         let id: String
         let tokenCount: Int
-        let hasRecords: Bool
+        let days: [ActivityDay]
         let isPartial: Bool
+        var hasRecords: Bool { !days.isEmpty }
     }
 
     func months(providerID: String?) -> [Month] {
@@ -187,14 +213,18 @@ struct DailyActivity: Codable, Sendable {
         }
         guard let start = parse(startDate), let end = parse(endDate), start <= end,
               var month = calendar.dateInterval(of: .month, for: start)?.start else { return [] }
+        let matchingDays = days.filter { $0.date >= startDate && $0.date <= endDate }.compactMap { day -> ActivityDay? in
+            let models = day.matching(providerID)
+            return models.isEmpty ? nil : ActivityDay(date: day.date, models: models)
+        }
+        let daysByMonth = Dictionary(grouping: matchingDays) { String($0.date.prefix(7)) }
         var result: [Month] = []
         while month <= end {
             let parts = calendar.dateComponents([.year, .month], from: month)
             let id = String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
-            let models = days.filter { $0.date >= startDate && $0.date <= endDate && $0.date.hasPrefix(id + "-") }
-                .flatMap { $0.matching(providerID) }
-            result.append(Month(id: id, tokenCount: models.reduce(0) { $0 + $1.tokenCount },
-                                hasRecords: !models.isEmpty, isPartial: month < start))
+            let monthDays = (daysByMonth[id] ?? []).sorted { $0.date > $1.date }
+            let total = monthDays.flatMap(\.models).reduce(0) { $0 + $1.tokenCount }
+            result.append(Month(id: id, tokenCount: total, days: monthDays, isPartial: month < start))
             guard let next = calendar.date(byAdding: .month, value: 1, to: month), next > month else { break }
             month = next
         }

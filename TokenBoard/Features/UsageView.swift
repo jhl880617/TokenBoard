@@ -82,6 +82,8 @@ struct UsageView: View {
                     } else if fixedProvider == nil && fixedBalance == nil {
                         if let activity = store.snapshot?.dailyActivity {
                             DailyActivityView(activity: activity, providerID: providerID, hideAmounts: hideAmounts)
+                        }
+                        if let snapshot = store.snapshot, let activity = snapshot.monthlyActivity ?? snapshot.dailyActivity {
                             NavigationLink {
                                 MonthlyUsagePage(store: store, activity: activity, providerID: providerID, hideAmounts: hideAmounts)
                             } label: {

@@ -167,7 +167,7 @@ struct MonthlyUsageEntry: View {
                 Text("月度用量")
                     .font(BoardFont.sans(15.5, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
-                Text("查看各月 Token 用量")
+                Text("查看各月每天的模型用量")
                     .font(BoardFont.sans(12))
                     .foregroundStyle(ClaudePalette.secondaryInk)
             }
@@ -191,7 +191,8 @@ struct MonthlyUsagePage: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                MonthlyUsageView(activity: activity, providerID: providerID, hideAmounts: hideAmounts)
+                MonthlyUsageView(activity: store.snapshot?.monthlyActivity ?? store.snapshot?.dailyActivity ?? activity,
+                                 providerID: providerID, hideAmounts: hideAmounts)
                 UsageUpdatedFooter(store: store)
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 36)
@@ -226,21 +227,64 @@ struct MonthlyUsageView: View {
                     .foregroundStyle(ClaudePalette.secondaryInk)
             }
             ForEach(months) { month in
-                HStack {
-                    Text(month.id.replacingOccurrences(of: "-", with: " 年 ") + " 月")
-                        .foregroundStyle(ClaudePalette.ink)
-                    if month.isPartial {
-                        Text("部分日期").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+                if month.hasRecords {
+                    DisclosureGroup {
+                        ForEach(month.days) { day in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(day.date)
+                                    .font(BoardFont.sans(12, weight: .medium))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(day.models) { model in
+                                    modelRow(model)
+                                }
+                            }
+                            .padding(.top, 12)
+                        }
+                    } label: {
+                        monthLabel(month)
                     }
-                    Spacer()
-                    Text(hideAmounts ? "••••" : month.hasRecords ? UsageFormat.tokens(month.tokenCount) : "暂无记录")
-                        .monospacedDigit()
-                        .foregroundStyle(month.hasRecords || hideAmounts ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                }.font(BoardFont.sans(14))
+                    .tint(ClaudePalette.secondaryInk)
+                } else {
+                    monthLabel(month)
+                }
                 if month.id != months.last?.id {
                     ClaudeDivider()
                 }
             }
         }.claudeCard(padded: true)
+    }
+
+    private func monthLabel(_ month: DailyActivity.Month) -> some View {
+        HStack {
+            Text(month.id.replacingOccurrences(of: "-", with: " 年 ") + " 月")
+                .foregroundStyle(ClaudePalette.ink)
+            if month.isPartial {
+                Text("部分日期").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            Spacer()
+            Text(hideAmounts ? "••••" : month.hasRecords ? UsageFormat.tokens(month.tokenCount) : "暂无记录")
+                .monospacedDigit()
+                .foregroundStyle(month.hasRecords || hideAmounts ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+        }.font(BoardFont.sans(14))
+    }
+
+    private func modelRow(_ model: DailyModel) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.name).font(BoardFont.sans(13)).foregroundStyle(ClaudePalette.ink)
+                Text(model.source + " · " + (hideAmounts ? "••• 次请求" : "\(model.requestCount) 次请求"))
+                    .font(BoardFont.sans(11)).foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(hideAmounts ? "••••" : UsageFormat.tokens(model.tokenCount))
+                    .font(BoardFont.sans(13)).foregroundStyle(ClaudePalette.ink)
+                if let cost = model.estimatedCostUSD {
+                    CurrencyCostText(amount: cost, hideAmounts: hideAmounts)
+                        .font(BoardFont.sans(11)).foregroundStyle(ClaudePalette.secondaryInk)
+                }
+            }.monospacedDigit()
+        }.accessibilityElement(children: .combine)
     }
 }

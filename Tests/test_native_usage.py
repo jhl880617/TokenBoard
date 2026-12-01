@@ -26,6 +26,62 @@ import native_usage
 
 
 class NativeUsageChecks(unittest.TestCase):
+    def test_antigravity_orchestrator_prices_the_recorded_models_once(self):
+        def field(number, data):
+            key = number * 8 + (2 if isinstance(data, bytes) else 0)
+            tag = bytes((key,)) if key < 128 else bytes((key % 128 + 128, key // 128))
+            return tag + (bytes((len(data),)) + data if isinstance(data, bytes) else bytes((data,)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            brain = root / "brain"
+            transcript = brain / "session" / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            now = datetime(2026, 12, 1, 12, tzinfo=TZ)
+            planner = "gemini-pro-orchestrator-neon"
+            worker = "gemini-flash-worker-agy"
+            events = [
+                {"step_index": step, "model": model, "created_at": now.isoformat(),
+                 "input_tokens": 100_000, "cache_read_tokens": 50_000, "output_tokens": 10_000}
+                for step, model in ((1, planner), (2, worker), (2, worker), (3, worker), (4, planner), (5, ""))
+            ]
+            transcript.write_text("".join(json.dumps(event) + "\n" for event in events))
+            reader = AntigravityUsageReader([brain])
+            self.assertEqual([row["model"] for row in reader.records(now)], [
+                "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen",
+                "antigravity/gemini-4-hydrogen", "antigravity/gemini-4-neon",
+            ])
+
+            path = root / "conversations" / "session.db"
+            path.parent.mkdir()
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+                db.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+                db.executemany("INSERT INTO steps VALUES (?, ?)", [
+                    (1, field(20, b"")), (2, field(20, field(3, 7))),
+                    (3, field(20, field(3, 8))), (4, b"\xff"), (5, field(20, field(3, 9))),
+                ])
+                db.executemany("INSERT INTO gen_metadata VALUES (?, ?)", [
+                    (0, field(1, field(19, planner.encode()) + field(21, b"Orchestrator (Neon)"))),
+                    (7, field(1, field(19, worker.encode()) + field(21, b"Gemini 4 Hydrogen (Orchestrator)"))),
+                    (8, field(1, field(19, worker.encode()) + field(21, b"Claude Sonnet 5.5"))),
+                    (9, field(1, field(19, b"gemini-4-neon"))),
+                ])
+
+            rows = reader.records(now)
+            self.assertEqual([row["model"] for row in rows], [
+                "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen",
+                "antigravity/claude-sonnet-5.5", "antigravity/gemini-4-neon",
+                "antigravity/gemini-4-neon",
+            ])
+            self.assertEqual([(row["input"], row["output"], row["cache_read"]) for row in rows],
+                             [(150_000, 10_000, 50_000)] * 5)
+            table = Path(native_usage.__file__).with_name("official_prices.json")
+            book = PriceBook(json.loads(table.read_text()))
+            costs = [native_usage._cost(row, row["channel"], row["model"], book) for row in rows]
+            for actual, expected in zip(costs, (0.4575, 0.22875, 0.305, 0.4575, 0.4575)):
+                self.assertAlmostEqual(actual, expected)
+
     def test_native_claude_code_reader_parses_projects_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             proj = Path(directory) / "proj-a"

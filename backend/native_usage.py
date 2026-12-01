@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -456,6 +457,95 @@ class GrokUsageReader:
             return [row for row in all_rows if row["at"] <= now_ts + 60]
 
 
+_AGY_ROLE_MODELS = {
+    "gemini-pro-orchestrator-neon": "gemini-4-neon",
+    "gemini-flash-worker-agy": "gemini-4-hydrogen",
+    "orchestrator (neon)": "gemini-4-neon",
+    "gemini 4 hydrogen (orchestrator)": "gemini-4-hydrogen",
+}
+
+
+def _agy_proto_field(data, target):
+    """Read a single protobuf field without decoding session content."""
+    def varint(offset):
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = data[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value, offset
+        raise ValueError("无效的 protobuf 整数")
+
+    offset = 0
+    while offset < len(data):
+        key, offset = varint(offset)
+        field, wire = divmod(key, 8)
+        if wire == 0:
+            value, offset = varint(offset)
+            if field == target:
+                return value
+        elif wire == 2:
+            size, offset = varint(offset)
+            end = offset + size
+            if end > len(data):
+                raise ValueError("protobuf 字段不完整")
+            if field == target:
+                return data[offset:end]
+            offset = end
+        elif wire in (1, 5):
+            offset += 8 if wire == 1 else 4
+        else:
+            raise ValueError("未知的 protobuf 字段类型")
+    return None
+
+
+def _agy_native_models(path, steps):
+    models = {}
+    if not steps or not path.is_file():
+        return models
+    # shortcut: 只读取已写回主库的记录，有实时 WAL 归属需求时再增加快照读取。
+    uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            for step in steps:
+                try:
+                    source = db.execute("SELECT metadata FROM steps WHERE idx = ?", (step,)).fetchone()
+                    link = _agy_proto_field(memoryview(source[0]), 20) if source and source[0] else None
+                    if not isinstance(link, memoryview):
+                        continue
+                    generation = _agy_proto_field(link, 3)
+                    native = db.execute("SELECT data FROM gen_metadata WHERE idx = ?", (generation or 0,)).fetchone()
+                    if not native or not native[0]:
+                        continue
+                    response = _agy_proto_field(memoryview(native[0]), 1)
+                    fallback = None
+                    for field in (21, 19):
+                        name = _agy_proto_field(response, field)
+                        if not isinstance(name, memoryview) or len(name) > 128:
+                            continue
+                        name = bytes(name).decode("ascii", errors="replace").strip().casefold()
+                        if name in _AGY_ROLE_MODELS:
+                            fallback = _AGY_ROLE_MODELS[name]
+                            continue
+                        model = name.removesuffix(" (thinking)").replace(" ", "-")
+                        if model in ("gemini-flash", "gemini-pro", "unknown") or "orchestrator" in model:
+                            continue
+                        if field == 21 and not any(ch.isdigit() for ch in model):
+                            continue
+                        if re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", model):
+                            models[step] = model
+                            break
+                    else:
+                        if fallback:
+                            models[step] = fallback
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    continue
+    except sqlite3.Error:
+        pass
+    return models
+
+
 class AntigravityUsageReader:
     """Directly read Antigravity step usage from local transcript.jsonl files."""
 
@@ -494,8 +584,9 @@ class AntigravityUsageReader:
                 out.append(d)
         return out
 
-    def _read_file(self, path, conv_id):
+    def _read_file(self, path, conv_id, db_path):
         rows = []
+        role_steps = {}
         with path.open(encoding="utf-8", errors="ignore") as handle:
             for line_no, raw in enumerate(handle, 1):
                 if '"input_tokens"' not in raw and '"output_tokens"' not in raw:
@@ -507,8 +598,6 @@ class AntigravityUsageReader:
                 if not isinstance(event, dict):
                     continue
                 model = str(event.get("model") or "").strip()
-                if not model:
-                    continue
                 at = _epoch(event.get("created_at") or event.get("timestamp"))
                 if at is None:
                     continue
@@ -521,12 +610,17 @@ class AntigravityUsageReader:
                 total = total_input + out
                 if total <= 0:
                     continue
-                step_idx = event.get("step_index") if event.get("step_index") is not None else line_no
+                step_idx = event.get("step_index")
+                label = model.split("/", 1)[-1].casefold()
+                if label in _AGY_ROLE_MODELS or "orchestrator" in label or label in ("", "gemini-flash"):
+                    if type(step_idx) is int and 0 <= step_idx < 2**63:
+                        role_steps.setdefault(step_idx, []).append(len(rows))
+                    model = _AGY_ROLE_MODELS.get(label, model)
                 rows.append({
                     "at": at,
-                    "model": f"antigravity/{model}" if "/" not in model else model,
+                    "model": model,
                     "session": f"antigravity:{conv_id}",
-                    "record_id": f"agy:{conv_id}:{step_idx}",
+                    "record_id": f"agy:{conv_id}:{step_idx if step_idx is not None else line_no}",
                     "requests": 1,
                     "channel": "antigravity",
                     "provider": "antigravity",
@@ -538,7 +632,13 @@ class AntigravityUsageReader:
                     "reasoning": None,
                     "total": total,
                 })
-        return rows
+        for step, model in _agy_native_models(db_path, role_steps).items():
+            for index in role_steps[step]:
+                rows[index]["model"] = model
+        for row in rows:
+            if row["model"] and "/" not in row["model"]:
+                row["model"] = f"antigravity/{row['model']}"
+        return [row for row in rows if row["model"]]
 
     def records(self, now=None):
         now_ts = (now or datetime.now(timezone.utc)).timestamp()
@@ -567,11 +667,17 @@ class AntigravityUsageReader:
                             conv_id = rel_parts[0] if len(rel_parts) >= 2 else str(path.parent.name)
                         except ValueError:
                             conv_id = str(path.parent.name)
-                        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                        db_path = root.parent / "conversations" / f"{conv_id}.db"
+                        try:
+                            db_st = db_path.stat()
+                            db_sig = (db_st.st_ino, db_st.st_size, db_st.st_mtime_ns)
+                        except OSError:
+                            db_sig = None
+                        sig = (st.st_ino, st.st_size, st.st_mtime_ns, db_sig)
                         cached = self._cache.get(key)
                         if cached is None or cached[0] != sig:
                             try:
-                                parsed = self._read_file(path, conv_id)
+                                parsed = self._read_file(path, conv_id, db_path)
                             except OSError:
                                 continue
                             self._cache[key] = (sig, parsed)
