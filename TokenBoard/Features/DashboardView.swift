@@ -176,7 +176,6 @@ struct DashboardView: View {
                         dismiss()
                     }
                 }
-                .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         ClaudeHaptics.impact()
@@ -187,7 +186,6 @@ struct DashboardView: View {
                     }
                     .accessibilityLabel("模型价格")
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .onAppear {

@@ -505,7 +505,6 @@ struct CodeModelSelectionSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "取消选择模型") { dismiss() }
                 }
-                .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .confirmationAction) {
                     ClaudeToolbarSaveButton(accessibilityLabel: "确认模型", canSave: !choices.isEmpty) {
                         onSave(selectedModel?.fullId, displayedThinking.resolvedForModel(selectedModel))

@@ -900,7 +900,6 @@ private struct ModelPriceEditorSheet: View {
                         dismiss()
                     }
                 }
-                .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .confirmationAction) {
                     ClaudeToolbarSaveButton(accessibilityLabel: "保存模型价格", canSave: canSave, saving: isSaving) {
                         Task { await saveEntry() }
@@ -1126,7 +1125,6 @@ private struct ModelLibraryPickerSheet: View {
                         dismiss()
                     }
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .presentationBackground(ClaudePalette.canvas)

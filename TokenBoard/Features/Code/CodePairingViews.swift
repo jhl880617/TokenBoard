@@ -216,7 +216,8 @@ struct CodeQRScannerSheet: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
                         .frame(height: 44)
-                        .background(.white.opacity(0.16), in: Capsule())
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 34)
@@ -234,8 +235,9 @@ struct CodeQRScannerSheet: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(.black.opacity(0.45), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭扫码")
@@ -250,8 +252,9 @@ struct CodeQRScannerSheet: View {
                         Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(torchOn ? BoardTheme.accent : .white)
-                            .frame(width: 40, height: 40)
-                            .background(.black.opacity(0.45), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
@@ -392,8 +395,9 @@ struct GenericQRScannerSheet: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(.black.opacity(0.45), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭扫码")
@@ -408,10 +412,12 @@ struct GenericQRScannerSheet: View {
                             Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(torchOn ? BoardTheme.accent : .white)
-                                .frame(width: 40, height: 40)
-                                .background(.black.opacity(0.45), in: Circle())
+                                .frame(width: 44, height: 44)
+                                .glassEffect(.regular.interactive(), in: .circle)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
                     }
                 }
                 .padding(.horizontal, 18)

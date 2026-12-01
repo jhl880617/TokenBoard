@@ -156,7 +156,6 @@ struct UsageView: View {
                     }
                 }
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea(edges: .top))
         }
         .contentMargins(.bottom, 20, for: .scrollContent)
         .boardBackground()

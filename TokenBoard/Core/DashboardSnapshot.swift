@@ -164,6 +164,14 @@ struct ActivityDay: Identifiable, Codable, Sendable {
     let date: String
     let models: [DailyModel]
     var id: String { date }
+    var tokenCount: Int { models.reduce(0) { $0 + $1.tokenCount } }
+    var requestCount: Int { models.reduce(0) { $0 + $1.requestCount } }
+    var estimatedCostUSD: Double? {
+        let known = models.compactMap(\.estimatedCostUSD)
+        return known.isEmpty ? nil : known.reduce(0, +)
+    }
+    var hasUnpricedModels: Bool { models.contains { $0.estimatedCostUSD == nil } }
+
     func matching(_ providerID: String?) -> [DailyModel] {
         models.filter { UsageSourcePolicy.isVisible($0.providerID) && (providerID == nil || $0.providerID == providerID) }
     }
@@ -173,6 +181,26 @@ struct DailyActivity: Codable, Sendable {
     let startDate: String
     let endDate: String
     let days: [ActivityDay]
+
+    private static var gregorianCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        calendar.locale = Locale(identifier: "zh_CN")
+        calendar.firstWeekday = 2
+        calendar.minimumDaysInFirstWeek = 4
+        return calendar
+    }
+
+    private static func parseDay(_ value: String, calendar: Calendar) -> Date? {
+        let parts = value.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    private static func formatDay(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
 
     func retainingHistory(from previous: DailyActivity?) -> DailyActivity {
         guard let previous else { return self }
@@ -195,23 +223,279 @@ struct DailyActivity: Codable, Sendable {
         })
     }
 
-    struct Month: Identifiable {
+    struct Month: Identifiable, Sendable {
+        struct ProviderStat: Identifiable, Sendable {
+            let id: String
+            let name: String
+            let tokenCount: Int
+            let requestCount: Int
+            let estimatedCostUSD: Double?
+            let hasUnpricedModels: Bool
+            let modelCount: Int
+            let tokenShare: Double
+            let costShare: Double?
+        }
+
+        struct ModelStat: Identifiable, Sendable {
+            let id: String
+            let name: String
+            let providerID: String
+            let source: String
+            let tokenCount: Int
+            let requestCount: Int
+            let activeDayCount: Int
+            let estimatedCostUSD: Double?
+            let hasUnpricedDays: Bool
+            let share: Double
+        }
+
+        struct PeakDay: Sendable {
+            let date: String
+            let tokenCount: Int
+            let requestCount: Int
+            let estimatedCostUSD: Double?
+        }
+
+        struct DailyPoint: Identifiable, Sendable {
+            let date: String
+            let dayDate: Date
+            let tokenCount: Int
+            var id: String { date }
+        }
+
         let id: String
         let tokenCount: Int
         let days: [ActivityDay]
         let isPartial: Bool
         var hasRecords: Bool { !days.isEmpty }
+
+        var displayTitle: String {
+            let parts = id.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 2 else { return id.replacingOccurrences(of: "-", with: " 年 ") + " 月" }
+            return "\(parts[0]) 年 \(parts[1]) 月"
+        }
+
+        var requestCount: Int {
+            days.reduce(0) { $0 + $1.requestCount }
+        }
+
+        var estimatedCostUSD: Double? {
+            let known = days.flatMap(\.models).compactMap(\.estimatedCostUSD)
+            return known.isEmpty ? nil : known.reduce(0, +)
+        }
+
+        var hasUnpricedModels: Bool {
+            days.contains(where: \.hasUnpricedModels)
+        }
+
+        var activeDayCount: Int { days.count }
+
+        var averageTokensPerRequest: Int? {
+            requestCount > 0 ? tokenCount / requestCount : nil
+        }
+
+        var averageTokensPerActiveDay: Int? {
+            activeDayCount > 0 ? tokenCount / activeDayCount : nil
+        }
+
+        var averageCostPerActiveDayUSD: Double? {
+            guard activeDayCount > 0, let cost = estimatedCostUSD else { return nil }
+            return cost / Double(activeDayCount)
+        }
+
+        var providerBreakdown: [ProviderStat] {
+            let allModels = days.flatMap(\.models)
+            guard !allModels.isEmpty else { return [] }
+            let totalTokens = max(1, tokenCount)
+            let totalCost = estimatedCostUSD
+            let grouped = Dictionary(grouping: allModels, by: \.providerID)
+            return grouped.map { providerID, entries in
+                let groupTokens = entries.reduce(0) { $0 + $1.tokenCount }
+                let groupRequests = entries.reduce(0) { $0 + $1.requestCount }
+                let knownCosts = entries.compactMap(\.estimatedCostUSD)
+                let groupCost = knownCosts.isEmpty ? nil : knownCosts.reduce(0, +)
+                let hasUnpriced = entries.contains { $0.estimatedCostUSD == nil }
+                let modelCount = Set(entries.map(\.id)).count
+                let primarySource = entries
+                    .sorted { lhs, rhs in
+                        lhs.tokenCount == rhs.tokenCount ? lhs.id < rhs.id : lhs.tokenCount > rhs.tokenCount
+                    }
+                    .lazy
+                    .map { $0.source.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                let name = primarySource ?? Self.fallbackProviderLabel(providerID)
+                let tokenShare = tokenCount > 0 ? Double(groupTokens) / Double(totalTokens) : 0
+                let costShare: Double? = if let totalCost, totalCost > 0, let groupCost {
+                    groupCost / totalCost
+                } else {
+                    nil
+                }
+                return ProviderStat(
+                    id: providerID,
+                    name: name,
+                    tokenCount: groupTokens,
+                    requestCount: groupRequests,
+                    estimatedCostUSD: groupCost,
+                    hasUnpricedModels: hasUnpriced,
+                    modelCount: modelCount,
+                    tokenShare: tokenShare,
+                    costShare: costShare
+                )
+            }
+            .sorted { lhs, rhs in
+                lhs.tokenCount == rhs.tokenCount ? lhs.id < rhs.id : lhs.tokenCount > rhs.tokenCount
+            }
+        }
+
+        var modelBreakdown: [ModelStat] {
+            struct Accumulator {
+                var name: String
+                var providerID: String
+                var source: String
+                var tokenCount: Int = 0
+                var requestCount: Int = 0
+                var dates: Set<String> = []
+                var knownCost: Double = 0
+                var hasKnownCost: Bool = false
+                var hasUnpricedDays: Bool = false
+            }
+
+            var map: [String: Accumulator] = [:]
+            for day in days {
+                for model in day.models {
+                    var acc = map[model.id] ?? Accumulator(
+                        name: model.name,
+                        providerID: model.providerID,
+                        source: model.source
+                    )
+                    if acc.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        acc.source = model.source
+                    }
+                    acc.tokenCount += model.tokenCount
+                    acc.requestCount += model.requestCount
+                    acc.dates.insert(day.date)
+                    if let cost = model.estimatedCostUSD {
+                        acc.knownCost += cost
+                        acc.hasKnownCost = true
+                    } else {
+                        acc.hasUnpricedDays = true
+                    }
+                    map[model.id] = acc
+                }
+            }
+
+            let totalTokens = max(1, tokenCount)
+            return map.map { id, acc in
+                ModelStat(
+                    id: id,
+                    name: acc.name,
+                    providerID: acc.providerID,
+                    source: acc.source,
+                    tokenCount: acc.tokenCount,
+                    requestCount: acc.requestCount,
+                    activeDayCount: acc.dates.count,
+                    estimatedCostUSD: acc.hasKnownCost ? acc.knownCost : nil,
+                    hasUnpricedDays: acc.hasUnpricedDays,
+                    share: tokenCount > 0 ? Double(acc.tokenCount) / Double(totalTokens) : 0
+                )
+            }
+            .sorted { lhs, rhs in
+                lhs.tokenCount == rhs.tokenCount ? lhs.id < rhs.id : lhs.tokenCount > rhs.tokenCount
+            }
+        }
+
+        var topProvider: ProviderStat? { providerBreakdown.first }
+        var topModel: ModelStat? { modelBreakdown.first }
+
+        var topCostModel: ModelStat? {
+            modelBreakdown
+                .filter { ($0.estimatedCostUSD ?? 0) > 0 }
+                .max { lhs, rhs in
+                    let lCost = lhs.estimatedCostUSD ?? 0
+                    let rCost = rhs.estimatedCostUSD ?? 0
+                    if lCost != rCost { return lCost < rCost }
+                    return lhs.tokenCount < rhs.tokenCount
+                }
+        }
+
+        var peakDay: PeakDay? {
+            guard let best = days.max(by: { lhs, rhs in
+                lhs.tokenCount == rhs.tokenCount ? lhs.date < rhs.date : lhs.tokenCount < rhs.tokenCount
+            }) else { return nil }
+            return PeakDay(
+                date: best.date,
+                tokenCount: best.tokenCount,
+                requestCount: best.requestCount,
+                estimatedCostUSD: best.estimatedCostUSD
+            )
+        }
+
+        func monthOverMonthChange(comparedTo previous: Month?) -> Double? {
+            guard hasRecords, let previous, previous.hasRecords, previous.tokenCount > 0 else { return nil }
+            return (Double(tokenCount) - Double(previous.tokenCount)) / Double(previous.tokenCount) * 100
+        }
+
+        func dailySeries(in activity: DailyActivity) -> [DailyPoint] {
+            let parts = id.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 2 else { return [] }
+            let calendar = DailyActivity.gregorianCalendar
+            guard let monthStart = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: 1)),
+                  let monthInterval = calendar.dateInterval(of: .month, for: monthStart),
+                  let monthEnd = calendar.date(byAdding: .day, value: -1, to: monthInterval.end) else { return [] }
+
+            let rangeStart: Date
+            let rangeEnd: Date
+            if let parsedStart = DailyActivity.parseDay(activity.startDate, calendar: calendar),
+               let parsedEnd = DailyActivity.parseDay(activity.endDate, calendar: calendar) {
+                let clampedStart = max(monthStart, parsedStart)
+                let clampedEnd = min(monthEnd, parsedEnd)
+                if clampedStart <= clampedEnd {
+                    rangeStart = clampedStart
+                    rangeEnd = clampedEnd
+                } else {
+                    rangeStart = monthStart
+                    rangeEnd = monthEnd
+                }
+            } else {
+                rangeStart = monthStart
+                rangeEnd = monthEnd
+            }
+
+            let countsByDate = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0.tokenCount) })
+            var points: [DailyPoint] = []
+            var cursor = rangeStart
+            while cursor <= rangeEnd {
+                let dateKey = DailyActivity.formatDay(cursor, calendar: calendar)
+                points.append(DailyPoint(date: dateKey, dayDate: cursor, tokenCount: countsByDate[dateKey] ?? 0))
+                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
+                cursor = next
+            }
+            return points
+        }
+
+        func calendarDayCount(in activity: DailyActivity) -> Int {
+            max(activeDayCount, dailySeries(in: activity).count)
+        }
+
+        private static func fallbackProviderLabel(_ id: String) -> String {
+            switch id.lowercased() {
+            case "codex": "Codex"
+            case "claude": "Claude"
+            case "claude_code", "claude-code": "Claude Code"
+            case "antigravity": "Antigravity"
+            case "workbuddy": "WorkBuddy"
+            case "grok": "Grok"
+            case "deepseek": "DeepSeek"
+            case "direct-chat": "直连对话"
+            default: id.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+            }
+        }
     }
 
     func months(providerID: String?) -> [Month] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .autoupdatingCurrent
-        func parse(_ value: String) -> Date? {
-            let parts = value.split(separator: "-").compactMap { Int($0) }
-            guard parts.count == 3 else { return nil }
-            return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
-        }
-        guard let start = parse(startDate), let end = parse(endDate), start <= end,
+        let calendar = Self.gregorianCalendar
+        guard let start = Self.parseDay(startDate, calendar: calendar),
+              let end = Self.parseDay(endDate, calendar: calendar), start <= end,
               var month = calendar.dateInterval(of: .month, for: start)?.start else { return [] }
         let matchingDays = days.filter { $0.date >= startDate && $0.date <= endDate }.compactMap { day -> ActivityDay? in
             let models = day.matching(providerID)
@@ -623,6 +907,15 @@ enum UsageFormat {
         guard code == "CNY" else { return currency(amount) }
         guard usdToCNY.isFinite && usdToCNY > 0 else { return "汇率暂缺" }
         return String(format: "¥%.2f", locale: Locale(identifier: "en_US_POSIX"), amount * usdToCNY)
+    }
+
+    static func percentage(_ share: Double) -> String {
+        guard share.isFinite, share > 0 else { return "0%" }
+        if share < 0.005 { return "<1%" }
+        if share >= 0.9995 { return "100%" }
+        var result = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), share * 100)
+        if result.hasSuffix(".0") { result.removeLast(2) }
+        return result + "%"
     }
 
     private static func compact(_ value: Double) -> String {

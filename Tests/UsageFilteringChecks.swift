@@ -107,6 +107,71 @@ struct UsageFilteringChecks {
         let expanded = DailyActivity(startDate: refresh.startDate, endDate: refresh.endDate, days: [expandedDay])
             .retainingHistory(from: restored)
         precondition(expanded.months(providerID: nil).map(\.tokenCount) == [0, 170, 100])
+
+        let richActivity = DailyActivity(
+            startDate: "2026-09-15",
+            endDate: "2026-12-01",
+            days: [
+                ActivityDay(date: "2026-09-20", models: [
+                    DailyModel(id: "codex:gpt-6.1-sol", name: "gpt-6.1-sol", providerID: "codex", source: "OpenAI", tokenCount: 400, requestCount: 2, estimatedCostUSD: 2.0)
+                ]),
+                ActivityDay(date: "2026-10-10", models: [
+                    DailyModel(id: "codex:gpt-6.1-sol", name: "gpt-6.1-sol", providerID: "codex", source: "OpenAI", tokenCount: 600, requestCount: 3, estimatedCostUSD: 3.0),
+                    DailyModel(id: "claude:claude-sonnet", name: "claude-sonnet", providerID: "claude", source: "Claude", tokenCount: 300, requestCount: 1, estimatedCostUSD: 1.5)
+                ]),
+                ActivityDay(date: "2026-10-18", models: [
+                    DailyModel(id: "codex:gpt-6.1-sol", name: "gpt-6.1-sol", providerID: "codex", source: "OpenAI", tokenCount: 400, requestCount: 2, estimatedCostUSD: nil),
+                    DailyModel(id: "antigravity:gemini-4-neon", name: "gemini-4-neon", providerID: "antigravity", source: "Antigravity", tokenCount: 500, requestCount: 4, estimatedCostUSD: 3.5),
+                    DailyModel(id: "workbuddy:kimi-k3", name: "kimi-k3", providerID: "workbuddy", source: "WorkBuddy", tokenCount: 200, requestCount: 2, estimatedCostUSD: nil)
+                ]),
+                ActivityDay(date: "2026-12-01", models: [
+                    DailyModel(id: "codex:gpt-6.1-sol", name: "gpt-6.1-sol", providerID: "codex", source: "OpenAI", tokenCount: 100, requestCount: 1, estimatedCostUSD: 0.5)
+                ])
+            ]
+        )
+        let richMonths = richActivity.months(providerID: nil)
+        precondition(richMonths.map(\.id) == ["2026-12", "2026-11", "2026-10", "2026-09"])
+        let decMonth = richMonths[0]
+        let novMonth = richMonths[1]
+        let octMonth = richMonths[2]
+        let sepMonth = richMonths[3]
+        precondition(decMonth.displayTitle == "2026 年 12 月" && octMonth.displayTitle == "2026 年 10 月" && sepMonth.displayTitle == "2026 年 9 月")
+        precondition(decMonth.dailySeries(in: richActivity).map(\.date) == ["2026-12-01"])
+        precondition(decMonth.calendarDayCount(in: richActivity) == 1)
+        precondition(decMonth.monthOverMonthChange(comparedTo: novMonth) == nil)
+
+        precondition(octMonth.tokenCount == 2000 && octMonth.requestCount == 12 && octMonth.activeDayCount == 2)
+        precondition(abs((octMonth.estimatedCostUSD ?? 0) - 8.0) < 0.000001 && octMonth.hasUnpricedModels)
+        precondition(octMonth.averageTokensPerRequest == 166 && octMonth.averageTokensPerActiveDay == 1000)
+        precondition(abs((octMonth.averageCostPerActiveDayUSD ?? 0) - 4.0) < 0.000001)
+        precondition(octMonth.peakDay?.date == "2026-10-18" && octMonth.peakDay?.tokenCount == 1100 && octMonth.peakDay?.requestCount == 8)
+        precondition(abs((octMonth.peakDay?.estimatedCostUSD ?? 0) - 3.5) < 0.000001)
+        precondition(octMonth.dailySeries(in: richActivity).count == 31 && octMonth.calendarDayCount(in: richActivity) == 31)
+
+        let octProviders = octMonth.providerBreakdown
+        precondition(octProviders.map(\.id) == ["codex", "antigravity", "claude", "workbuddy"])
+        precondition(abs(octProviders.reduce(0.0) { $0 + $1.tokenShare } - 1.0) < 0.000001)
+        precondition(octProviders[0].modelCount == 1 && octProviders[0].hasUnpricedModels)
+        precondition(abs((octProviders[0].estimatedCostUSD ?? 0) - 3.0) < 0.000001)
+        precondition(abs((octProviders[0].costShare ?? 0) - 0.375) < 0.000001)
+        precondition(abs((octProviders[1].costShare ?? 0) - 0.4375) < 0.000001)
+        precondition(octProviders[3].estimatedCostUSD == nil && octProviders[3].costShare == nil)
+
+        let octModels = octMonth.modelBreakdown
+        precondition(octModels.first?.id == "codex:gpt-6.1-sol" && octModels.first?.activeDayCount == 2 && octModels.first?.hasUnpricedDays == true)
+        precondition(octModels.first?.requestCount == 5 && abs((octModels.first?.estimatedCostUSD ?? 0) - 3.0) < 0.000001)
+        precondition(abs((octModels.first?.share ?? 0) - 0.5) < 0.000001)
+        precondition(octMonth.topProvider?.id == "codex" && octMonth.topModel?.id == "codex:gpt-6.1-sol" && octMonth.topCostModel?.id == "antigravity:gemini-4-neon")
+        precondition(abs((octMonth.monthOverMonthChange(comparedTo: sepMonth) ?? 0) - 400.0) < 0.000001)
+
+        let sepSeries = sepMonth.dailySeries(in: richActivity)
+        precondition(sepMonth.isPartial && sepSeries.count == 16 && sepSeries.first?.date == "2026-09-15" && sepSeries.last?.date == "2026-09-30")
+
+        precondition(UsageFormat.percentage(0) == "0%")
+        precondition(UsageFormat.percentage(0.002) == "<1%")
+        precondition(UsageFormat.percentage(0.625) == "62.5%")
+        precondition(UsageFormat.percentage(0.5) == "50%")
+        precondition(UsageFormat.percentage(1.0) == "100%")
         precondition(QuotaDisplay.percentage(remaining: 0.72, showUsed: false) == 72)
         precondition(QuotaDisplay.percentage(remaining: 0.72, showUsed: true) == 28)
         precondition(QuotaDisplay.percentage(remaining: 1, showUsed: true) == 0)

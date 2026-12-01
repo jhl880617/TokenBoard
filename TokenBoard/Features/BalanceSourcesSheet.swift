@@ -107,7 +107,6 @@ struct BalanceSourcesSheet: View {
                         dismiss()
                     }
                 }
-                .sharedBackgroundVisibility(.hidden)
 
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -119,7 +118,6 @@ struct BalanceSourcesSheet: View {
                     }
                     .accessibilityLabel("新增来源")
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
             .task { await loadSources() }
             .refreshable { await refreshEverything() }
@@ -642,7 +640,6 @@ private struct BalanceSourceEditorSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "取消") { dismiss() }
                 }
-                .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .confirmationAction) {
                     ClaudeToolbarSaveButton(accessibilityLabel: "保存来源", canSave: canSave, saving: isSaving) {
                         Task { await save() }
