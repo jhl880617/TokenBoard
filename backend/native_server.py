@@ -712,10 +712,22 @@ class SnapshotSource:
             self._write_custom_prices(custom)
             return self.prices_payload()
 
+    def _hidden_account_ids(self):
+        """`hiddenAccounts` in code-config.json hides a quota card without touching the app."""
+        try:
+            cfg = json.loads((self.config_dir / "code-config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        items = cfg.get("hiddenAccounts") if isinstance(cfg, dict) else None
+        return {str(item).strip().casefold() for item in items if str(item).strip()} if isinstance(items, list) else set()
+
     def _refresh(self):
         native_accounts, proxy_balances, wb_snapshot = collect_native_accounts(
             include_workbuddy=self.source_store.local_proxy_enabled()
         )
+        hidden = self._hidden_account_ids()
+        if hidden:
+            native_accounts = [a for a in native_accounts if str(a.get("id", "")).casefold() not in hidden]
         _, _, prices = self._load_price_tables()
         book = PriceBook(prices)
         now = datetime.now(timezone.utc)

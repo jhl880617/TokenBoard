@@ -60,6 +60,10 @@
       "kimi-k3.1-pro": {"input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 2},
       "deepseek-v4.1-flash": {"schedule": "deepseek", "offpeak": {"input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0.15}, "peak": {"input": 0.3, "output": 1.2, "cacheRead": 0.006, "cacheWrite": 0.3}},
       "hy4flash-free": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+      "step-5": {"input": 1, "output": 2.7, "cacheRead": 0.1, "cacheWrite": 0},
+      "step-5-preview": "step-5",
+      "minimax-m4": {"input": 0.8, "output": 3.1, "cacheRead": 0.05, "cacheWrite": 0},
+      "MiniMax-M4": "minimax-m4",
       "Workbuddy/hy4flash-free": "hy4flash-free",
       "workbuddy/hy4flash-free": "hy4flash-free"
     }},
@@ -90,6 +94,8 @@
     "deepseek/models": "https://api-docs.deepseek.com/quick_start/pricing/",
     "deepseek/holidays": "https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html",
     "command-code/deepseek-deepseek-v4.1-flash-fast": "https://commandcode.ai/models/deepseek-v4-1-flash-fast",
-    "devin/swe-2-flash": "自定义本地参考价格"
+    "devin/swe-2-flash": "自定义本地参考价格",
+    "workbuddy/step-5": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
+    "workbuddy/minimax-m4": "https://platform.minimax.io/docs/pricing/overview"
   }
 }

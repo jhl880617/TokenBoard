@@ -59,6 +59,17 @@ class NativeServerChecks(unittest.TestCase):
         self.assertEqual(result[0]["creditRemaining"], 46.52)
         self.assertAlmostEqual(result[0]["windows"][0]["remaining"], 46.52 / 50)
 
+    def test_hidden_accounts_filters_quota_cards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp)
+            (conf / "code-config.json").write_text(json.dumps({"hiddenAccounts": ["Codex"]}), encoding="utf-8")
+            source = SnapshotSource(reader=None, config_dir=conf)
+            self.assertEqual(source._hidden_account_ids(), {"codex"})
+            with patch.object(sys.modules["native_server"], "collect_native_accounts",
+                              return_value=([{"id": "codex"}, {"id": "grok"}], [], None)):
+                accounts = source._refresh()["accounts"]
+            self.assertEqual([a["id"] for a in accounts], ["grok"])
+
     def test_failed_refresh_is_coalesced_then_retried(self):
         source = SnapshotSource(reader=None)
         with patch('native_server.time.monotonic', return_value=100), patch.object(source, '_refresh', return_value={'generatedAt': 'first'}):

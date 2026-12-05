@@ -222,6 +222,26 @@ class NativeUsageChecks(unittest.TestCase):
         long_prompt = summarize([row("claude-haiku-5.5", 100_001, 0)], now, book)["today"]["models"][0]
         self.assertAlmostEqual(long_prompt["cost_usd"], 100_001 * 0.5 / 1_000_000)
 
+    def test_workbuddy_step5_official_prices(self):
+        prices = json.loads((Path(__file__).resolve().parents[1] / "backend/official_prices.json").read_text())
+        book = PriceBook(prices)
+        now = datetime(2026, 12, 2, 12, tzinfo=TZ).timestamp()
+        expected = {"input": 1.0, "output": 2.7, "cacheRead": 0.1, "cacheWrite": 0.0}
+        for model in ("step-5", "step-5-preview", "Workbuddy/step-5", "Workbuddy/step-5-preview"):
+            rates, currency, _ = book.resolve("workbuddy", model, now)
+            self.assertEqual(currency, "USD")
+            self.assertEqual(rates, expected)
+
+    def test_workbuddy_minimax_m4_official_prices(self):
+        prices = json.loads((Path(__file__).resolve().parents[1] / "backend/official_prices.json").read_text())
+        book = PriceBook(prices)
+        now = datetime(2026, 12, 4, 12, tzinfo=TZ).timestamp()
+        expected = {"input": 0.8, "output": 3.1, "cacheRead": 0.05, "cacheWrite": 0.0}
+        for model in ("minimax-m4", "MiniMax-M4", "Workbuddy/minimax-m4", "Workbuddy/MiniMax-M4"):
+            rates, currency, _ = book.resolve("workbuddy", model, now)
+            self.assertEqual(currency, "USD")
+            self.assertEqual(rates, expected)
+
     def test_ultrafast_has_zero_cost_without_pricing_other_models(self):
         prices = json.loads((Path(__file__).resolve().parents[1] / "backend/official_prices.json").read_text())
         book = PriceBook(prices)
