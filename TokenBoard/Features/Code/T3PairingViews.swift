@@ -1,0 +1,686 @@
+import SwiftUI
+
+/// 解析 T3 配对内容：`http://host:3773/pair#token=<CODE>` 二维码，或纯配对码。
+enum T3PairingLink {
+    static func parse(_ raw: String) -> (address: String?, code: String)? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        guard let components = URLComponents(string: value),
+              let host = components.host, !host.isEmpty else {
+            return (nil, value)
+        }
+        var address = "\(components.scheme ?? "http")://\(host)"
+        if let port = components.port { address += ":\(port)" }
+        let items = (components.fragment ?? "").split(separator: "&")
+            + (components.query ?? "").split(separator: "&")
+        for item in items {
+            let parts = item.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2, parts[0] == "token" else { continue }
+            let code = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+            return code.isEmpty ? nil : (address, code)
+        }
+        return nil
+    }
+}
+
+/// T3 配对弹窗：Mac 地址 + 一次性配对码，或直接扫 T3 的配对二维码。
+struct T3PairingSheet: View {
+    let onPaired: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = T3Settings.baseURLText
+    @State private var code = ""
+    @State private var errorMessage: String?
+    @State private var isPairing = false
+    @State private var showsScanner = false
+
+    private var canSubmit: Bool {
+        !isPairing
+            && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("在 Mac 的 T3 里生成一次性配对码，填入 Mac 地址和配对码即可同步会话与审批。")
+                    .font(BoardFont.sans(13.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineSpacing(3)
+
+                field(title: "Mac 地址", placeholder: "http://192.168.1.10:3773", text: $address)
+                field(title: "配对码", placeholder: "一次性配对码", text: $code)
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(BoardFont.sans(12.5))
+                        .foregroundStyle(ClaudePalette.destructive)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        showsScanner = true
+                    } label: {
+                        Label("扫码", systemImage: "qrcode.viewfinder")
+                            .font(BoardFont.sans(14.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(ClaudePalette.border, lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        submit()
+                    } label: {
+                        Text(isPairing ? "连接中…" : "连接")
+                            .font(BoardFont.sans(14.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(
+                                canSubmit ? BoardTheme.accent : ClaudePalette.disabledSendFill,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .navigationTitle("连接 T3")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ClaudeToolbarCloseButton(accessibilityLabel: "取消配对") {
+                        dismiss()
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showsScanner) {
+                GenericQRScannerSheet(
+                    title: "对准 T3 的配对二维码",
+                    subtitle: "扫码后自动填入地址与配对码"
+                ) { scanned in
+                    handleScanned(scanned)
+                }
+            }
+        }
+    }
+
+    private func field(title: String, placeholder: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(BoardFont.sans(12.5))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+            TextField(placeholder, text: text)
+                .font(BoardFont.mono(14))
+                .foregroundStyle(ClaudePalette.ink)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 46)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(ClaudePalette.border, lineWidth: 0.5)
+                )
+        }
+    }
+
+    private func handleScanned(_ raw: String) {
+        guard let parsed = T3PairingLink.parse(raw) else {
+            errorMessage = "无法识别这个二维码，请对准 T3 的配对二维码。"
+            return
+        }
+        if let address = parsed.address { self.address = address }
+        code = parsed.code
+        submit()
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        errorMessage = nil
+        isPairing = true
+        Task {
+            do {
+                try await T3Settings.pair(baseURL: address, code: code)
+                isPairing = false
+                ClaudeHaptics.impact()
+                dismiss()
+                onPaired()
+            } catch {
+                isPairing = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// 权限范围的中文说法。
+enum T3ScopeLabel {
+    static let required = ["orchestration:read", "orchestration:operate"]
+
+    static func text(_ scope: String) -> String {
+        switch scope {
+        case "orchestration:read": return "读取对话"
+        case "orchestration:operate": return "发消息与处理审批"
+        case "settings:write": return "修改 T3 设置"
+        case "providers:manage": return "管理模型与供应商"
+        case "environment:maintain": return "维护运行环境"
+        case "preview:operate": return "操作预览页面"
+        case "diagnostics:read": return "查看诊断信息"
+        case "terminal:read": return "查看终端"
+        case "terminal:operate": return "操作终端"
+        case "source-control:write": return "操作代码仓库"
+        case "filesystem:read": return "读取文件"
+        case "filesystem:write": return "写入文件"
+        case "relay:read": return "查看中继连接"
+        case "relay:write": return "修改中继连接"
+        case "access:read": return "查看访问控制"
+        case "access:write": return "修改访问控制"
+        default: return scope
+        }
+    }
+}
+
+private struct T3RouteDraft: Identifiable {
+    let id: String
+    let original: String?
+
+    static let new = T3RouteDraft(id: "new", original: nil)
+}
+
+/// 添加 / 修改一条线路：先确认这个地址真的是 T3，再存。
+struct T3RouteEditorSheet: View {
+    let original: String?
+    let onSaved: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var address: String
+    @State private var errorMessage: String?
+    @State private var isSaving = false
+
+    init(original: String?, onSaved: @escaping () -> Void) {
+        self.original = original
+        self.onSaved = onSaved
+        _address = State(initialValue: original ?? "")
+    }
+
+    private var canSubmit: Bool {
+        !isSaving && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(original == nil
+                     ? "填一条能连到 T3 的地址，比如局域网地址或你的隧道域名。"
+                     : "改这条线路的地址，会先确认它连得上 T3。")
+                    .font(BoardFont.sans(13.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineSpacing(3)
+
+                TextField("http://192.168.1.10:3773", text: $address)
+                    .font(BoardFont.mono(14))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 46)
+                    .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(ClaudePalette.border, lineWidth: 0.5)
+                    )
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(BoardFont.sans(12.5))
+                        .foregroundStyle(ClaudePalette.destructive)
+                }
+
+                Button {
+                    ClaudeHaptics.impact()
+                    save()
+                } label: {
+                    Text(isSaving ? "正在确认…" : "保存")
+                        .font(BoardFont.sans(14.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(
+                            canSubmit ? BoardTheme.accent : ClaudePalette.disabledSendFill,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmit)
+
+                if let original {
+                    Button {
+                        ClaudeHaptics.impact()
+                        T3Settings.removeRoute(original)
+                        onSaved()
+                        dismiss()
+                    } label: {
+                        Text("删除这条线路")
+                            .font(BoardFont.sans(14.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.destructive)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(ClaudePalette.border, lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .navigationTitle(original == nil ? "添加线路" : "编辑线路")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ClaudeToolbarCloseButton(accessibilityLabel: "取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard canSubmit else { return }
+        errorMessage = nil
+        isSaving = true
+        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                let normalized = try T3Settings.normalizedURL(raw)
+                guard let url = URL(string: normalized) else { throw T3SettingsError.invalidURL }
+                let descriptor = try await T3Client.fetchDescriptor(baseURL: url)
+                guard descriptor.orchestrationProtocolVersion == T3Client.protocolVersion else {
+                    throw T3ClientError.unsupportedProtocol(descriptor.orchestrationProtocolVersion)
+                }
+                if let original {
+                    try T3Settings.replaceRoute(original, with: normalized)
+                } else {
+                    try T3Settings.addRoute(normalized)
+                }
+                isSaving = false
+                ClaudeHaptics.impact()
+                onSaved()
+                dismiss()
+            } catch let error as T3SettingsError {
+                isSaving = false
+                errorMessage = error.localizedDescription
+            } catch {
+                isSaving = false
+                errorMessage = "这个地址连不上 T3：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// 「设置 → 连接器」里的 T3 连接卡片：机器状态、全部线路、权限。
+struct T3ConnectionCard: View {
+    let onChanged: () -> Void
+
+    @State private var snapshot: T3ConnectionSnapshot?
+    @State private var isReconnecting = false
+    @State private var showsPairing = false
+    @State private var showsScanner = false
+    @State private var showsScopes = false
+    @State private var draft: T3RouteDraft?
+    @State private var errorMessage: String?
+
+    private var isConfigured: Bool { T3Settings.isConfigured }
+
+    private var routes: [T3RouteState] {
+        snapshot?.routes ?? T3Settings.routes.map {
+            T3RouteState(route: $0, isActive: false, failure: nil)
+        }
+    }
+
+    private var isConnected: Bool { snapshot?.isConnected ?? false }
+
+    private var activeRouteURL: String? {
+        routes.first(where: \.isActive)?.route.url ?? snapshot?.activeURL
+    }
+
+    private var statusText: String {
+        if !isConfigured { return "尚未配对" }
+        if isReconnecting { return "正在重连" }
+        return isConnected ? "已连接" : "未连接"
+    }
+
+    private var statusColor: Color {
+        if !isConfigured { return ClaudePalette.placeholderInk }
+        if isReconnecting { return BoardTheme.accent }
+        return isConnected ? ClaudePalette.statusGreen : ClaudePalette.destructive
+    }
+
+    private var subtitle: String {
+        if !isConfigured { return "扫码或输入一次性配对码" }
+        if isReconnecting { return "正在按顺序尝试全部线路" }
+        if isConnected, let activeRouteURL { return "正在使用 \(activeRouteURL)" }
+        if let error = snapshot?.lastError { return error }
+        return "点「重新连接」按顺序试全部线路"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+
+            if isConfigured {
+                ClaudeDivider(leading: 20, trailing: 20)
+                ForEach(routes) { state in
+                    routeRow(state)
+                    ClaudeDivider(leading: 20, trailing: 20)
+                }
+                actionRow(title: "添加线路", systemImage: "plus.circle") {
+                    draft = .new
+                }
+                ClaudeDivider(leading: 20, trailing: 20)
+                scopesRow
+            }
+
+            ClaudeDivider(leading: 20, trailing: 20)
+            actionRow(title: "扫码配对", systemImage: "qrcode.viewfinder") { showsScanner = true }
+            ClaudeDivider(leading: 20, trailing: 20)
+            actionRow(title: "输入配对码", systemImage: "number") { showsPairing = true }
+
+            if isConfigured {
+                ClaudeDivider(leading: 20, trailing: 20)
+                actionRow(
+                    title: isReconnecting ? "正在重连…" : "重新连接",
+                    systemImage: "arrow.clockwise"
+                ) {
+                    reconnect()
+                }
+                .disabled(isReconnecting)
+                ClaudeDivider(leading: 20, trailing: 20)
+                actionRow(title: "断开连接", systemImage: "xmark.circle", isDestructive: true) {
+                    T3Settings.clear()
+                    snapshot = nil
+                    onChanged()
+                }
+            }
+
+            if let errorMessage {
+                ClaudeDivider(leading: 20, trailing: 20)
+                Text(errorMessage)
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.destructive)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+            }
+        }
+        .claudeCard()
+        .task { reload() }
+        .sheet(isPresented: $showsPairing) {
+            T3PairingSheet {
+                reload()
+                onChanged()
+            }
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.visible)
+            .presentationBackground(ClaudePalette.canvas)
+        }
+        .sheet(item: $draft) { item in
+            T3RouteEditorSheet(original: item.original) {
+                reload()
+                onChanged()
+            }
+            .presentationDetents([.medium])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.visible)
+            .presentationBackground(ClaudePalette.canvas)
+        }
+        .fullScreenCover(isPresented: $showsScanner) {
+            GenericQRScannerSheet(
+                title: "对准 T3 的配对二维码",
+                subtitle: "扫码后自动连接"
+            ) { scanned in
+                pair(scanned: scanned)
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(statusColor)
+                .frame(width: 24)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(isConfigured ? (T3Settings.label.isEmpty ? "T3" : T3Settings.label) : "尚未连接 T3")
+                    .font(BoardFont.sans(16, weight: .medium))
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(subtitle)
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+                Text(statusText)
+                    .font(BoardFont.sans(12, weight: .medium))
+                    .foregroundStyle(statusColor)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(statusColor.opacity(0.12), in: Capsule())
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 15)
+    }
+
+    private func routeRow(_ state: T3RouteState) -> some View {
+        let editable = state.route.origin != .paired
+        return Button {
+            guard editable else { return }
+            ClaudeHaptics.impact()
+            errorMessage = nil
+            draft = T3RouteDraft(id: state.route.url, original: state.route.url)
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: state.route.isLAN ? "wifi" : "globe")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(state.isActive ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
+                    .frame(width: 24)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(state.route.url)
+                        .font(BoardFont.mono(13.5))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        chip(state.route.kindText)
+                        if state.isActive {
+                            chip("正在使用", tint: ClaudePalette.statusGreen)
+                        }
+                        chip(originText(state.route.origin))
+                    }
+                    if let failure = state.failure, !state.isActive {
+                        Text(failure)
+                            .font(BoardFont.sans(12))
+                            .foregroundStyle(ClaudePalette.destructive)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                if editable {
+                    ClaudeGlyph.chevron.image
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var scopesRow: some View {
+        let scopes = T3Settings.scopes
+        let missing = T3ScopeLabel.required.filter { !scopes.contains($0) }
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                ClaudeHaptics.impact()
+                withAnimation(.easeInOut(duration: 0.18)) { showsScopes.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "lock.open")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(BoardTheme.accent)
+                        .frame(width: 24)
+                    Text("你的权限")
+                        .font(BoardFont.sans(15.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                    Spacer(minLength: 8)
+                    Text(scopes.isEmpty ? "未记录" : "\(scopes.count) 项")
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    ClaudeGlyph.chevron.image
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .rotationEffect(.degrees(showsScopes ? 90 : 0))
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showsScopes {
+                VStack(alignment: .leading, spacing: 8) {
+                    if scopes.isEmpty {
+                        Text("重新配对一次后，这里会列出 T3 给这台手机的权限。")
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    } else {
+                        ForEach(scopes, id: \.self) { scope in
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(ClaudePalette.statusGreen)
+                                    .frame(width: 14)
+                                Text(T3ScopeLabel.text(scope))
+                                    .font(BoardFont.sans(13))
+                                    .foregroundStyle(ClaudePalette.ink)
+                            }
+                        }
+                        if !missing.isEmpty {
+                            Text("缺少「\(missing.map(T3ScopeLabel.text).joined(separator: "、"))」，Code 页会不能用，请重新配对。")
+                                .font(BoardFont.sans(12.5))
+                                .foregroundStyle(ClaudePalette.destructive)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+            }
+        }
+    }
+
+    private func chip(_ text: String, tint: Color = ClaudePalette.secondaryInk) -> some View {
+        Text(text)
+            .font(BoardFont.sans(11, weight: .medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.12), in: Capsule())
+    }
+
+    private func originText(_ origin: T3Route.Origin) -> String {
+        switch origin {
+        case .paired: return "配对地址"
+        case .discovered: return "自动发现"
+        case .manual: return "手动添加"
+        }
+    }
+
+    private func actionRow(
+        title: String,
+        systemImage: String,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            ClaudeHaptics.impact()
+            errorMessage = nil
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(isDestructive ? ClaudePalette.destructive : BoardTheme.accent)
+                    .frame(width: 24)
+                Text(title)
+                    .font(BoardFont.sans(15.5, weight: .medium))
+                    .foregroundStyle(isDestructive ? ClaudePalette.destructive : ClaudePalette.ink)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func reload() {
+        Task { snapshot = await T3CodeBackend.shared.connectionSnapshot() }
+    }
+
+    private func reconnect() {
+        guard !isReconnecting else { return }
+        isReconnecting = true
+        errorMessage = nil
+        Task {
+            let result = await T3CodeBackend.shared.reconnect()
+            snapshot = result
+            isReconnecting = false
+            onChanged()
+        }
+    }
+
+    private func pair(scanned: String) {
+        guard let parsed = T3PairingLink.parse(scanned) else {
+            errorMessage = "无法识别这个二维码，请对准 T3 的配对二维码。"
+            return
+        }
+        let address = parsed.address ?? T3Settings.baseURLText
+        guard !address.isEmpty else {
+            errorMessage = "二维码里没有 Mac 地址，请先手动填写一次。"
+            return
+        }
+        Task {
+            do {
+                try await T3Settings.pair(baseURL: address, code: parsed.code)
+                ClaudeHaptics.impact()
+                reload()
+                onChanged()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}

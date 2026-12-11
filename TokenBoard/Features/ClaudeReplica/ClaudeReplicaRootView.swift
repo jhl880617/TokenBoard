@@ -258,7 +258,6 @@ struct ClaudeReplicaRootView: View {
                 onOpenSession: { sid in
                     pushPage { store.mode = .codeSession(sid) }
                 },
-                onPaired: { _ in handlePairingCompleted() },
                 onOpenConnectors: { showSettings(.connectors) },
                 showsLANNotice: connectionStage == .lanOnly && !dismissedLANNotice,
                 onDismissLANNotice: { dismissedLANNotice = true }

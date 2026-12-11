@@ -24,7 +24,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 if __package__:
     from .balance_sources import BalanceSourceStore, fetch_vpn_subscription, probe_source
     from . import chat_service
-    from . import code_service
+    from .daemon_config import DaemonConfigStore
     from .native_usage import (
         AntigravityUsageReader,
         CodexUsageReader,
@@ -44,7 +44,7 @@ if __package__:
 else:
     from balance_sources import BalanceSourceStore, fetch_vpn_subscription, probe_source
     import chat_service
-    import code_service
+    from daemon_config import DaemonConfigStore
     from native_usage import (
         AntigravityUsageReader,
         CodexUsageReader,
@@ -769,11 +769,9 @@ class SnapshotSource:
         return result
 
 
-def make_handler(source, secret, chat_store=None, code_svc=None):
+def make_handler(source, secret, chat_store=None):
     store_lock = threading.Lock()
     store_holder = [chat_store]
-    code_lock = threading.Lock()
-    code_holder = [code_svc]
     chat_manager = chat_service.ChatRunManager()
 
     def _chat_store():
@@ -784,14 +782,6 @@ def make_handler(source, secret, chat_store=None, code_svc=None):
                 fallback_dir = Path(tempfile.mkdtemp(prefix="tokenboard-chat-"))
                 store_holder[0] = chat_service.ChatStore(fallback_dir / "chat_sessions.sqlite3")
             return store_holder[0]
-
-    def _code_svc():
-        if code_holder[0] is not None:
-            return code_holder[0]
-        with code_lock:
-            if code_holder[0] is None:
-                code_holder[0] = code_service.CodeService()
-            return code_holder[0]
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -830,14 +820,6 @@ def make_handler(source, secret, chat_store=None, code_svc=None):
             sid, sub = Handler._chat_session_route(path)
             return sid if sub is None else None
 
-        @staticmethod
-        def _parse_code_route(path):
-            prefix = "/api/v1/code/"
-            if not path.startswith(prefix):
-                return None
-            parts = [unquote(seg) for seg in path[len(prefix):].split("/") if seg]
-            return parts
-
         def _send_json(self, status, payload):
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self._send(status, body)
@@ -871,174 +853,11 @@ def make_handler(source, secret, chat_store=None, code_svc=None):
                 return None
             return body
 
-        def _handle_code_get(self, parts, query_str):
-            svc = _code_svc()
-            qs = parse_qs(query_str)
-            if parts == ["status"]:
-                return self._send_json(200, svc.get_status())
-            if parts == ["models"]:
-                force = (qs.get("force") or [""])[0].strip().lower() in ("1", "true", "yes")
-                return self._send_json(200, svc.list_models(force=force, engine=(qs.get("engine") or ["pi"])[0]))
-            if parts == ["workspaces"]:
-                browse = (qs.get("browse") or [None])[0]
-                return self._send_json(200, svc.list_workspaces(browse=browse))
-            if parts == ["sessions"]:
-                engine = (qs.get("engine") or [None])[0]
-                cwd = (qs.get("cwd") or [None])[0]
-                q = (qs.get("q") or [None])[0]
-                include_archived = (qs.get("includeArchived") or ["0"])[0] == "1"
-                force = (qs.get("force") or ["0"])[0] == "1"
-                return self._send_json(200, svc.list_sessions(
-                    engine=engine, cwd_filter=cwd, query=q, include_archived=include_archived, force=force,
-                ))
-            if len(parts) == 2 and parts[0] == "sessions":
-                with_res = (qs.get("withResources") or [""])[0].strip().lower() in ("1", "true", "yes")
-                with_git = (qs.get("withGit") or ["1"])[0] != "0"
-                detail = svc.get_session_detail(parts[1], with_resources=with_res, with_git=with_git)
-                if detail is None:
-                    return self._send(404, b'{"error":"not found"}')
-                return self._send_json(200, detail)
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "resources":
-                res = svc.get_session_resources(parts[1])
-                if res is None:
-                    return self._send(404, b'{"error":"not found"}')
-                return self._send_json(200, res)
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "diff":
-                rel_path = (qs.get("path") or [None])[0]
-                diff = svc.get_session_diff(parts[1], rel_path=rel_path)
-                if diff is None:
-                    return self._send(404, b'{"error":"not found"}')
-                return self._send_json(200, diff)
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "events":
-                try:
-                    after_seq = int((qs.get("afterSeq") or ["0"])[0])
-                except ValueError:
-                    after_seq = 0
-                client_kind = (qs.get("client") or ["ios"])[0]
-                return self._handle_code_events(svc, parts[1], after_seq=after_seq, client_kind=client_kind)
-            return self._send(404, b"{}")
-
-        def _handle_code_events(self, svc, session_id, *, after_seq=0, client_kind="ios"):
-            if not svc.has_session(session_id):
-                return self._send(404, b'{"error":"not found"}')
-            sub_id, backlog, sub_q = svc.hub.subscribe(
-                session_id,
-                after_seq=after_seq,
-                client_kind=client_kind,
-            )
-            self.close_connection = True
-            self.connection.settimeout(None)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache, no-store, private")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            try:
-                for evt in backlog:
-                    chunk = f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
-                    self.wfile.write(chunk)
-                self.wfile.flush()
-                while True:
-                    try:
-                        evt = sub_q.get(timeout=code_service.HEARTBEAT_SECONDS)
-                    except queue.Empty:
-                        evt = {"type": "heartbeat", "sessionId": session_id, "seq": svc.hub.latest_seq(session_id)}
-                    chunk = f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                svc.hub.unsubscribe(session_id, sub_id)
-
-        def _handle_code_post(self, parts, body):
-            svc = _code_svc()
-            src = body.get("client") if isinstance(body.get("client"), str) else "ios"
-            src = "cli" if src == "cli" else "ios"
-            try:
-                if parts == ["sessions"]:
-                    cwd = body.get("cwd")
-                    if not isinstance(cwd, str) or not cwd.strip():
-                        return self._send_json(400, {"error": "请指定有效工作目录 cwd。"})
-                    engine = body.get("engine") if isinstance(body.get("engine"), str) else "pi"
-                    detail = svc.create_session(
-                        cwd=cwd.strip(),
-                        engine=engine,
-                        model=body.get("model") if isinstance(body.get("model"), str) else None,
-                        thinking_level=body.get("thinkingLevel") if isinstance(body.get("thinkingLevel"), str) else None,
-                        title=body.get("title") if isinstance(body.get("title"), str) else None,
-                        prompt=body.get("prompt") if isinstance(body.get("prompt"), str) else None,
-                        source_client=src,
-                        with_git=body.get("withGit") is not False,
-                    )
-                    return self._send_json(201, detail)
-                if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "manage":
-                    return self._send_json(200, svc.manage_session(parts[1], body.get("action")))
-                if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "messages":
-                    text = body.get("text") if isinstance(body.get("text"), str) else ""
-                    attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else None
-                    if not text.strip() and not attachments:
-                        return self._send_json(400, {"error": "消息内容不能为空。"})
-                    mode = body.get("mode") if isinstance(body.get("mode"), str) else "prompt"
-                    if mode not in ("prompt", "steer", "followUp"):
-                        return self._send_json(400, {"error": "无效的发送模式。"})
-                    return self._send_json(
-                        200,
-                        svc.send_message(
-                            parts[1],
-                            text=text.strip(),
-                            mode=mode,
-                            source_client=src,
-                            attachments=attachments,
-                        ),
-                    )
-                if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "abort":
-                    return self._send_json(200, svc.abort(parts[1], source_client=src))
-                if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "approvals":
-                    return self._send_json(200, svc.respond_approval(parts[1], parts[3], decision=body, source_client=src))
-            except KeyError as exc:
-                return self._send_json(404, {"error": str(exc)})
-            except (ValueError, RuntimeError) as exc:
-                return self._send_json(400, {"error": str(exc)})
-            return self._send(404, b"{}")
-
-        def _handle_code_patch(self, parts, body):
-            svc = _code_svc()
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "config":
-                src = body.get("client") if isinstance(body.get("client"), str) else "ios"
-                src = "cli" if src == "cli" else "ios"
-                try:
-                    updated = svc.update_config(
-                        parts[1],
-                        model=body.get("model") if isinstance(body.get("model"), str) else None,
-                        thinking_level=body.get("thinkingLevel") if isinstance(body.get("thinkingLevel"), str) else None,
-                        title=body.get("title") if isinstance(body.get("title"), str) else None,
-                        source_client=src,
-                    )
-                    return self._send_json(200, updated)
-                except KeyError as exc:
-                    return self._send_json(404, {"error": str(exc)})
-                except (ValueError, RuntimeError) as exc:
-                    return self._send_json(400, {"error": str(exc)})
-            return self._send(404, b"{}")
-
         def do_GET(self):
             parts = urlsplit(self.path)
             path = parts.path
             if path == "/healthz":
                 return self._send(200, b'{"status":"ok"}')
-            code_parts = self._parse_code_route(path)
-            if code_parts is not None:
-                if not self._authorized():
-                    return self._send(401, b"{}")
-                try:
-                    return self._handle_code_get(code_parts, parts.query)
-                except KeyError:
-                    return self._send_json(404, {"error": "未找到会话。"})
-                except (RuntimeError, ValueError, OSError) as exc:
-                    return self._send_json(400, {"error": str(exc)})
             chat_sid, chat_sub = self._chat_session_route(path)
             chat_rid, chat_rsub = self._chat_run_route(path)
             is_chat_events = (chat_sid is not None and chat_sub == "events") or (chat_rid is not None and chat_rsub == "events")
@@ -1138,14 +957,6 @@ def make_handler(source, secret, chat_store=None, code_svc=None):
 
         def do_PATCH(self):
             path = urlsplit(self.path).path
-            code_parts = self._parse_code_route(path)
-            if code_parts is not None:
-                if not self._authorized():
-                    return self._send(401, b"{}")
-                body = self._read_json_body(max_bytes=64 * 1024)
-                if body is None:
-                    return
-                return self._handle_code_patch(code_parts, body)
             if path == "/api/v1/chat/profile":
                 if not self._authorized():
                     return self._send(401, b"{}")
@@ -1259,15 +1070,6 @@ def make_handler(source, secret, chat_store=None, code_svc=None):
         def do_POST(self):
             parts = urlsplit(self.path)
             path = parts.path
-            code_parts = self._parse_code_route(path)
-            if code_parts is not None:
-                if not self._authorized():
-                    return self._send(401, b"{}")
-                is_code_msg = len(code_parts) == 3 and code_parts[0] == "sessions" and code_parts[2] == "messages"
-                body = self._read_json_body(max_bytes=(12 * 1024 * 1024 if is_code_msg else 256 * 1024))
-                if body is None:
-                    return
-                return self._handle_code_post(code_parts, body)
             chat_sid, chat_sub = self._chat_session_route(path)
             chat_rid, chat_rsub = self._chat_run_route(path)
             if chat_sid is not None and chat_sub == "abort":
@@ -1599,19 +1401,16 @@ def main(*, host: str | None = None, port: int | None = None):
                 pass
             time.sleep(60)
 
-    code_svc = code_service.CodeService()
-    cfg = code_svc.config.load()
-    bind_host = host if host is not None else code_svc.config.bind_host()
+    config = DaemonConfigStore()
+    cfg = config.load()
+    bind_host = host if host is not None else config.bind_host()
     bind_port = int(port if port is not None else os.environ.get("TOKENBOARD_PORT", str(cfg.get("port") or 8766)))
     address = (bind_host, bind_port)
     with _ReusableThreadingHTTPServer(address, BaseHTTPRequestHandler) as server:
         chat_store = chat_service.open_workspace(CONF / "chat_sessions.sqlite3")
-        server.RequestHandlerClass = make_handler(source, secret, chat_store=chat_store, code_svc=code_svc)
+        server.RequestHandlerClass = make_handler(source, secret, chat_store=chat_store)
         threading.Thread(target=archive_loop, name="snapshot-archive", daemon=True).start()
-        try:
-            server.serve_forever()
-        finally:
-            code_svc.close()
+        server.serve_forever()
 
 
 if __name__ == "__main__":

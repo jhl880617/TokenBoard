@@ -7,13 +7,10 @@ import html
 import json
 import os
 from pathlib import Path
-import queue
 import shutil
-import signal
 import sys
-import threading
 import urllib.error
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import urlencode
 import urllib.request
 
 _PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -22,9 +19,9 @@ if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from balance_sources import BalanceSourceStore, probe_source  # noqa: E402
-import code_qr  # noqa: E402
-import code_service  # noqa: E402
+from daemon_config import DaemonConfigStore, detect_lan_ipv4, detect_tailscale_info  # noqa: E402
 import native_server  # noqa: E402
+import pair_qr  # noqa: E402
 from remote_prices import RemotePriceCatalog  # noqa: E402
 
 HOME = Path.home()
@@ -44,96 +41,6 @@ def _color(code: str, text: str) -> str:
     if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
         return text
     return f"\x1b[{code}m{text}\x1b[0m"
-
-
-class DaemonClient:
-    def __init__(self, base_url: str, token: str) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.token = token
-        host = (urlsplit(self.base_url).hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
-            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        else:
-            self._opener = None
-
-    def _open(self, req: urllib.request.Request, *, timeout: float):
-        if self._opener is not None:
-            return self._opener.open(req, timeout=timeout)
-        return urllib.request.urlopen(req, timeout=timeout)
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        body: dict | None = None,
-        timeout: float = 15.0,
-    ) -> dict:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "User-Agent": "tbcode-cli/1.0",
-        }
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
-        try:
-            with self._open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            try:
-                err_obj = json.loads(detail)
-                msg = err_obj.get("error") or detail
-            except json.JSONDecodeError:
-                msg = detail
-            raise RuntimeError(f"HTTP {exc.code}: {msg}") from exc
-
-    def open_sse(self, path: str) -> urllib.request.addinfourl:
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Accept": "text/event-stream",
-                "User-Agent": "tbcode-cli/1.0",
-            },
-            method="GET",
-        )
-        return self._open(req, timeout=60)
-
-
-def _load_token() -> str:
-    env_tok = os.environ.get("TOKENBOARD_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
-    token_path = _conf_dir() / "native-api-token"
-    if not token_path.exists():
-        raise RuntimeError(f"未找到访问令牌 {token_path}，请先运行 `tbcode init` 初始化。")
-    return token_path.read_text(encoding="utf-8").strip()
-
-
-def _make_client() -> DaemonClient:
-    cfg = code_service.CodeConfigStore().load()
-    port = int(cfg.get("port") or 8766)
-    base_url = os.environ.get("TOKENBOARD_LOCAL_URL", f"http://127.0.0.1:{port}").strip()
-    return DaemonClient(base_url, _load_token())
-
-
-def _print_diff(diff_text: str) -> None:
-    if not diff_text.strip():
-        print(_color("2", "(无代码 Diff 变更)"))
-        return
-    for line in diff_text.splitlines():
-        if line.startswith("+++") or line.startswith("---"):
-            print(_color("1;36", line))
-        elif line.startswith("@@"):
-            print(_color("36", line))
-        elif line.startswith("+"):
-            print(_color("32", line))
-        elif line.startswith("-"):
-            print(_color("31", line))
-        else:
-            print(_color("2", line))
 
 
 def _detect_local_harnesses() -> list[tuple[str, bool, str]]:
@@ -162,7 +69,7 @@ def _cmd_init(_args: argparse.Namespace) -> int:
     conf = _conf_dir()
     conf.mkdir(parents=True, exist_ok=True, mode=0o700)
     token = native_server.ensure_api_token(conf)
-    cfg_store = code_service.CodeConfigStore()
+    cfg_store = DaemonConfigStore()
     cfg = cfg_store.load()
     if not cfg_store.path.exists():
         cfg = cfg_store.save({})
@@ -191,7 +98,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_config(args: argparse.Namespace) -> int:
-    store = code_service.CodeConfigStore()
+    store = DaemonConfigStore()
     updates: dict = {}
     if args.lan is not None:
         updates["lanEnabled"] = args.lan == "on"
@@ -206,10 +113,10 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
     cfg = store.save(updates) if updates else store.load()
     port = int(cfg.get("port") or 8766)
-    lan_ip = code_service.detect_lan_ipv4()
-    ts_info = code_service.detect_tailscale_info(port)
+    lan_ip = detect_lan_ipv4()
+    ts_info = detect_tailscale_info(port)
 
-    print(_color("1", "TokenBoard Code 守护配置"))
+    print(_color("1", "TokenBoard 守护配置"))
     print(f"  配置文件: {store.path}")
     print(f"  设备名称: {cfg.get('deviceName')}")
     print(f"  监听地址: {'0.0.0.0' if cfg.get('lanEnabled') else '127.0.0.1'}:{port}")
@@ -242,7 +149,7 @@ def _pair_health(url: str) -> bool:
 
 
 def _cmd_pair(args: argparse.Namespace) -> int:
-    store = code_service.CodeConfigStore()
+    store = DaemonConfigStore()
     conf = _conf_dir()
     saved_token = native_server.ensure_api_token(conf)
     real_token = os.environ.get("TOKENBOARD_TOKEN", "").strip() or saved_token
@@ -258,8 +165,8 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     if isinstance(persisted, dict) and "lanEnabled" not in persisted and not has_remote:
         cfg = store.save({"lanEnabled": True})
     port = int(cfg.get("port") or 8766)
-    lan_ip = code_service.detect_lan_ipv4()
-    ts_info = code_service.detect_tailscale_info(port)
+    lan_ip = detect_lan_ipv4()
+    ts_info = detect_tailscale_info(port)
 
     lan_url = f"http://{lan_ip}:{port}" if (cfg.get("lanEnabled") and lan_ip) else ""
     ts_url = (cfg.get("tailscaleUrl") or "").strip() or (ts_info.get("suggestedUrl") or "")
@@ -310,8 +217,8 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     show_qr = bool(getattr(args, "qr", False) or (not getattr(args, "no_qr", False) and (args.show_token or sys.stdout.isatty())))
     if show_qr:
         print()
-        print(code_qr.render_terminal(real_pair_uri, ansi=sys.stdout.isatty()))
-        print(_color("32", "  打开 iPhone「TokenBoard → Code → 扫码配对」或系统相机直接扫码"))
+        print(pair_qr.render_terminal(real_pair_uri, ansi=sys.stdout.isatty()))
+        print(_color("32", "  打开 iPhone「TokenBoard → 扫码配对 Mac」或系统相机直接扫码"))
 
     print()
     print(_color("36", display_pair_uri))
@@ -493,303 +400,8 @@ def _cmd_service(args: argparse.Namespace) -> int:
     return 1
 
 
-def _cmd_ls(args: argparse.Namespace) -> int:
-    client = _make_client()
-    params = []
-    if args.cwd:
-        params.append(urlencode({"cwd": args.cwd}))
-    qs = ("?" + "&".join(params)) if params else ""
-    data = client.request_json("GET", f"/api/v1/code/sessions{qs}")
-    sessions = data.get("sessions", [])
-    if args.running:
-        sessions = [s for s in sessions if s.get("running") or s.get("awaitingApproval")]
-    if not sessions:
-        print("暂无符合条件的 Code 会话。")
-        return 0
-    for s in sessions[:40]:
-        sid = s["id"][:8]
-        flags: list[str] = []
-        if s.get("running"):
-            flags.append(_color("32", "RUN"))
-        if s.get("awaitingApproval"):
-            flags.append(_color("33", "APPROVAL"))
-        if s.get("activeClients", 0) > 0:
-            kinds = "+".join(s.get("clientKinds") or [])
-            flags.append(_color("36", f"SYNC({kinds})"))
-        status_txt = f" [{' '.join(flags)}]" if flags else ""
-        branch = f" ({s['gitBranch']})" if s.get("gitBranch") else ""
-        print(f"{_color('1', sid)}  {s.get('projectName')}{branch}  {s.get('title')}{status_txt}")
-    return 0
-
-
-def _resolve_session_id(client: DaemonClient, target: str | None) -> str:
-    data = client.request_json("GET", "/api/v1/code/sessions")
-    sessions = data.get("sessions", [])
-    if not sessions:
-        raise RuntimeError("没有任何 Code 会话，可先运行 `tbcode new .` 创建。")
-    if not target or target == "--last":
-        return sessions[0]["id"]
-    exact = [s for s in sessions if s["id"] == target]
-    if exact:
-        return exact[0]["id"]
-    prefix = [s for s in sessions if s["id"].startswith(target)]
-    if len(prefix) == 1:
-        return prefix[0]["id"]
-    if len(prefix) > 1:
-        raise RuntimeError(f"前缀 {target} 匹配到多个会话，请多输几位 ID。")
-    raise RuntimeError(f"未找到会话：{target}")
-
-
-def _interactive_attach(client: DaemonClient, session_id: str) -> int:
-    quoted_sid = quote(session_id, safe="")
-    detail = client.request_json("GET", f"/api/v1/code/sessions/{quoted_sid}?withResources=1")
-    sess = detail["session"]
-    latest_seq = int(detail.get("latestSeq") or 0)
-
-    print(_color("1;36", f"=== 已附着：{sess['title']} ({sess['id'][:8]}) ==="))
-    print(f"目录: {sess['cwd']}  模型: {sess.get('model') or '-'}  思考: {sess.get('thinkingLevel') or '-'}")
-    print(_color("2", "提示: 输入消息发送，/diff 看变更，/model 切换模型，/thinking 调思考，Ctrl+C 中断，/quit 退出\n"))
-
-    for item in detail.get("timeline", [])[-12:]:
-        role = item.get("role")
-        if role == "user":
-            print(_color("1;34", f"[历史] > {item.get('text', '')}"))
-        elif role == "assistant":
-            if item.get("text"):
-                print(item["text"])
-        elif role == "tool":
-            tc = item.get("toolCall") or {}
-            print(_color("2", f"  [工具 {tc.get('name')}] {tc.get('summary')} ({tc.get('status')})"))
-
-    state = {
-        "running": bool(sess.get("running")),
-        "seq": latest_seq,
-        "stop": False,
-        "pending_approvals": list(detail.get("pendingApprovals") or []),
-        "printed_asst_header": False,
-    }
-    state_lock = threading.Lock()
-    print_lock = threading.Lock()
-
-    def _safe_print(msg: str, *, end: str = "\n") -> None:
-        with print_lock:
-            print(msg, end=end, flush=True)
-
-    for req in state["pending_approvals"]:
-        _safe_print(_color("1;33", f"\n[待审批 {req['id'][:6]}] {req['title']}: {req.get('message', '')}"))
-        if req.get("options"):
-            for idx, opt in enumerate(req["options"], 1):
-                _safe_print(f"  {idx}. {opt}")
-        _safe_print(_color("33", "请直接输入 y/n（或选项序号/文本）处理，按回车跳过："))
-
-    def sse_worker() -> None:
-        while not state["stop"]:
-            try:
-                with client.open_sse(f"/api/v1/code/sessions/{quoted_sid}/events?afterSeq={state['seq']}&client=cli") as resp:
-                    for raw in resp:
-                        if state["stop"]:
-                            break
-                        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                        if not line.startswith("data:"):
-                            continue
-                        payload_raw = line[5:].strip()
-                        if not payload_raw:
-                            continue
-                        evt = json.loads(payload_raw)
-                        etype = evt.get("type")
-                        if etype == "heartbeat":
-                            continue
-                        seq = evt.get("seq")
-                        if isinstance(seq, int):
-                            state["seq"] = max(state["seq"], seq)
-                        data = evt.get("data") or {}
-                        src = evt.get("sourceClient") or "pi"
-                        if etype == "user_message":
-                            tag = "[iPhone]" if src == "ios" else "[Mac]"
-                            _safe_print(_color("1;34", f"\n{tag} > {data.get('text', '')}"))
-                        elif etype == "assistant_start":
-                            state["printed_asst_header"] = True
-                            _safe_print(_color("35", "\nCode / Pi: "), end="")
-                        elif etype == "thinking_delta":
-                            if state.get("show_thinking"):
-                                _safe_print(_color("2", data.get("delta", "")), end="")
-                        elif etype == "text_delta":
-                            if not state["printed_asst_header"]:
-                                state["printed_asst_header"] = True
-                                _safe_print(_color("35", "\nCode / Pi: "), end="")
-                            _safe_print(data.get("delta", ""), end="")
-                        elif etype == "assistant_done":
-                            if state["printed_asst_header"]:
-                                _safe_print("")
-                                state["printed_asst_header"] = False
-                        elif etype == "tool_update":
-                            tc = data.get("toolCall") or {}
-                            st = tc.get("status")
-                            if st == "running":
-                                _safe_print(_color("2", f"\n  [执行 {tc.get('name')}] {tc.get('summary')}"))
-                            else:
-                                color_code = "31" if st == "error" else "32"
-                                _safe_print(_color(color_code, f"  [完成 {tc.get('name')}] {tc.get('summary')} ({st})"))
-                                diff = tc.get("diff") or {}
-                                if diff.get("text"):
-                                    _print_diff(diff["text"])
-                        elif etype == "approval_request":
-                            req = data.get("request") or {}
-                            with state_lock:
-                                state["pending_approvals"].append(req)
-                            _safe_print(_color("1;33", f"\n[待审批 {req.get('id', '')[:6]}] {req.get('title')}: {req.get('message', '')}"))
-                            for idx, opt in enumerate(req.get("options") or [], 1):
-                                _safe_print(f"  {idx}. {opt}")
-                            _safe_print(_color("33", "请输入 y / n（或选项序号）确认："))
-                        elif etype == "approval_resolved":
-                            rid = data.get("requestId")
-                            with state_lock:
-                                state["pending_approvals"] = [r for r in state["pending_approvals"] if r.get("id") != rid]
-                            by = "iPhone" if data.get("resolvedBy") == "ios" else data.get("resolvedBy")
-                            _safe_print(_color("32", f"\n[审批已由 {by} 处理完成]"))
-                        elif etype == "status_changed":
-                            state["running"] = bool(data.get("running"))
-                        elif etype == "clients_changed":
-                            kinds = "+".join(data.get("clientKinds") or [])
-                            _safe_print(_color("2", f"\n[同步状态] 在线端：{data.get('activeClients', 0)} ({kinds or 'none'})"))
-            except Exception as exc:
-                if not state["stop"]:
-                    _safe_print(_color("33", f"\n[连接波动，2s 后重连：{exc}]"))
-                    threading.Event().wait(2.0)
-
-    t = threading.Thread(target=sse_worker, name="tbcode-sse", daemon=True)
-    t.start()
-
-    input_q: queue.Queue[str | None] = queue.Queue()
-
-    def stdin_loop() -> None:
-        while not state["stop"]:
-            try:
-                line = sys.stdin.readline()
-            except Exception:
-                input_q.put(None)
-                return
-            if line == "":
-                input_q.put(None)
-                return
-            input_q.put(line.rstrip("\r\n"))
-
-    stdin_thread = threading.Thread(target=stdin_loop, name="tbcode-stdin", daemon=True)
-    stdin_thread.start()
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    abort_pending = threading.Event()
-
-    def handle_sigint(_sig, _frame) -> None:
-        if state["running"] and not abort_pending.is_set():
-            abort_pending.set()
-            return
-        state["stop"] = True
-        input_q.put(None)
-
-    signal.signal(signal.SIGINT, handle_sigint)
-    try:
-        while not state["stop"]:
-            if abort_pending.is_set():
-                abort_pending.clear()
-                try:
-                    client.request_json("POST", f"/api/v1/code/sessions/{quoted_sid}/abort", {"client": "cli"})
-                    _safe_print(_color("33", "\n[已发送中断信号]"))
-                except Exception as exc:
-                    _safe_print(_color("31", f"\n[发送中断信号失败：{exc}]"))
-            try:
-                line = input_q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if line is None:
-                break
-            text = line.strip()
-            if not text:
-                continue
-            if text in ("/quit", "/exit", "/q"):
-                break
-            if text == "/abort":
-                client.request_json("POST", f"/api/v1/code/sessions/{quoted_sid}/abort", {"client": "cli"})
-                continue
-            if text == "/diff":
-                diff_data = client.request_json("GET", f"/api/v1/code/sessions/{quoted_sid}/diff")
-                _print_diff(diff_data.get("diffText") or "")
-                continue
-            if text.startswith("/model "):
-                client.request_json("PATCH", f"/api/v1/code/sessions/{quoted_sid}/config", {"model": text[7:].strip(), "client": "cli"})
-                continue
-            if text.startswith("/thinking "):
-                client.request_json("PATCH", f"/api/v1/code/sessions/{quoted_sid}/config", {"thinkingLevel": text[10:].strip(), "client": "cli"})
-                continue
-
-            with state_lock:
-                pending = state["pending_approvals"][0] if state["pending_approvals"] else None
-            if pending is not None:
-                method = pending.get("method")
-                decision: dict | None = None
-                lower = text.lower()
-                if method == "confirm" and lower in ("y", "yes", "ok", "1", "允许"):
-                    decision = {"confirmed": True}
-                elif method == "confirm" and lower in ("n", "no", "0", "拒绝", "cancel"):
-                    decision = {"confirmed": False}
-                elif method == "select":
-                    opts = pending.get("options") or []
-                    if text.isdigit() and 1 <= int(text) <= len(opts):
-                        decision = {"value": opts[int(text) - 1]}
-                    elif text in opts:
-                        decision = {"value": text}
-                elif method in ("input", "editor"):
-                    decision = {"value": text}
-                if decision is not None:
-                    client.request_json(
-                        "POST",
-                        f"/api/v1/code/sessions/{quoted_sid}/approvals/{quote(str(pending['id']), safe='')}",
-                        {"client": "cli", **decision},
-                    )
-                    continue
-
-            client.request_json(
-                "POST",
-                f"/api/v1/code/sessions/{quoted_sid}/messages",
-                {"text": text, "mode": "steer" if state["running"] else "prompt", "client": "cli"},
-            )
-    finally:
-        state["stop"] = True
-        signal.signal(signal.SIGINT, prev_sigint)
-    print("\n已脱离终端附着（后台会话仍在 Mac 守护中保留）。")
-    return 0
-
-
-def _cmd_attach(args: argparse.Namespace) -> int:
-    client = _make_client()
-    sid = _resolve_session_id(client, "--last" if args.last else args.session_id)
-    return _interactive_attach(client, sid)
-
-
-def _cmd_new(args: argparse.Namespace) -> int:
-    client = _make_client()
-    cwd = os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
-    prompt = " ".join(args.prompt).strip() if args.prompt else None
-    detail = client.request_json(
-        "POST",
-        "/api/v1/code/sessions",
-        {
-            "cwd": cwd,
-            "engine": "pi",
-            "model": args.model,
-            "thinkingLevel": args.thinking,
-            "title": args.title,
-            "prompt": prompt,
-            "client": "cli",
-        },
-        timeout=20.0,
-    )
-    sid = detail["session"]["id"]
-    return _interactive_attach(client, sid)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tbcode", description="TokenBoard 零 GUI 本地守护与代码伴侣命令行")
+    p = argparse.ArgumentParser(prog="tbcode", description="TokenBoard 零 GUI 本地守护命令行（用量与 Chat）")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -863,24 +475,6 @@ def build_parser() -> argparse.ArgumentParser:
     svc_sub = svc_p.add_subparsers(dest="service_action", required=True)
     svc_plist = svc_sub.add_parser("print-plist", help="打印通用 LaunchAgent plist（local.tokenboard.agent）")
     svc_plist.set_defaults(func=_cmd_service)
-
-    ls = sub.add_parser("ls", help="列出近期 Code 会话")
-    ls.add_argument("--cwd", help="按目录过滤")
-    ls.add_argument("--running", action="store_true", help="仅看运行中或待审批会话")
-    ls.set_defaults(func=_cmd_ls)
-
-    new_p = sub.add_parser("new", help="在指定目录新建并与手机同屏同步的 Code 会话")
-    new_p.add_argument("cwd", nargs="?", help="工作目录（默认当前目录）")
-    new_p.add_argument("--model", help="指定 provider/model")
-    new_p.add_argument("--thinking", help="思考档位")
-    new_p.add_argument("--title", help="会话标题")
-    new_p.add_argument("prompt", nargs="*", help="可选首条指令")
-    new_p.set_defaults(func=_cmd_new)
-
-    att = sub.add_parser("attach", help="实时同屏附着到已有或手机发起的会话")
-    att.add_argument("session_id", nargs="?", help="会话 ID 或前缀")
-    att.add_argument("--last", action="store_true", help="直接连接最新会话")
-    att.set_defaults(func=_cmd_attach)
 
     return p
 

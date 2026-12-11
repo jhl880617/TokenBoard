@@ -14,7 +14,7 @@
 | **万能余额与机场流量** | 内置通用端点/字段/币种自动探测，支持官方 API（OpenAI / Anthropic / DeepSeek / OpenRouter 等）与第三方中转站；支持直接输入或扫码导入 VPN 机场订阅，按 `GB` 流量自动显示进度条与到期时间；兼容读取本机代理积分 |
 | **模型用量与远端定价** | 近 26 周每日活动热力图、按来源与周期筛选统计；内置 `backend/official_prices.json` 并每日自动拉取官方 API 定价（LiteLLM 主源 + OpenRouter 兜底），未知价格标注 **「价格待填写」**，支持 App 内一键补录或批量填充 |
 | **Chat（双通道）** | **直连 API（手机独立可用）**：无需连接 Mac，钥匙串加密保存 API Key，直连 OpenAI / DeepSeek / OpenRouter / Anthropic / Google Gemini 或兼容中转，支持官方原生联网搜索（`web_search_preview` / `web_search_20250305` / `google_search` / OpenRouter Web）与通用检索 / Tavily 兜底<br>**Mac 网关**：连接本地 `tbcode` 守护，复用 Mac 上 `pi` 的模型配置、AnySearch 联网搜索与 SQLite 会话历史 |
-| **Code 同屏协作** | 终端运行 `tbcode new` / `tbcode attach` 与 iPhone `</> Code` 页实时双向同屏，支持工具调用折叠、Unified Diff 与交互式审批 |
+| **Code（直连 T3）** | iPhone `</> Code` 页直接连接 Mac 上的 T3：扫码或填入一次性配对码即可同步会话、发消息、看差异与审批；T3 用量同步进入用量页 |
 | **桌面小组件** | WidgetKit 2×2 小号组件，跟随 App 分享钥匙串快照与「已用 / 剩余」及隐私隐藏设置，支持额度、积分、金额与 `GB` 流量进度卡片 |
 
 ---

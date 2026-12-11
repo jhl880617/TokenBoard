@@ -65,8 +65,8 @@ class TbcodeCLIChecks(unittest.TestCase):
             sources.write_text("{}", encoding="utf-8")
             env = {"TOKENBOARD_CONFIG_DIR": str(conf), "TOKENBOARD_CODE_CONFIG": str(config)}
             with patch.dict(os.environ, env), \
-                 patch.object(cli.code_service, "detect_lan_ipv4", return_value="192.168.1.4"), \
-                 patch.object(cli.code_service, "detect_tailscale_info", return_value={
+                 patch.object(cli, "detect_lan_ipv4", return_value="192.168.1.4"), \
+                 patch.object(cli, "detect_tailscale_info", return_value={
                      "suggestedUrl": "http://100.64.1.2:8766", "dnsName": "mac.example.ts.net"
                  }), \
                  patch.object(cli, "_pair_health", side_effect=lambda url: "127.0.0.1" in url) as health:
@@ -84,7 +84,7 @@ class TbcodeCLIChecks(unittest.TestCase):
                 self.assertEqual(health.call_count, 2)
                 token_before = (conf / "native-api-token").read_bytes()
 
-                cli.code_service.CodeConfigStore().save({"tunnelUrl": "https://tunnel.example.test"})
+                cli.DaemonConfigStore().save({"tunnelUrl": "https://tunnel.example.test"})
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["pair", "--json"]), 0)
@@ -93,7 +93,7 @@ class TbcodeCLIChecks(unittest.TestCase):
                 self.assertEqual(sources.read_text(), "{}")
                 self.assertEqual((conf / "native-api-token").read_bytes(), token_before)
 
-                cli.code_service.CodeConfigStore().save({"lanEnabled": False, "tunnelUrl": ""})
+                cli.DaemonConfigStore().save({"lanEnabled": False, "tunnelUrl": ""})
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["link", "--json"]), 0)
@@ -127,20 +127,6 @@ class TbcodeCLIChecks(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
-
-    def test_ls_url_encodes_cwd_with_spaces_and_special_chars(self):
-        calls = []
-
-        class FakeClient:
-            def request_json(self, method, path, body=None, timeout=15.0):
-                calls.append((method, path))
-                return {"sessions": []}
-
-        out = io.StringIO()
-        with patch.object(cli, "_make_client", return_value=FakeClient()), contextlib.redirect_stdout(out):
-            rc = cli.main(["ls", "--cwd", "/tmp/T3 Code/demo & test"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [("GET", "/api/v1/code/sessions?cwd=%2Ftmp%2FT3+Code%2Fdemo+%26+test")])
 
 
 if __name__ == "__main__":

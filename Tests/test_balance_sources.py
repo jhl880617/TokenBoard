@@ -39,6 +39,22 @@ class _FakeHTTPResponse:
         return None
 
 
+class _FakeRawResponse:
+    def __init__(self, raw: bytes, status: int = 200):
+        self._raw = raw
+        self.status = status
+        self.headers = {}
+
+    def read(self, _n: int = -1) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+
 class BalanceSourcesChecks(unittest.TestCase):
     def test_verified_balance_match_key_excludes_secret(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,6 +105,29 @@ class BalanceSourcesChecks(unittest.TestCase):
         auth_res = detect_api_balance_spec("https://api.deepseek.com", "bad-key", opener=auth_opener)
         self.assertFalse(auth_res["ok"])
         self.assertIn("访问令牌", auth_res["error"])
+
+    def test_auto_service_type_probes_instead_of_guessing_api_user_info(self):
+        # 中转站的 /api/user/info 常返回网站 HTML（200），auto 模式必须走探测器找到真接口
+        opener = MagicMock()
+
+        def fake_open(req, timeout=8):
+            if req.full_url.endswith("/v1/usage"):
+                return _FakeHTTPResponse({"balance": 3.93, "remaining": 3.93, "unit": "USD"})
+            return _FakeRawResponse(b"<!doctype html><html><body>app</body></html>")
+
+        opener.open.side_effect = fake_open
+        source = {"id": "api-ciyuan", "kind": "api_balance", "name": "Ciyuan",
+                  "baseUrl": "https://ciyuanapi.link", "apiKey": "sk-test", "serviceType": "auto"}
+        balance = fetch_api_balance(source, opener=opener)
+        self.assertEqual((balance["value"], balance["unit"], balance["caption"]), ("3.93", "USD", "账户余额"))
+        self.assertAlmostEqual(balance["remainingAmount"], 3.93)
+
+    def test_non_json_200_explains_itself(self):
+        opener = MagicMock()
+        opener.open.return_value = _FakeRawResponse(b"<!doctype html><html></html>")
+        source = {"id": "api-x", "kind": "api_balance", "name": "X", "baseUrl": "https://relay.example.com",
+                  "apiKey": "sk-test", "serviceType": "newapi"}
+        self.assertIn("不是 JSON", fetch_api_balance(source, opener=opener)["caption"])
 
     def test_clash_qr_url_extraction_and_liangxin_migration_and_masking(self):
         raw_qr = "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ftoken%3Dsecret123&name=MyVPN"

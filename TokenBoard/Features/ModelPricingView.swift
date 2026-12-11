@@ -552,7 +552,6 @@ struct ModelPricingView: View {
     }
 
     private func loadPrices() async {
-        guard !isLoading else { return }
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-pricing-demo") || args.contains("--claude-pricing-editor-demo") {
@@ -576,16 +575,23 @@ struct ModelPricingView: View {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
-        do {
-            payload = try await ModelPricingClient.shared.fetchPrices()
-        } catch {
-            if payload == nil, dashboardStore.snapshot?.isDemo == true {
-                #if DEBUG
-                payload = Self.debugSamplePayload
-                #endif
-                errorMessage = nil
-            } else {
-                errorMessage = error.localizedDescription
+        for attempt in 0..<2 {
+            do {
+                payload = try await ModelPricingClient.shared.fetchPrices()
+                return
+            } catch is CancellationError {
+                // 视图重建会取消在途请求，不能当失败弹给用户；换一轮重取，已卸载就直接退出
+                if Task.isCancelled || attempt == 1 { return }
+            } catch {
+                if payload == nil, dashboardStore.snapshot?.isDemo == true {
+                    #if DEBUG
+                    payload = Self.debugSamplePayload
+                    #endif
+                    errorMessage = nil
+                } else {
+                    errorMessage = error.localizedDescription
+                }
+                return
             }
         }
     }
@@ -662,6 +668,8 @@ struct ModelPricingView: View {
         do {
             payload = try await ModelPricingClient.shared.syncRemotePrices()
             await dashboardStore.reloadNow()
+        } catch is CancellationError {
+            // 页面卸载导致的取消，保留原价格表
         } catch {
             errorMessage = error.localizedDescription
         }

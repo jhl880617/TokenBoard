@@ -40,6 +40,9 @@ struct CodeSessionView: View {
     @State private var isNearBottom = true
     @State private var isSending = false
     @State private var isUpdatingConfig = false
+    @State private var showsQueuedEditAlert = false
+    @State private var queuedEditRun: CodeQueuedRun?
+    @State private var queuedEditDraft = ""
     @State private var showsCamera = false
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
@@ -62,10 +65,7 @@ struct CodeSessionView: View {
         let command = draft.dropFirst()
         guard !command.contains(where: \.isWhitespace) else { return [] }
         let query = command.lowercased()
-        var base = store.availableCommands
-        if session?.engine == "pi", !base.contains(where: { $0.name.lowercased() == "compact" }) {
-            base.insert(CodeSlashCommand(name: "compact", description: "压缩上下文", source: "builtin"), at: 0)
-        }
+        let base = store.availableCommands
         if query.isEmpty { return Array(base.prefix(8)) }
         return Array(base.filter {
             $0.name.lowercased().contains(query) || ($0.description?.lowercased().contains(query) ?? false)
@@ -273,9 +273,17 @@ struct CodeSessionView: View {
                 updateSessionConfig(title: clean)
             }
         }
+        .alert("编辑排队消息", isPresented: $showsQueuedEditAlert) {
+            TextField("消息内容", text: $queuedEditDraft, axis: .vertical)
+            Button("取消", role: .cancel) { queuedEditRun = nil }
+            Button("保存") {
+                if let run = queuedEditRun {
+                    Task { await store.editQueuedRun(run, text: queuedEditDraft) }
+                }
+                queuedEditRun = nil
+            }
+        }
     }
-
-    // MARK: - Top Header
 
     private var topHeaderBar: some View {
         ClaudeFloatingHeaderBar(
@@ -291,7 +299,7 @@ struct CodeSessionView: View {
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                     HStack(spacing: 5) {
-                        Text(session?.engineDisplayName ?? "Pi")
+                        Text(session?.engineDisplayName ?? "T3")
                         if let branch = session?.gitBranch, !branch.isEmpty {
                             Text("· \(branch)")
                         }
@@ -361,19 +369,62 @@ struct CodeSessionView: View {
         Button("模型与思考", systemImage: "slider.horizontal.3") { showsModelPicker = true }
             .disabled(!canSubmit || session?.running == true)
 
-        if session?.engine == "pi" {
-            Button {
-                submit("/compact", attachments: [], mode: "prompt", clearsComposer: false)
+        if session?.readOnly != true, !store.availableRuntimeModes.isEmpty {
+            Menu {
+                ForEach(store.availableRuntimeModes, id: \.self) { mode in
+                    Button {
+                        Task { await store.updateRuntimeMode(mode) }
+                    } label: {
+                        if session?.runtimeMode == mode {
+                            Label(Self.runtimeModeLabel(mode), systemImage: "checkmark")
+                        } else {
+                            Text(Self.runtimeModeLabel(mode))
+                        }
+                    }
+                }
             } label: {
-                Label("压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left")
+                Label(runtimeModeMenuTitle, systemImage: "shield.lefthalf.filled")
             }
-            .disabled(!canSubmit || session?.running == true)
+        }
+
+        if session?.readOnly != true, !store.availableInteractionModes.isEmpty {
+            Menu {
+                ForEach(store.availableInteractionModes, id: \.self) { mode in
+                    Button {
+                        Task { await store.updateInteractionMode(mode) }
+                    } label: {
+                        if session?.interactionMode == mode {
+                            Label(Self.interactionModeLabel(mode), systemImage: "checkmark")
+                        } else {
+                            Text(Self.interactionModeLabel(mode))
+                        }
+                    }
+                }
+            } label: {
+                Label(interactionModeMenuTitle, systemImage: "checklist")
+            }
         }
 
         Button {
             showsDiff = true
         } label: {
             Label("工作区 Diff 变更", systemImage: "arrow.left.arrow.right")
+        }
+
+        Button {
+            Task { await store.forkCurrentSession() }
+        } label: {
+            Label("从此处分叉成新会话", systemImage: "arrow.triangle.branch")
+        }
+        .disabled(!canSubmit || session?.running == true)
+
+        if store.forkParentId != nil {
+            Button {
+                Task { await store.mergeBackCurrentSession() }
+            } label: {
+                Label("合并回原会话", systemImage: "arrow.merge")
+            }
+            .disabled(session?.running == true)
         }
 
         if session?.running == true {
@@ -389,6 +440,34 @@ struct CodeSessionView: View {
         guard let id = session?.model else { return nil }
         return store.availableModels.first {
             $0.fullId == id || (!id.contains("/") && $0.id == id)
+        }
+    }
+
+    private var runtimeModeMenuTitle: String {
+        guard let mode = session?.runtimeMode else { return "运行模式" }
+        return "运行模式 · \(Self.runtimeModeLabel(mode))"
+    }
+
+    private var interactionModeMenuTitle: String {
+        guard let mode = session?.interactionMode else { return "交互模式" }
+        return "交互模式 · \(Self.interactionModeLabel(mode))"
+    }
+
+    private static func runtimeModeLabel(_ mode: String) -> String {
+        switch mode {
+        case "approval-required": return "每步都问我"
+        case "auto-accept-edits": return "改文件不用问"
+        case "auto": return "自动处理"
+        case "full-access": return "完全放行"
+        default: return mode
+        }
+    }
+
+    private static func interactionModeLabel(_ mode: String) -> String {
+        switch mode {
+        case "default": return "正常"
+        case "plan": return "先出计划"
+        default: return mode
         }
     }
 
@@ -428,13 +507,8 @@ struct CodeSessionView: View {
     }
 
     private func syncStatusText(_ session: CodeSessionSummary) -> String {
-        let hasCLI = session.clientKinds.contains("cli")
-        let hasIOS = session.clientKinds.contains("ios")
-        if hasCLI && hasIOS {
-            return "Mac 终端 + iPhone 实时同屏"
-        }
         if session.running {
-            return "运行中 · tbcode attach \(session.id.prefix(8)) 可同屏"
+            return "运行中 · 与 Mac 上的 T3 实时同步"
         }
         return "待命中 · \(store.activeRouteLabel)"
     }
@@ -461,8 +535,8 @@ struct CodeSessionView: View {
         switch item.role {
         case "user":
             VStack(alignment: .trailing, spacing: 4) {
-                if item.sourceClient == "cli" {
-                    Text("Mac 终端")
+                if item.sourceClient == "desktop" {
+                    Text("Mac 上的 T3")
                         .font(BoardFont.sans(11, weight: .medium))
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .padding(.trailing, 4)
@@ -586,31 +660,49 @@ struct CodeSessionView: View {
     private var bottomOverlay: some View {
         VStack(spacing: 8) {
             if let req = store.pendingApprovals.first(where: { $0.sessionId == sessionID }) {
-                let supportsTextReply = session?.engine == "pi" && session?.readOnly != true
-                CodeApprovalCardView(
-                    request: req,
-                    isSubmitting: store.isSubmittingApproval,
-                    onConfirm: { ok in Task { await store.resolveApproval(req, confirmed: ok) } },
-                    onRejectWithReason: supportsTextReply ? { reason in
-                        Task {
-                            let subject = req.title.isEmpty ? "操作" : "操作（\(req.title)）"
-                            await store.resolveApproval(req, confirmed: false, followUp: "已拒绝\(subject)，原因：\(reason)")
-                        }
-                    } : nil,
-                    allowsSelectionNote: supportsTextReply,
-                    onSelect: { choice, note in
-                        Task {
-                            let selection = choice.map { "已选择「\($0)」。" } ?? ""
-                            let followUp = note.isEmpty ? nil : "\(selection)补充说明：\(note)"
-                            await store.resolveApproval(req, value: choice, cancelled: choice == nil, followUp: followUp)
-                        }
-                    },
-                    onInput: { val in Task { await store.resolveApproval(req, value: val) } },
-                    onCancel: { Task { await store.resolveApproval(req, cancelled: true) } }
-                )
-                .id(req.id)
-                .padding(.horizontal, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                let supportsTextReply = session?.readOnly != true
+                if let questions = req.questions, !questions.isEmpty {
+                    CodeQuestionCardView(
+                        request: req,
+                        isSubmitting: store.isSubmittingApproval,
+                        onSubmit: { answers in Task { await store.answerQuestions(req, answers: answers) } },
+                        onDismiss: { Task { await store.dismissQuestion(req) } }
+                    )
+                    .id(req.id)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    CodeApprovalCardView(
+                        request: req,
+                        isSubmitting: store.isSubmittingApproval,
+                        onConfirm: { ok in Task { await store.resolveApproval(req, confirmed: ok) } },
+                        onRejectWithReason: supportsTextReply ? { reason in
+                            Task {
+                                let subject = req.title.isEmpty ? "操作" : "操作（\(req.title)）"
+                                await store.resolveApproval(req, confirmed: false, followUp: "已拒绝\(subject)，原因：\(reason)")
+                            }
+                        } : nil,
+                        allowsSelectionNote: supportsTextReply,
+                        onSelect: { choice, note in
+                            Task {
+                                let selection = choice.map { "已选择「\($0)」。" } ?? ""
+                                let followUp = note.isEmpty ? nil : "\(selection)补充说明：\(note)"
+                                await store.resolveApproval(req, value: choice, cancelled: choice == nil, followUp: followUp)
+                            }
+                        },
+                        onInput: { val in Task { await store.resolveApproval(req, value: val) } },
+                        onCancel: { Task { await store.resolveApproval(req, cancelled: true) } }
+                    )
+                    .id(req.id)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+
+            if !store.queuedRuns.isEmpty, session?.readOnly != true {
+                queuedRunsBar
+                    .padding(.horizontal, 12)
+                    .transition(.opacity)
             }
 
             if !slashSuggestions.isEmpty {
@@ -627,6 +719,79 @@ struct CodeSessionView: View {
             } else {
                 composerBar
             }
+        }
+    }
+
+    private var queuedRunsBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("排队中 \(store.queuedRuns.count) 条")
+                    .font(BoardFont.sans(12, weight: .semibold))
+                Spacer()
+                if session?.running != true {
+                    Button("开始发送") {
+                        ClaudeHaptics.impact()
+                        Task { await store.resumeQueue() }
+                    }
+                    .font(BoardFont.sans(12, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.ink)
+                }
+            }
+            .foregroundStyle(ClaudePalette.secondaryInk)
+
+            ForEach(store.queuedRuns) { run in
+                HStack(spacing: 8) {
+                    Text(run.text.isEmpty ? "（附件消息）" : run.text)
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(1)
+                    if run.attachmentCount > 0 {
+                        Label("\(run.attachmentCount)", systemImage: "paperclip")
+                            .font(BoardFont.sans(11))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    Spacer(minLength: 4)
+                    queueMenu(for: run)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                }
+            }
+        }
+    }
+
+    private func queueMenu(for run: CodeQueuedRun) -> some View {
+        Menu {
+            Button("立即插话", systemImage: "arrowshape.turn.up.right") {
+                Task { await store.promoteQueuedRun(run) }
+            }
+            .disabled(session?.running != true)
+            Button("编辑", systemImage: "pencil") {
+                queuedEditRun = run
+                queuedEditDraft = run.text
+                showsQueuedEditAlert = true
+            }
+            Button("上移", systemImage: "arrow.up") {
+                Task { await store.moveQueuedRun(run, up: true) }
+            }
+            .disabled(run.id == store.queuedRuns.first?.id)
+            Button("下移", systemImage: "arrow.down") {
+                Task { await store.moveQueuedRun(run, up: false) }
+            }
+            .disabled(run.id == store.queuedRuns.last?.id)
+            Button("取消这条", systemImage: "trash", role: .destructive) {
+                Task { await store.cancelQueuedRun(run) }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 16))
+                .foregroundStyle(ClaudePalette.secondaryInk)
         }
     }
 
@@ -667,12 +832,10 @@ struct CodeSessionView: View {
 
     private var composerBar: some View {
         let isRunning = session?.running == true
-        let supportsSteering = session?.engine == "pi"
+        let supportsSteering = session?.readOnly != true
         let clean = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let compact = clean == "/compact" || clean.hasPrefix("/compact ")
         let canSend = canSubmit && !isImportingPhotos && (!clean.isEmpty || !pendingAttachments.isEmpty)
             && (!isRunning || supportsSteering)
-            && (!compact || (!isRunning && pendingAttachments.isEmpty))
 
         return VStack(spacing: 0) {
             if !pendingAttachments.isEmpty { attachmentStrip }
@@ -683,9 +846,9 @@ struct CodeSessionView: View {
                 hasAttachments: !pendingAttachments.isEmpty,
                 allowsSteering: supportsSteering,
                 inputDisabled: isSending,
-                additionalInputActions: session?.engine == "pi" ? AnyView(attachmentActions) : nil,
+                additionalInputActions: AnyView(attachmentActions),
                 forceExpanded: !pendingAttachments.isEmpty,
-                modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "Pi",
+                modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "默认模型",
                 thinkingLabel: thinkingLevel.title,
                 contextTokens: session?.contextTokens,
                 contextWindow: session?.contextWindow,
@@ -703,6 +866,11 @@ struct CodeSessionView: View {
                 onStop: {
                     ClaudeHaptics.impact()
                     Task { await store.abortActiveTurn() }
+                },
+                onQueueSend: {
+                    guard canSend else { return }
+                    ClaudeHaptics.impact()
+                    submit(draft, attachments: pendingAttachments, mode: "queue", clearsComposer: true)
                 }
             )
         }

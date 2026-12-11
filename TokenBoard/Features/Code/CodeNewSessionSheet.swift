@@ -2,12 +2,12 @@ import SwiftUI
 
 struct CodeNewSessionSheet: View {
     @Bindable var store: CodeStore
-    var initialHarness: CodeHarness = .all
+    var initialEngine: String? = nil
     let onCreated: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedCwd = ""
-    @State private var selectedHarness: CodeHarness = .pi
+    @State private var selectedEngine = ""
     @State private var title = ""
     @State private var thinking: CodeThinkingLevel = .low
     @State private var modelID: String?
@@ -19,7 +19,7 @@ struct CodeNewSessionSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ClaudeSectionHeader(title: "CLI 引擎", leading: 4, top: 6, bottom: 8)
+                    ClaudeSectionHeader(title: "引擎", leading: 4, top: 6, bottom: 8)
                     engineCard
 
                     ClaudeSectionHeader(title: "最近工作区", leading: 4, top: 20, bottom: 8)
@@ -54,7 +54,7 @@ struct CodeNewSessionSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     ClaudeToolbarSaveButton(
                         accessibilityLabel: "创建会话",
-                        canSave: !selectedCwd.isEmpty && harnessReady && !creating,
+                        canSave: !selectedCwd.isEmpty && engineReady && !creating,
                         saving: creating
                     ) {
                         create()
@@ -66,17 +66,17 @@ struct CodeNewSessionSheet: View {
         .presentationBackground(ClaudePalette.canvas)
         .interactiveDismissDisabled(creating)
         .sheet(isPresented: $showsModelPicker) {
-            CodeModelSelectionSheet(store: store, modelID: modelID, thinking: thinking, allowsDefaultModel: true, engine: selectedHarness.rawValue) { id, resolvedLevel in
+            CodeModelSelectionSheet(store: store, modelID: modelID, thinking: thinking, allowsDefaultModel: true, engine: selectedEngine.isEmpty ? nil : selectedEngine) { id, resolvedLevel in
                 modelID = id
                 thinking = .fromServer(resolvedLevel)
             }
         }
         .task {
             let ready = store.hostStatus?.engines.filter(\.ready) ?? []
-            if ready.contains(where: { $0.engine == initialHarness.rawValue }) {
-                selectedHarness = initialHarness
-            } else if let first = ready.first, let harness = CodeHarness(rawValue: first.engine) {
-                selectedHarness = harness
+            if let initialEngine, ready.contains(where: { $0.engine == initialEngine }) {
+                selectedEngine = initialEngine
+            } else if let first = ready.first {
+                selectedEngine = first.engine
             }
             await store.loadDefaultWorkspaces()
             if selectedCwd.isEmpty {
@@ -85,9 +85,8 @@ struct CodeNewSessionSheet: View {
         }
     }
 
-    private var harnessReady: Bool {
-        store.hostStatus?.engines.contains { $0.engine == selectedHarness.rawValue && $0.ready }
-            ?? (selectedHarness == .pi)
+    private var engineReady: Bool {
+        store.hostStatus?.engines.contains { $0.engine == selectedEngine && $0.ready } ?? false
     }
 
     private var engineCard: some View {
@@ -95,22 +94,19 @@ struct CodeNewSessionSheet: View {
         return VStack(spacing: 0) {
             if engines.isEmpty {
                 HStack {
-                    Text("Pi CLI")
-                        .font(BoardFont.sans(16, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
+                    Text(store.isRefreshing ? "正在读取 T3 引擎…" : "T3 没有可用引擎")
+                        .font(BoardFont.sans(15))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer()
-                    Text("已就绪")
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(ClaudePalette.statusGreen)
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 50)
             } else {
                 ForEach(Array(engines.enumerated()), id: \.element.id) { index, eng in
                     Button {
-                        guard let harness = CodeHarness(rawValue: eng.engine), harness != selectedHarness else { return }
+                        guard eng.engine != selectedEngine else { return }
                         ClaudeHaptics.impact()
-                        selectedHarness = harness
+                        selectedEngine = eng.engine
                         modelID = nil
                         thinking = .low
                     } label: {
@@ -125,7 +121,7 @@ struct CodeNewSessionSheet: View {
                                 .foregroundStyle(ClaudePalette.secondaryInk)
                         }
                         Spacer()
-                        if eng.engine == selectedHarness.rawValue {
+                        if eng.engine == selectedEngine {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(BoardTheme.accent)
@@ -137,7 +133,7 @@ struct CodeNewSessionSheet: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!eng.ready || creating)
-                    .accessibilityAddTraits(eng.engine == selectedHarness.rawValue ? .isSelected : [])
+                    .accessibilityAddTraits(eng.engine == selectedEngine ? .isSelected : [])
                     if index + 1 < engines.count {
                         ClaudeDivider(leading: 16, trailing: 16)
                     }
@@ -304,7 +300,7 @@ struct CodeNewSessionSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(creating || selectedHarness == .antigravity || selectedHarness == .grok)
+            .disabled(creating)
         }
         .claudeCard()
     }
@@ -353,14 +349,14 @@ struct CodeNewSessionSheet: View {
     }
 
     private func create() {
-        guard !selectedCwd.isEmpty, harnessReady, !creating else { return }
+        guard !selectedCwd.isEmpty, engineReady, !creating else { return }
         creating = true
         requestError = nil
         Task {
             let model = store.availableModels.first(where: { $0.fullId == modelID })
             if let sid = await store.createSession(
-                cwd: selectedCwd, engine: selectedHarness.rawValue, model: modelID,
-                thinkingLevel: modelID == nil && selectedHarness != .pi ? nil : thinking.resolvedForModel(model), title: title
+                cwd: selectedCwd, engine: selectedEngine, model: modelID,
+                thinkingLevel: thinking.resolvedForModel(model), title: title
             ) {
                 onCreated(sid)
                 dismiss()
@@ -490,7 +486,7 @@ struct CodeModelSelectionSheet: View {
                         }
                     }
                 }
-                Text(selectedModel?.summaryDescription ?? "使用网关当前的默认模型")
+                Text(selectedModel?.summaryDescription ?? "使用 T3 当前的默认模型")
                     .font(BoardFont.sans(14))
                     .foregroundStyle(ClaudePalette.secondaryInk)
                     .padding(.horizontal, 14)

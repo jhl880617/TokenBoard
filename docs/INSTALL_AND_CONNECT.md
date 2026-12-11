@@ -115,21 +115,19 @@ tbcode prices sync
 
 ---
 
-## 五、Code 终端与手机同屏常用命令
+## 五、Code 页连接 T3
+
+iPhone `</> Code` 页直接连接 Mac 上正在运行的 T3，不再经过 `tbcode`。
 
 ```sh
-# 列出近期托管会话
-tbcode ls
-
-# 在当前项目目录启动可与手机实时双向同步的会话
-tbcode new .
-
-# 附着到最新会话（手机发起的会话也可直接在终端接管）
-tbcode attach --last
+# 在 Mac 的 T3 里生成一次性配对码（默认 20 分钟内有效）
+~/.t3/bin/t3 auth pairing create --json --ttl 20m --label "TokenBoard"
 ```
 
-附着模式下支持：
-- 直接输入提示词或 `/` 原生斜杠指令；
-- `/diff` 查看工作区 Git 变更；
-- `/model <provider/id>`、`/thinking <off|low|high|max>` 切换模型与思考档位；
-- `Ctrl+C` 安全中断当前回合。
+然后在 iPhone 的 Code 页点「连接 T3」，扫 T3 里的配对二维码，或手动填入 Mac 地址（如 `http://192.168.1.10:3773`）和配对码。
+
+连接后可以：
+- 查看与搜索 Mac 上的全部会话，新建会话；
+- 发消息、插话（steer）、排队发送，中断正在跑的回合；
+- 处理审批请求，查看工具调用与代码差异；
+- 在用量页查看 T3 统计的模型用量与费用。

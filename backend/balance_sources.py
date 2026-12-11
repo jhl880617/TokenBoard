@@ -597,7 +597,7 @@ def fetch_api_balance(source: dict, *, opener=None) -> dict:
     service_type = str(source.get("serviceType") or "auto").lower()
     sub = str(source.get("balanceUrl") or "").strip().lstrip("/")
     if not sub:
-        sub = {"deepseek": "user/balance", "newapi": "api/user/info", "openai": "dashboard/billing/credit_grants", "openrouter": "api/v1/credits"}.get(service_type, "api/user/info")
+        sub = {"deepseek": "user/balance", "newapi": "api/user/info", "openai": "dashboard/billing/credit_grants", "openrouter": "api/v1/credits"}.get(service_type, "")
     balance_path = str(source.get("balancePath") or "").strip()
     explicit_cur = str(source.get("currency") or "AUTO").upper()
     api_key = str(source.get("apiKey") or "").strip()
@@ -617,17 +617,44 @@ def fetch_api_balance(source: dict, *, opener=None) -> dict:
         # 保留占位数值，但把原因写进 caption，避免界面只剩一个「—」。
         return {**base_result, "caption": f"账户余额 · {reason}"}
 
+    def success(amount: float, currency: str, symbol_hint: str = "") -> dict:
+        return {
+            "id": source_id,
+            "name": name,
+            "symbol": symbol,
+            "value": f"{amount:,.2f}",
+            "unit": currency,
+            "currencySymbol": symbol_hint or currency_symbol_for(currency),
+            "caption": "账户余额",
+            "remainingAmount": amount,
+            "totalAmount": None,
+            "observedAt": iso_timestamp(time.time()),
+        }
+
     if not base or not api_key:
         return failed("未配置地址或 API Key")
+
+    if not sub and not balance_path:
+        # 中转站余额路径各家不同，auto 模式交给探测器；不能默认去猜 api/user/info（多数站点该路径返回网站 HTML，状态仍是 200）
+        detected = detect_api_balance_spec(base, api_key, opener=opener)
+        if detected.get("ok") and detected.get("amount") is not None:
+            return success(float(detected["amount"]), str(detected.get("currency") or "USD"),
+                           str(detected.get("currencySymbol") or ""))
+        if not detected.get("ok"):
+            return failed(str(detected.get("error") or "未能自动探测余额接口"))
+    if not sub:
+        sub = "api/user/info"
 
     url = _build_url_candidates(base, sub)
     try:
         status, payload, snippet = _request_json(url, api_key, timeout=12.0, opener=opener)
     except Exception as exc:
         return failed(_describe_fetch_error(exc))
-    if not (200 <= status < 300) or payload is None:
+    if not (200 <= status < 300):
         hint = "（需用户访问令牌）" if status in (401, 403) else ""
         return failed(f"HTTP {status}{hint}")
+    if payload is None:
+        return failed(f"HTTP {status} 返回的不是 JSON")
     amt, cur = _evaluate_json_amount(
         payload,
         service_type=service_type,
@@ -637,18 +664,7 @@ def fetch_api_balance(source: dict, *, opener=None) -> dict:
     )
     if amt is None:
         return failed("未能在返回的 JSON 中解析出余额")
-    return {
-        "id": source_id,
-        "name": name,
-        "symbol": symbol,
-        "value": f"{amt:,.2f}",
-        "unit": cur,
-        "currencySymbol": currency_symbol_for(cur),
-        "caption": "账户余额",
-        "remainingAmount": amt,
-        "totalAmount": None,
-        "observedAt": iso_timestamp(time.time()),
-    }
+    return success(amt, cur)
 
 
 def fetch_vpn_subscription(url: str, *, source_id: str = "vpn", name: str = "订阅流量", opener=None) -> dict:
@@ -976,9 +992,12 @@ def probe_source(payload: dict, *, opener=None) -> dict:
             status, body_json, snippet = _request_json(_build_url_candidates(base, custom_sub), api_key, timeout=8.0, opener=opener)
         except Exception as exc:
             return {"ok": False, "kind": "api_balance", "error": f"请求失败: {exc}"}
-        if not (200 <= status < 300) or body_json is None:
+        if not (200 <= status < 300):
             hint = "（鉴权失败：中转站余额接口可能需要用户访问令牌，而非聊天用的 API Key）" if status in (401, 403) else ""
             return {"ok": False, "kind": "api_balance", "error": f"HTTP {status}{hint}"}
+        if body_json is None:
+            return {"ok": False, "kind": "api_balance", "balanceUrl": custom_sub, "balancePath": custom_path,
+                    "error": f"/{custom_sub} 返回 {status} 但不是 JSON（请确认接口路径）"}
         amt, cur = _evaluate_json_amount(body_json, service_type="custom", balance_path=custom_path, base_url=base, explicit_currency=explicit_cur)
         if amt is None:
             return {"ok": False, "kind": "api_balance", "balanceUrl": custom_sub, "balancePath": custom_path, "currency": cur,

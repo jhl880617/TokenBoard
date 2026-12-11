@@ -939,8 +939,10 @@ final class DashboardStore {
         #if WIDGET_EXTENSION || TOKENBOARD_SNAPSHOT_CHECKS
         return remoteSnapshot
         #else
-        return DirectChatUsageStore.shared.merge(with: snapshotApplyingVPN(remoteSnapshot),
-                                                 includeLocal: DirectChatSettings.isConfigured)
+        return T3UsageStore.shared.merge(
+            with: DirectChatUsageStore.shared.merge(with: snapshotApplyingVPN(remoteSnapshot),
+                                                   includeLocal: DirectChatSettings.isConfigured)
+        )
         #endif
     }
 
@@ -991,6 +993,8 @@ final class DashboardStore {
         isLoading = true
         defer { isLoading = false }
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        // T3 用量走手机自己的连接，不等它，拿到后界面自己会更新。
+        Task { await T3UsageStore.shared.refresh() }
         if usesGatewayRepository, !ConnectionSettings.configured {
             try? ConnectionSettings.importProvisionIfPresent()
         }

@@ -184,9 +184,18 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var contextWindow: Int? = nil
     var archived: Bool? = nil
     var readOnly: Bool? = nil
+    var engineLabel: String? = nil
+    var pinnedAt: String? = nil
+    var snoozedUntil: String? = nil
+    var settled: Bool? = nil
+    var unread: Bool? = nil
+    var runtimeMode: String? = nil
+    var interactionMode: String? = nil
+    var projectId: String? = nil
 
     var engineDisplayName: String {
-        switch engine {
+        if let engineLabel, !engineLabel.isEmpty { return engineLabel }
+        return switch engine {
         case "pi": "Pi"
         case "codex": "Codex"
         case "antigravity": "AGY"
@@ -287,6 +296,28 @@ struct CodeApprovalRequest: Codable, Identifiable, Hashable, Sendable {
     let placeholder: String
     let prefill: String
     let createdAt: String
+    /// 智能体在问用户问题（区别于工具审批）；有值时界面改用提问卡片。
+    var questions: [CodeQuestion]? = nil
+}
+
+struct CodeQuestionOption: Codable, Hashable, Sendable, Identifiable {
+    let label: String
+    let detail: String
+    let value: String
+
+    var id: String { value + "|" + label }
+}
+
+struct CodeQuestion: Codable, Hashable, Sendable, Identifiable {
+    let id: String
+    let header: String
+    let prompt: String
+    let options: [CodeQuestionOption]
+    let multiSelect: Bool
+    let minSelections: Int
+    let allowCustomAnswer: Bool
+    let required: Bool
+    let initialAnswer: String
 }
 
 struct CodeSlashCommand: Codable, Identifiable, Hashable, Sendable {
@@ -295,6 +326,16 @@ struct CodeSlashCommand: Codable, Identifiable, Hashable, Sendable {
     let source: String?
 
     var id: String { "\(source ?? "cmd"):\(name)" }
+}
+
+/// 排队中的消息：当前有回复在跑时，用户先发出去、等这轮结束后再执行。
+struct CodeQueuedRun: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let text: String
+    let requestedAt: String
+    let queuePosition: Int?
+    let isHeld: Bool
+    let attachmentCount: Int
 }
 
 struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {
@@ -422,6 +463,8 @@ struct CodeModelsListResponse: Codable, Sendable {
 struct CodeSessionResourcesResponse: Codable, Sendable {
     let commands: [CodeSlashCommand]
     let models: [CodeModelOption]
+    var runtimeModes: [String] = []
+    var interactionModes: [String] = []
 }
 
 struct CodeGitFileChange: Codable, Identifiable, Hashable, Sendable {
@@ -464,6 +507,16 @@ struct CodeSessionDetailResponse: Codable, Sendable {
 struct CodeSessionsListResponse: Codable, Sendable {
     let sessions: [CodeSessionSummary]
     let unavailableEngines: [String]?
+    var projects: [CodeProject]? = nil
+}
+
+/// 项目 = Mac 上一个工作目录，会话都挂在项目下。
+struct CodeProject: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    var title: String
+    var workspaceRoot: String
+    var pinned: Bool = false
+    var sessionCount: Int = 0
 }
 
 struct CodeSSEEvent: Decodable, Sendable {

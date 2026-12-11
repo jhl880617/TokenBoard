@@ -20,6 +20,8 @@ struct ClaudeComposerView: View {
     var onSelectThinking: () -> Void = {}
     var onSend: () -> Void
     var onStop: () -> Void
+    /// 运行时长按发送键的备用动作：排队等这一轮结束再发。
+    var onQueueSend: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -209,6 +211,13 @@ struct ClaudeComposerView: View {
                 sendBadge(stopping: false)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+            }
+        }
+        .contextMenu {
+            if isStreaming, !showsStop, canSend, let onQueueSend {
+                Button("排队发送", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                    onQueueSend()
+                }
             }
         }
     }

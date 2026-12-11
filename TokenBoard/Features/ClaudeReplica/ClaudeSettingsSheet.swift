@@ -629,8 +629,8 @@ struct ClaudeFeaturesPage: View {
                     ClaudeDivider(leading: 58, trailing: 20)
                     featureToggleRow(
                         icon: ClaudeGlyph.folder.image,
-                        title: "显示网关诊断详情",
-                        subtitle: "在 Code 设备卡片中显示连接地址和网关诊断信息。",
+                        title: "显示连接详情",
+                        subtitle: "在 Code 设备卡片中显示 T3 地址与引擎信息。",
                         isOn: $codeVerbosePath
                     )
                 }
@@ -761,7 +761,6 @@ struct ClaudeConnectorsPage: View {
     @State private var gatewayURL = ConnectionSettings.urlText
     @State private var gatewayToken = (try? ConnectionSettings.token()) ?? ""
     @AppStorage(ClaudeFeaturePreference.codeDeviceNameKey) private var codeDeviceName = "Mac mini"
-    @AppStorage(ClaudeFeaturePreference.codeEndpointKey) private var codeEndpoint = ""
 
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
@@ -819,13 +818,10 @@ struct ClaudeConnectorsPage: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
 
-                ClaudeSectionHeader(title: "Code 守护设备", leading: 20, top: 22, bottom: 10)
-                VStack(spacing: 0) {
-                    fieldRow(title: "设备名称", placeholder: "Mac mini", text: $codeDeviceName, secure: false, keyboard: .default)
-                    ClaudeDivider(leading: 20, trailing: 20)
-                    fieldRow(title: "独立地址", placeholder: "留空默认复用上方三路路由", text: $codeEndpoint, secure: false)
+                if codeStore != nil {
+                    ClaudeSectionHeader(title: "T3 连接", leading: 20, top: 22, bottom: 10)
+                    T3ConnectionCard { codeStore?.notifyConfigurationChanged() }
                 }
-                .claudeCard()
 
                 ClaudeSectionHeader(title: "用量来源", leading: 20, top: 22, bottom: 10)
                 Button {
@@ -856,7 +852,7 @@ struct ClaudeConnectorsPage: View {
                 .buttonStyle(.plain)
                 .claudeCard()
 
-                Text("用量统计、Chat 对话与 Code 模式共用加密钥匙串中的网关凭据。Mac 终端运行 `tbcode link --show-token` 即可生成一键配对链接。")
+                Text("用量统计与 Chat 对话共用加密钥匙串中的网关凭据。Mac 终端运行 `tbcode link --show-token` 即可生成一键配对链接。")
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)
                     .padding(.horizontal, 20)
@@ -1111,7 +1107,7 @@ struct ClaudeConnectorsPage: View {
     }
 
     private func testConnections() async {
-        await CodeClient.shared.resetRoutePreference()
+        await T3CodeBackend.shared.resetRoutePreference()
         async let chatTask: Void = store.checkHealth(force: true)
         async let usageTask: Void = dashboardStore.refresh()
         async let codeTask: Void = codeStore?.refreshAll() ?? ()
