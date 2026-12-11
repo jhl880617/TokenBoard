@@ -30,11 +30,15 @@ struct ClaudeReplicaRootView: View {
     @State private var settingsEntry: ClaudeSettingsRoute?
     @State private var dismissedLANNotice = false
     @State private var connectionStage = AppConnectionStage.unpaired
+    @State private var gatewayConfigured = ConnectionSettings.configured
+    @AppStorage("tokenboard.onboarding.chatSetupCompleted") private var chatSetupCompleted = false
+    @AppStorage("tokenboard.onboarding.inProgress") private var onboardingInProgress = false
 
     @State private var dockMenuTab: ClaudeDockTab?
     @State private var dockBarVisualHeight: CGFloat = 0
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
+    @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
 
 
     private let viewportSpace = "claudeSidebarViewport"
@@ -42,9 +46,21 @@ struct ClaudeReplicaRootView: View {
     var body: some View {
         @Bindable var store = store
 
-        viewport
-        // 搜索弹层有独立的键盘布局，下面的抽屉保持原来的位置。
-        .ignoresSafeArea(.keyboard, edges: store.isSidebarOpen ? .bottom : [])
+        Group {
+            if showsOnboarding {
+                TokenBoardOnboardingView(
+                    store: store,
+                    codeStore: codeStore,
+                    dashboardStore: dashboardStore,
+                    onGatewayConfigured: { gatewayConfigured = true },
+                    onFinished: { finishOnboarding() }
+                )
+            } else {
+                viewport
+                    // 侧栏打开时阻止键盘把主内容顶起，避免页面整体上移
+                    .ignoresSafeArea(.keyboard, edges: store.isSidebarOpen ? .bottom : [])
+            }
+        }
         .onChange(of: isTrackingDrag) { _, isTracking in
             // 触摸被系统中断时回到已确认的开合位置。
             if store.isSidebarOpen, !isTracking, dragProgress != nil {
@@ -68,6 +84,7 @@ struct ClaudeReplicaRootView: View {
         }
         .onAppear {
             store.bootstrap()
+            resolveOnboarding()
             #if DEBUG
             // 验收用：直接停在第 N% 的抽屉进度，检查跟手中途的布局与是否有重影。
             let args = ProcessInfo.processInfo.arguments
@@ -79,8 +96,45 @@ struct ClaudeReplicaRootView: View {
             if args.contains("--claude-project-editor") {
                 store.projectEditor = ClaudeProjectEditorRequest(project: nil)
             }
-            if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo") {
+            if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo")
+                || args.contains("--claude-code-live") {
                 store.mode = .code
+            }
+            if let idx = args.firstIndex(of: "--claude-code-open"), idx + 1 < args.count {
+                store.mode = .codeSession(args[idx + 1])
+            }
+            if let idx = args.firstIndex(of: "--debug-unpin"), idx + 1 < args.count {
+                let target = args[idx + 1]
+                Task {
+                    do {
+                        try await codeStore.organizeSession(id: target, action: "unpin")
+                        print("tokenboard.debug.unpin.ok")
+                    } catch {
+                        print("tokenboard.debug.unpin.fail \(error)")
+                    }
+                }
+            }
+            if let idx = args.firstIndex(of: "--debug-pin"), idx + 1 < args.count {
+                let target = args[idx + 1]
+                Task {
+                    do {
+                        try await codeStore.organizeSession(id: target, action: "pin")
+                        print("tokenboard.debug.pin.ok")
+                    } catch {
+                        print("tokenboard.debug.pin.fail \(error)")
+                    }
+                }
+            }
+            if args.contains("--debug-attach-test") {
+                Task { await T3CodeBackend.shared.debugAttachmentRoundTrip() }
+            }
+            if args.contains("--debug-auto-pair") {
+                Task {
+                    try? ConnectionSettings.importProvisionIfPresent()
+                    guard ConnectionSettings.configured else { return }
+                    gatewayConfigured = true
+                    NotificationCenter.default.post(name: .tokenboardGatewayPairingCompleted, object: nil)
+                }
             }
             if args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo"),
                let sid = CodeDemoFixtures.demoSessions.first?.id {
@@ -91,6 +145,9 @@ struct ClaudeReplicaRootView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             store.handleScenePhaseChange(phase)
             codeStore.handleScenePhaseChange(phase)
+            if phase == .active {
+                gatewayConfigured = ConnectionSettings.configured
+            }
         }
         .task {
             #if DEBUG
@@ -106,6 +163,7 @@ struct ClaudeReplicaRootView: View {
         .sheet(isPresented: $store.isSettingsPresented, onDismiss: {
             settingsEntry = nil
             connectionStage = .current
+            gatewayConfigured = ConnectionSettings.configured
             Task { await dashboardStore.load() }
         }) {
             ClaudeSettingsSheet(store: store, dashboardStore: dashboardStore, quotaReminders: quotaReminders,
@@ -168,6 +226,14 @@ struct ClaudeReplicaRootView: View {
         .onOpenURL { url in
             handleIncomingPairingURL(url)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .tokenboardGatewayPairingCompleted)) { _ in
+            gatewayConfigured = ConnectionSettings.configured
+            Task {
+                if await T3AutoPairing.pairFromGatewayIfNeeded() {
+                    codeStore.notifyConfigurationChanged()
+                }
+            }
+        }
         .alert("导入 Mac 配对信息", isPresented: $showPairingURLAlert) {
             Button("取消", role: .cancel) {
                 pendingPairingURL = nil
@@ -219,7 +285,49 @@ struct ClaudeReplicaRootView: View {
         store.isSettingsPresented = true
     }
 
+    private var showsOnboarding: Bool {
+        !gatewayConfigured || !chatSetupCompleted
+    }
+
+    private func resolveOnboarding() {
+        gatewayConfigured = ConnectionSettings.configured
+        guard !chatSetupCompleted else {
+            onboardingInProgress = false
+            return
+        }
+        if gatewayConfigured, !onboardingInProgress, hasExistingChatData {
+            chatSetupCompleted = true
+            onboardingInProgress = false
+            return
+        }
+        onboardingInProgress = true
+    }
+
+    private var hasExistingChatData: Bool {
+        if !store.sessions.isEmpty { return true }
+        if DirectChatSettings.isConfigured { return true }
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: DirectChatSettings.presetIDKey) != nil { return true }
+        if defaults.object(forKey: ChatGatewayModelSettings.modelKey) != nil { return true }
+        return false
+    }
+
+    private func finishOnboarding() {
+        chatSetupCompleted = true
+        onboardingInProgress = false
+        gatewayConfigured = ConnectionSettings.configured
+        connectionStage = .current
+        dismissedLANNotice = false
+        store.mode = .chat
+        Task {
+            async let health: Void = store.checkHealth(force: true)
+            async let dashboard: Void = dashboardStore.refresh()
+            _ = await (health, dashboard)
+        }
+    }
+
     private func handlePairingCompleted() {
+        gatewayConfigured = ConnectionSettings.configured
         connectionStage = .current
         dismissedLANNotice = false
         codeStore.notifyConfigurationChanged()
@@ -263,7 +371,7 @@ struct ClaudeReplicaRootView: View {
                 onDismissLANNotice: { dismissedLANNotice = true }
             )
         case .codeSession(let sid):
-            CodeSessionView(store: codeStore, sessionID: sid) {
+            CodeSessionView(store: codeStore, sessionID: sid, topInset: topInset) {
                 returnByButton(width: width)
             }
         case .usage:
@@ -304,7 +412,7 @@ struct ClaudeReplicaRootView: View {
 
     private var bottomDockBar: some View {
         HStack(spacing: 0) {
-            ForEach(ClaudeDockTab.allCases) { tab in
+            ForEach(ClaudeDockTab.ordered(raw: dockTabOrderRaw)) { tab in
                 let isSelected = store.mode.dockTab == tab
                 Button {
                     selectDockTab(tab)
@@ -349,13 +457,7 @@ struct ClaudeReplicaRootView: View {
     @ViewBuilder
     private func dockIcon(for tab: ClaudeDockTab, selected: Bool) -> some View {
         let color = selected ? ClaudePalette.ink : ClaudePalette.mutedInk.opacity(0.68)
-        let assetName: String = switch tab {
-        case .chat: "ClaudeDockChat"
-        case .projects: "ClaudeDockProjects"
-        case .usage: "ClaudeDockUsage"
-        case .code: "ClaudeDockCode"
-        }
-        Image(assetName)
+        Image(tab.dockAssetName)
             .renderingMode(.template)
             .resizable()
             .scaledToFit()

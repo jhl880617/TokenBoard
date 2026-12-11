@@ -222,10 +222,14 @@ final class ClaudeChatStore {
             raw = (healthStatus?.model?.isEmpty == false ? healthStatus?.model : nil) ?? configuredModel
             if raw.isEmpty { return "直连 API" }
         } else {
-            guard let hm = healthStatus?.model, !hm.isEmpty else {
+            let selected = ChatGatewayModelSettings.model
+            if !selected.isEmpty {
+                raw = selected
+            } else if let hm = healthStatus?.model, !hm.isEmpty {
+                raw = hm
+            } else {
                 return "默认模型"
             }
-            raw = hm
         }
         let tail = raw.split(separator: "/").last.map(String.init) ?? raw
         return tail

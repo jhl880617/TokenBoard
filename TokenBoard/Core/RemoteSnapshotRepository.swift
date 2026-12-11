@@ -32,6 +32,10 @@ enum ConnectionRouteMode: String, CaseIterable, Identifiable, Codable, Sendable 
     }
 }
 
+extension Notification.Name {
+    static let tokenboardGatewayPairingCompleted = Notification.Name("tokenboard.gatewayPairingCompleted")
+}
+
 struct ConnectionPairingPayload: Codable, Sendable {
     var version: Int?
     var deviceName: String?
@@ -360,6 +364,7 @@ enum ConnectionSettings {
         if let deviceName = payload.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceName.isEmpty {
             SharedStorage.preferences.set(deviceName, forKey: codeDeviceNameKey)
         }
+        NotificationCenter.default.post(name: .tokenboardGatewayPairingCompleted, object: nil)
         return payload
     }
 

@@ -20,20 +20,20 @@
 |---|---|---|
 | 连接 | 配对（一次性码 / 扫码）、多线路、线路自动发现、当前线路、增删改线路、权限范围、T3 Connect、设备审批、版本与更新 | 配对、线路管理（列表 / 正在使用 / 自动发现 / 增删改）、权限显示、失败原因与重连已有；**T3 Connect、设备审批、版本全缺** |
 | 线程 | 列表、读消息（分页、读全文片段）、新建、发消息（自动/排队/转向/重启）、等待、中断、改名/重新生成标题、搜索 | 列表、读、新建、发消息、中断、改名、搜索已有；**分页读全文、重新生成标题缺** |
-| 线程整理 | 置顶、稍后提醒、结算（settle）、归档、标未读 | 置顶、稍后提醒、结算、归档、标未读已有 |
+| 线程整理 | 置顶、稍后提醒、结算（settle）、归档、标未读 | 全部已有；归档走独立入口（`orchestration.getArchivedShellSnapshot`），与 T3 一致 |
 | 线程配置 | 供应商、模型、运行模式、参数 | 模型、运行模式、交互模式（先出计划）已有；**供应商切换、参数缺** |
 | 消息队列 | 列表、读、改、取消、排序、提前转为转向 | 列表、改、取消、排序、立即插话、开始发送已有（运行中长按发送键可排队） |
 | 提问 | 待回答问题：列表、读、回答 | 已有（多题、单选/多选、自己写、跳过） |
 | 上下文转移 | fork（复制成新线程）、merge_back（合并回另一线程）、状态查询 | 分叉成新会话、合并回原会话已有（会话菜单）；**状态查询缺** |
 | 审批 | 工具审批、权限请求 | 已有 |
-| 附件 | 申请上传地址、丢弃、作为新消息发送 | 上传、发送、发送前丢弃已有；**查看（图片预览 / 打开文件）缺** |
+| 附件 | 申请上传地址、丢弃、作为新消息发送 | 上传、发送、发送前丢弃、图片查看、非图片用系统 QuickLook 打开（`assets.createUrl` 换签名 URL 下载）已有；音频/视频内嵌播放缺 |
 | 差异 | 整会话 diff | 已有 |
 | 文件 | 浏览目录、读文件 | 浏览已有；**读文件缺** |
-| 项目 | 列表、读、创建、改、删除、克隆仓库 | 列表、创建、改名、删除已有（Code 页「项目」）；**克隆仓库缺** |
-| 环境 | 读本机身份与负载、读/改环境偏好（自定义指令等）、链接其他机器 | **缺** |
+| 项目 | 列表、读、创建、改、删除、克隆仓库 | 列表、创建、改名、删除已有（chips 长按或会话区菜单「管理项目」）；**克隆仓库缺** |
+| 环境 | 读本机身份与负载、读/改环境偏好（自定义指令等）、链接其他机器 | **缺**（本机只有一台，Code 页的环境筛选暂隐） |
 | 供应商与模型 | 供应商列表、模型清单、可用模型与运行模式 | **缺** |
 | 用量 | 汇总（按天/小时）、限额、模型费率、价格覆盖 | 汇总已有（进用量页）；**限额、费率、价格覆盖缺** |
-| 定时任务 | 创建、列表、删除、立即运行 | **缺** |
+| 定时任务 | 创建、列表、删除、立即运行 | 列表、启用/停用、立即运行、删除已有（Code 页菜单「定时任务」）；**新建与编辑仍要在桌面端** |
 | 工作流 / 子代理 | 启动子代理、查状态、取消、停止工作流 | **缺** |
 | PR | 关联/取消关联、列表、读状态、创建、改、回复、评审、合并、看 CI 日志、重跑 CI、评审导览、监听 PR | **不做**（见第六节） |
 | Issues | 列表、读、创建、评论、改状态、关联线程 | **不做**（见第六节） |
@@ -62,16 +62,63 @@
 
 ## 四、我们现在的实现（代码位置）
 
+### 4.1 Code 页的信息结构（对齐 T3，按对话组织）
+
+| 区域 | 现在怎样 |
+|---|---|
+| 顶部 | **只留搜索圆钮**（点开搜索浮层）；已删除「筛选会话」菜单 |
+| 未连接空状态 | 引导「在 Mac 终端运行 `tbcode link` → 扫码」，一次连好用量 / Chat / Code；命令可点按复制。T3 手动配对与局域网 / Tailscale / 隧道配置保留为兜底 |
+| 设备 | 一台 Mac；展开后**只列已安装的引擎**，每项只标「正常 / 未就绪」，与 T3 一致；已去掉线路胶囊与下拉箭头（线路管理在「网络与配对设置」） |
+| 项目入口 | **不再有上方「项目」入口行**；项目建 / 改名 / 删走 chips 长按「管理项目」或会话区「…」菜单 |
+| 项目筛选 | 横向 chips：「全部项目」+「无项目」（**固定第二个**）+ 各项目（带未归档会话数）；项目 chip 显示**真实项目图标**（T3 同步的 favicon / emoji / lucide / 字母图标）；已移除按 CLI 引擎筛选 |
+| 回到底部 | 往上翻后输入区上方出现向下圆钮，点了回到底部并恢复自动跟随 |
+| 工具调用 | 运行中一行一个工具（图标 + 动词 + 目标，失败红字），轮末折成「工作了 X 秒 · N 步」，点开看完整思考过程（对齐 T3 的 Worked for Xs） |
+| 会话行 | 第二行显示项目图标 + 项目名 + 分支 + 增删行数；无项目的会话显示「无项目」与虚线气泡图标 |
+| 行视觉 | **不做透明度变暗**（对齐 ChatGPT：已读 / 进行中 / 未读一样清晰）；行尾状态仍按优先级显示 |
+
+| 行尾状态 | 与 T3 的 `resolveThreadListStatus` 同优先级：待审批 / 待回答 / 待确认 / 准备中 / 运行中（走秒计时）/ 等待中 / 失败 / 限额 / 未读完成（绿勾），其余显示相对时间 |
+| 置顶顺序 | 置顶组按 T3 的 `pinOrderKey` 升序排（不是按更新时间），新置顶没有 key 的排最后 |
+| 分组状态点 | 组标题前状态点：红=失败/限额，黄=待审批/待回答，绿=未读，蓝=运行中 |
+| 失败原因 | 失败/限额的行，第二行直接显示 T3 的 `lastError` 原文 |
+
+| 列表分区 | 置顶 → 最近会话（平铺单列表）→ 稍后提醒（默认收起）→ 已结算（默认收起）；不再按项目分组 |
+| 未读判定 | 没有 `lastVisitedAt` 视为已读（与 T3 一致，避免从未打开的线程全亮未读） |
+
+| 会话列表 | 只列主线程：子代理线程（`lineage.parentThreadId` 非空）不单列，归档的不列；「全部项目」平铺按最新活动排序，选中某项目（含「无项目」）只看该项目；归档在「…」菜单的「已归档」 |
+| 会话区菜单（…） | 已归档、定时任务、管理项目、扫码配对 T3、输入配对码、刷新主机与会话、网络与配对设置 |
+| 环境筛选 | **暂隐**（本机只有一台环境，T3 自己也有这个筛选，等接第二台机器再加） |
+
+**单点连接**：扫一次 `tbcode link` 的网关二维码即可同时连上 T3（前提是 T3 已安装并运行）。App 通过已认证的网关接口 `GET /api/v1/t3/pairing` 现取一枚 T3 配对码，线路一次带回：Mac 主机名 `.local`、局域网 IP、T3 隧道（Cloudflare 配置中指向 3773 的域名，或 `tbcode config --t3-tunnel-url` 指定）、Tailscale 在线时再加；配对码只在扫码当下生成，静态二维码不会过期。T3 未安装/未运行时只连网关，Code 页仍可手动配对。实现：`backend/t3_pairing.py`、`T3AutoPairing.swift`。
+
+**项目图标同步**：T3 的项目行带有 `projectIcon`（lucide / emoji / monogram）和 `faviconPath`。App 用 `assets.createUrl` 的 `project-favicon` 资源换签名地址下载真实图标，经离屏 WKWebView + canvas 转成图片缓存；没有 favicon 时按 T3 的调色板与字母算法画 monogram，「无项目」用虚线气泡图标。缓存按项目 id + 图标字段做 key，切换筛选不重复下载。入口在 `CodeProjectIcon.swift`。
+
+### 4.2 对话页的显示规则（对齐 T3 官方 iOS 端）
+
+| 规则 | 说明 |
+|---|---|
+| 气泡只来自 turn item | 和 T3 的 `threadFeed.ts` 一致：对话流只用 turn item；item 为空才回退 projection 的 messages。同 run 同文本的用户消息合并成一条，修掉「发一条出两个气泡」 |
+| 顶栏是浮层 | 页面容器忽略顶部安全区，顶栏用不透明底色盖住状态栏，正文从顶栏下方开始，不再被压住 |
+| 底部渐隐 | 输入区背景由画布色渐隐到透明，正文不压在输入框上 |
+| 附件「查看」 | 图片先拉字节显示缩略图，点开看大图；非图片点开用系统 QuickLook 预览（`assets.createUrl` 换签名 URL） |
+| 通知 | 服务端没有推送通道，**不做**（后台轮询会被系统挂起） |
+
 | 功能 | 位置 |
 |---|---|
 | 配对、令牌、线路存取、权限 | `TokenBoard/Features/Code/T3Settings.swift`、`T3PairingViews.swift` |
+| 扫码后自动配对 T3 | `T3AutoPairing.swift`、`backend/t3_pairing.py`（线路发现 + 现取配对码） |
 | 连接与线路自动保存（优先主机名）、线路状态与失败原因 | `TokenBoard/Features/Code/T3CodeBackend.swift` |
 | 协议客户端 | `TokenBoard/Features/Code/T3Client.swift` |
 | 会话列表 / 新建 / 消息 / 工具卡 / 审批 / 提问 / 差异 / 搜索 / 整理 / 线程配置 / 消息队列 | `CodeStore.swift`、`CodeSessionView.swift`、`CodeApprovalCardView.swift`、`CodeQuestionCardView.swift`、`CodeDiffSheet.swift`、`CodeNewSessionSheet.swift`、`CodeToolCardView.swift`、`ClaudeCodeModeView.swift` |
-| 项目 | `CodeProjectsSheet.swift` |
+| 项目 | `CodeProjectsSheet.swift`（列表 / 新建 / 改名 / 删除）；`CodeProjectIcon.swift`（真实图标同步与缓存） |
+| 已归档 / 定时任务 | `CodeArchivedSheet.swift`、`CodeScheduledTasksSheet.swift` |
 | 用量 | `T3UsageStore.swift` → 用量页 |
+| 标签栏顺序 | `ClaudeChatModels.swift`（`ClaudeDockTab`）、`ClaudeSettingsSheet.swift`、`ClaudeReplicaRootView.swift` |
 
-现在调用的 T3 接口：`orchestration.subscribeShell`、`orchestration.subscribeThread`、`orchestration.launchThread`、`orchestration.searchThreads`、`orchestration.dispatchCommand`（发消息 / 中断 / 停止 / 改标题 / 归档 / 取消归档 / 删除 / 置顶 / 取消置顶 / 稍后提醒 / 取消提醒 / 结算 / 取消结算 / 标未读 / 已读 / 运行模式 / 交互模式 / 回答提问 / 跳过提问 / 队列改·取消·排序·插话·开始 / 分叉 / 合并回）、`orchestration.getFullThreadDiff`、`projects.mutate`（建项目）、`filesystem.browse`、`attachments.createUploadUrl`、`server.getUsageSummary`、`subscribeServerConfig`。
+现在调用的 T3 接口：`orchestration.subscribeShell`、`orchestration.subscribeThread`、`orchestration.launchThread`、`orchestration.searchThreads`、`orchestration.dispatchCommand`（发消息 / 中断 / 停止 / 改标题 / 归档 / 取消归档 / 删除 / 置顶 / 取消置顶 / 稍后提醒 / 取消提醒 / 结算 / 取消结算 / 标未读 / 已读 / 运行模式 / 交互模式 / 回答提问 / 跳过提问 / 队列改·取消·排序·插话·开始 / 分叉 / 合并回）、`orchestration.getFullThreadDiff`、`projects.mutate`（建项目）、`filesystem.browse`、`attachments.createUploadUrl`、`assets.createUrl`（附件与项目图标）、`server.getUsageSummary`、`subscribeServerConfig`。
+
+### 4.3 标签栏顺序（设置）
+
+设置 → 标签栏顺序：消息 / 项目 / 用量 / Code 四项可用上下箭头调整，立即生效并持久化（`@AppStorage("claudeDockTabOrder")`）；以后新增的 tab 自动接在末尾。
 
 ## 五、优先级（对话优先）
 
@@ -90,7 +137,7 @@
 8. 消息队列：查看、改、取消、排序、立即插话、开始发送 ✅
 9. 上下文转移：fork ✅、合并回原会话 ✅（状态查询未做）
 10. 项目：列表 ✅、改名 ✅、删除 ✅、新建 ✅（克隆仓库缺，需求偏程序员）
-11. 附件与图片：发送 ✅、丢弃 ✅、查看缺（服务端只有上传/丢弃接口，没有读取接口）
+11. 附件与图片：发送 ✅、丢弃 ✅、查看 ✅（图片缩略图/大图，非图片 QuickLook；`assets.createUrl` 换签名 URL）
 12. 通知：缺（没有推送通道；后台轮询会被系统挂起，不做假通知）
 
 ### P2 进阶能力

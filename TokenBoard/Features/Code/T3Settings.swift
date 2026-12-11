@@ -45,6 +45,7 @@ enum T3Settings {
     private static let account = "access-token"
     private static let baseURLKey = "t3.baseURL"
     private static let routesKey = "t3.routes"
+    private static let pairedRoutesKey = "t3.pairedRoutes"
     private static let manualRoutesKey = "t3.manualRoutes"
     private static let removedRoutesKey = "t3.removedRoutes"
     private static let scopesKey = "t3.scopes"
@@ -68,6 +69,10 @@ enum T3Settings {
         (SharedStorage.preferences.array(forKey: routesKey) as? [String] ?? []).compactMap(clean)
     }
 
+    private static var pairedRouteTexts: [String] {
+        (SharedStorage.preferences.array(forKey: pairedRoutesKey) as? [String] ?? []).compactMap(clean)
+    }
+
     static var manualRouteTexts: [String] {
         (SharedStorage.preferences.array(forKey: manualRoutesKey) as? [String] ?? []).compactMap(clean)
     }
@@ -81,7 +86,7 @@ enum T3Settings {
         SharedStorage.preferences.stringArray(forKey: scopesKey) ?? []
     }
 
-    /// 全部线路，按尝试顺序：自动发现 → 手动添加 → 配对地址。
+    /// 全部线路，按尝试顺序：配对带来 → 自动发现 → 手动添加 → 配对地址。
     static var routes: [T3Route] {
         var seen = Set<String>()
         let removed = Set(removedRouteTexts)
@@ -92,6 +97,7 @@ enum T3Settings {
             if origin != .paired, removed.contains(url) { return }
             result.append(T3Route(url: url, origin: origin))
         }
+        for url in pairedRouteTexts { append(url, .discovered) }
         for url in routeTexts { append(url, .discovered) }
         for url in manualRouteTexts { append(url, .manual) }
         append(baseURLText, .paired)
@@ -116,23 +122,28 @@ enum T3Settings {
         return value.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    static func pair(baseURL raw: String, code rawCode: String) async throws {
+    static func pair(
+        baseURL raw: String,
+        code rawCode: String,
+        routes: [String] = [],
+        session: URLSession = .shared
+    ) async throws {
         let baseURL = try normalizedURL(raw)
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { throw T3SettingsError.invalidCode }
         guard let url = URL(string: baseURL) else { throw T3SettingsError.invalidURL }
 
-        let descriptor = try await T3Client.fetchDescriptor(baseURL: url)
+        let descriptor = try await T3Client.fetchDescriptor(baseURL: url, session: session)
         guard descriptor.orchestrationProtocolVersion == T3Client.protocolVersion else {
             throw T3ClientError.unsupportedProtocol(descriptor.orchestrationProtocolVersion)
         }
-        let result = try await T3Client.exchangePairingCode(baseURL: url, code: code)
+        let result = try await T3Client.exchangePairingCode(baseURL: url, code: code, session: session)
         try save(
             baseURL: baseURL,
             token: result.token,
             label: descriptor.label ?? "",
             environmentId: descriptor.environmentId,
-            routes: []
+            routes: routes
         )
         saveScopes(result.scopes)
     }
@@ -151,7 +162,9 @@ enum T3Settings {
         SharedStorage.preferences.set(value, forKey: baseURLKey)
         SharedStorage.preferences.set(label, forKey: labelKey)
         SharedStorage.preferences.set(environmentId, forKey: environmentKey)
-        SharedStorage.preferences.set(routes.compactMap(clean), forKey: routesKey)
+        // 配对带来的线路单独存：T3 连上后会重写自动发现线路，但不会冲掉隧道。
+        SharedStorage.preferences.set(routes.compactMap(clean), forKey: pairedRoutesKey)
+        SharedStorage.preferences.removeObject(forKey: routesKey)
         // 新配对不继承旧的「已删除线路」，否则新地址可能一连上就被自己屏蔽。
         SharedStorage.preferences.removeObject(forKey: removedRoutesKey)
     }
@@ -206,7 +219,7 @@ enum T3Settings {
         ]
         SecItemDelete(query as CFDictionary)
         for key in [
-            baseURLKey, routesKey, manualRoutesKey, removedRoutesKey, scopesKey,
+            baseURLKey, routesKey, pairedRoutesKey, manualRoutesKey, removedRoutesKey, scopesKey,
             labelKey, environmentKey, simulatorTokenKey,
         ] {
             SharedStorage.preferences.removeObject(forKey: key)
@@ -224,7 +237,7 @@ enum T3Settings {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(item as CFDictionary, &result)
         #if DEBUG && targetEnvironment(simulator)
-        if status == errSecMissingEntitlement,
+        if status == errSecMissingEntitlement || status == errSecItemNotFound,
            let value = SharedStorage.preferences.string(forKey: simulatorTokenKey), !value.isEmpty {
             return value
         }

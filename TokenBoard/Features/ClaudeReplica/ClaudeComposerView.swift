@@ -39,6 +39,8 @@ struct ClaudeComposerView: View {
     private var canSend: Bool { allowsSending && (hasText || hasAttachments) }
     private var showsStop: Bool { isStreaming && (!allowsSteering || !canSend) }
     private var canSendOrStop: Bool { canSend || showsStop }
+    /// 运行中还能发送时是「插话」，图标换成折返箭头，和 T3 一样。
+    private var steering: Bool { isStreaming && !showsStop && canSend }
 
     var body: some View {
         // 焦点切换时保留输入框和按钮实例，让它们随同一个玻璃表面移动。
@@ -224,15 +226,16 @@ struct ClaudeComposerView: View {
 
     private func sendBadge(stopping: Bool) -> some View {
         ZStack {
-            Circle().fill(stopping ? ClaudePalette.composerPlusFill :
+            // T3 停止态是危险色红底白方块；运行中可发送时用「插话」箭头。
+            Circle().fill(stopping ? ClaudePalette.destructive :
                 canSend ? BoardTheme.accent : ClaudePalette.disabledSendFill)
             if stopping {
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(ClaudePalette.ink)
+                    .fill(Color.white)
                     .frame(width: 11, height: 11)
             } else {
                 Color.white
-                    .mask(ClaudeGlyph.up.sized(20))
+                    .mask(steering ? AnyView(Image(systemName: "arrow.turn.left.up").font(.system(size: 16, weight: .semibold))) : AnyView(ClaudeGlyph.up.sized(20)))
                     .frame(width: 20, height: 20)
             }
         }

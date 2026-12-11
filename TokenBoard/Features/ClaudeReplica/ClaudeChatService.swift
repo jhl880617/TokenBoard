@@ -38,6 +38,19 @@ struct ClaudeHealthStatus: Sendable {
     let titleUpdates: Bool
 }
 
+struct ClaudeGatewayModel: Decodable, Identifiable, Hashable, Sendable {
+    let provider: String
+    let model: String
+    let contextWindow: Int?
+
+    var id: String { "\(provider)/\(model)" }
+}
+
+struct ClaudeGatewayModelCatalog: Sendable {
+    let models: [ClaudeGatewayModel]
+    let current: String?
+}
+
 enum ClaudeSSEEvent: Sendable {
     case session(sessionId: String, title: String, incognito: Bool, userMessageId: String?, copiedMessageIds: [String: String]?)
     case thinking(String)
@@ -89,6 +102,7 @@ enum ClaudeChatClient {
         let editingMessageId: String?
         let retryMessageId: String?
         let purpose: String?
+        let model: String?
         let thinking: String?
         let webSearch: Bool?
         let toolAccessMode: String?
@@ -99,6 +113,11 @@ enum ClaudeChatClient {
         let ok: Bool
         let model: String?
         let titleUpdates: Bool?
+    }
+
+    private struct ModelsResponse: Decodable {
+        let models: [ClaudeGatewayModel]?
+        let current: String?
     }
 
     private struct SessionsResponse: Decodable {
@@ -126,6 +145,11 @@ enum ClaudeChatClient {
         let details: ClaudeChatDetails?
         let session: ClaudeChatSession?
         let messages: [ClaudeChatMessage]?
+    }
+
+    private static var selectedGatewayModel: String? {
+        let value = ChatGatewayModelSettings.model
+        return value.isEmpty ? nil : value
     }
 
     static var isConfigured: Bool {
@@ -173,6 +197,12 @@ enum ClaudeChatClient {
         } catch {
             return .failure(error)
         }
+    }
+
+    static func gatewayModels() async throws -> ClaudeGatewayModelCatalog {
+        let (data, _) = try await get("api/v1/chat/models", timeout: 15)
+        let decoded = try JSONDecoder().decode(ModelsResponse.self, from: data)
+        return ClaudeGatewayModelCatalog(models: decoded.models ?? [], current: decoded.current)
     }
 
     private static func isRouteFailure(_ error: Error) -> Bool {
@@ -349,6 +379,7 @@ enum ClaudeChatClient {
             editingMessageId: editingMessageId,
             retryMessageId: retryMessageId,
             purpose: purpose,
+            model: selectedGatewayModel,
             thinking: thinking,
             webSearch: webSearch,
             toolAccessMode: toolAccessMode,
@@ -541,6 +572,7 @@ enum ClaudeChatClient {
                         editingMessageId: editingMessageId,
                         retryMessageId: retryMessageId,
                         purpose: purpose,
+                        model: selectedGatewayModel,
                         thinking: thinking,
                         webSearch: webSearch,
                         toolAccessMode: toolAccessMode,

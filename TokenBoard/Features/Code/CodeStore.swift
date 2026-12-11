@@ -12,6 +12,8 @@ final class CodeStore {
 
     var sessions: [CodeSessionSummary] = []
     var projects: [CodeProject] = []
+    var scheduledTasks: [CodeScheduledTask] = []
+    var archivedSessions: [CodeSessionSummary] = []
     var activeSession: CodeSessionSummary?
     var timeline: [CodeTimelineItem] = []
     var pendingApprovals: [CodeApprovalRequest] = []
@@ -62,6 +64,7 @@ final class CodeStore {
     @ObservationIgnored private var cachedTimelines: [String: [CodeTimelineItem]] = [:]
     @ObservationIgnored private var workspaceLoadGeneration = 0
     @ObservationIgnored private var defaultWorkspaces: (fetchTime: Date, value: CodeWorkspacesResponse)?
+    @ObservationIgnored private var attachmentCache: [String: Data] = [:]
 
     init() {
         #if DEBUG
@@ -73,6 +76,10 @@ final class CodeStore {
             hostStatus = CodeDemoFixtures.demoHostStatus
             activeRouteLabel = "Tailscale"
             sessions = CodeDemoFixtures.demoSessions
+            projects = CodeDemoFixtures.demoProjects
+            for index in sessions.indices {
+                sessions[index].projectId = projects.first { $0.title == sessions[index].projectName }?.id
+            }
             if args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo") {
                 activeSession = CodeDemoFixtures.demoSessions.first
                 timeline = CodeDemoFixtures.demoTimeline
@@ -708,6 +715,51 @@ final class CodeStore {
         }
     }
 
+    func loadArchivedSessions() async {
+        do {
+            archivedSessions = try await T3CodeBackend.shared.archivedSessions()
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    // MARK: - 定时任务
+
+    func loadScheduledTasks() async {
+        do {
+            scheduledTasks = try await T3CodeBackend.shared.scheduledTasks()
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func setScheduledTask(_ task: CodeScheduledTask, enabled: Bool) async {
+        do {
+            try await T3CodeBackend.shared.setScheduledTask(id: task.id, enabled: enabled)
+            await loadScheduledTasks()
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func deleteScheduledTask(_ task: CodeScheduledTask) async {
+        do {
+            try await T3CodeBackend.shared.deleteScheduledTask(id: task.id)
+            scheduledTasks.removeAll { $0.id == task.id }
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func runScheduledTaskNow(_ task: CodeScheduledTask) async {
+        do {
+            try await T3CodeBackend.shared.runScheduledTaskNow(id: task.id)
+            await loadScheduledTasks()
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
     // MARK: - 项目
 
     @discardableResult
@@ -755,6 +807,28 @@ final class CodeStore {
         } catch {
             sessionError = error.localizedDescription
             return false
+        }
+    }
+
+    /// 附件字节（图片预览用），同一个附件只下一回。
+    func attachmentData(id: String) async -> Data? {
+        if let cached = attachmentCache[id] { return cached }
+        guard let data = try? await T3CodeBackend.shared.attachmentData(attachmentId: id) else { return nil }
+        attachmentCache[id] = data
+        return data
+    }
+
+    /// 非图片附件：下到临时目录后交给系统预览。
+    func attachmentFileURL(id: String, name: String) async -> URL? {
+        guard let data = await attachmentData(id: id) else { return nil }
+        let safe = name.replacingOccurrences(of: "/", with: "_")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(safe)
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            sessionError = error.localizedDescription
+            return nil
         }
     }
 
@@ -1103,7 +1177,10 @@ final class CodeStore {
             }
         case "timeline_item":
             guard let item = payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
-            if let idx = timeline.lastIndex(where: { $0.id == item.id }) {
+            let duplicate = item.role == "user" && item.runId != nil
+                ? timeline.lastIndex { $0.role == "user" && $0.runId == item.runId && $0.text == item.text }
+                : nil
+            if let idx = duplicate ?? timeline.lastIndex(where: { $0.id == item.id }) {
                 timeline[idx] = item
             } else {
                 timeline.append(item)

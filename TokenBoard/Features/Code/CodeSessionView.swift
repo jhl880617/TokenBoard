@@ -1,5 +1,6 @@
 import AVFoundation
 import PhotosUI
+import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -8,6 +9,8 @@ struct CodeSessionView: View {
     @Bindable var store: CodeStore
     let sessionID: String
     let goBack: () -> Void
+    /// 页面容器忽略了顶部安全区（与聊天页一致），内容要自己让出状态栏与顶栏。
+    var topInset: CGFloat = 0
 
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
     @FocusState private var isComposerFocused: Bool
@@ -38,9 +41,12 @@ struct CodeSessionView: View {
     }
     @State private var userScrolledUp = false
     @State private var isNearBottom = true
+    @State private var scrollProxy: ScrollViewProxy?
     @State private var isSending = false
     @State private var isUpdatingConfig = false
     @State private var showsQueuedEditAlert = false
+    @State private var previewImage: UIImage?
+    @State private var previewFileURL: URL?
     @State private var queuedEditRun: CodeQueuedRun?
     @State private var queuedEditDraft = ""
     @State private var showsCamera = false
@@ -72,14 +78,25 @@ struct CodeSessionView: View {
         }.prefix(8))
     }
 
-    var body: some View {
+    /// 验收用：从顶部开始看，方便检查用户消息气泡是否重复。
+    private var debugScrollToTop: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--code-scroll-top")
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder
+    private var chatCanvas: some View {
         let groups = timelineGroups
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if let session {
-                        sessionMetaBanner(session)
-                    }
+                    // 页面容器忽略顶部安全区，顶栏是浮层，这里让出状态栏与顶栏的高度。
+                    Color.clear.frame(height: topInset + 58)
+                    // 顶栏浮层下留一点呼吸，避免正文贴着标题。
+                    Color.clear.frame(height: 10)
 
                     if let err = store.sessionError {
                         Text(err)
@@ -105,21 +122,7 @@ struct CodeSessionView: View {
                     } else if store.timeline.isEmpty {
                         emptyConversationHint.transition(.opacity)
                     } else {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(groups) { group in
-                                if group.isResponse {
-                                    responseGroup(group, running: session?.running == true && groups.last?.id == group.id)
-                                } else if let item = group.items.first {
-                                    timelineRow(item)
-                                }
-                            }
-                            if session?.running == true && groups.last?.isResponse != true {
-                                ClaudeActivityRow(title: "正在处理…", isRunning: true) {
-                                    activityID = groups.last?.id ?? sessionID
-                                }
-                            }
-                        }
-                        .transition(.opacity)
+                        conversationList(groups)
                     }
 
                     Color.clear
@@ -131,7 +134,8 @@ struct CodeSessionView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 16)
             }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(debugScrollToTop ? .top : .bottom, for: .initialOffset)
+            .onAppear { scrollProxy = proxy }
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY <= 40
@@ -144,21 +148,34 @@ struct CodeSessionView: View {
                 if phase == .idle && isNearBottom { userScrolledUp = false }
             }
             .onChange(of: store.timeline.count) { _, _ in
-                if autoScrollEnabled && !userScrolledUp {
+                if autoScrollEnabled && !userScrolledUp && !debugScrollToTop {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("code-bottom-anchor", anchor: .bottom)
                     }
                 }
             }
             .onChange(of: store.timeline.last?.text) { _, _ in
-                if autoScrollEnabled && !userScrolledUp {
+                if autoScrollEnabled && !userScrolledUp && !debugScrollToTop {
                     proxy.scrollTo("code-bottom-anchor", anchor: .bottom)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                // 键盘上提后内容区域变短，靠底部时把最新内容和输入框一起顶上来。
+                guard autoScrollEnabled, !userScrolledUp else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("code-bottom-anchor", anchor: .bottom)
+                    }
                 }
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
-        .safeAreaInset(edge: .top, spacing: 0) {
-            topHeaderBar
+        .overlay(alignment: .top) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: topInset)
+                topHeaderBar
+            }
+            .background(ClaudePalette.canvas)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomOverlay
@@ -173,12 +190,21 @@ struct CodeSessionView: View {
             }
             #endif
         }
+    }
+
+    var body: some View {
+        chatWithPreviews
+    }
+
+    /// 半屏/全屏 sheet 与导入器。
+    private var chatWithSheets: some View {
+        chatCanvas
         .sheet(isPresented: Binding(
             get: { activityID != nil },
             set: { if !$0 { activityID = nil } }
         )) {
             ClaudeActivitySheet(title: "思考过程") {
-                if let group = activeActivity(in: groups) {
+                if let group = activeActivity(in: timelineGroups) {
                     ForEach(group.items) { item in
                         if !item.thinking.isEmpty {
                             ClaudeMarkdownView(text: item.thinking)
@@ -246,6 +272,11 @@ struct CodeSessionView: View {
             case .failure(let error): attachmentError = error.localizedDescription
             }
         }
+    }
+
+    /// 提示与预览层。
+    private var chatWithPreviews: some View {
+        chatWithSheets
         .alert("附件", isPresented: Binding(
             get: { attachmentError != nil },
             set: { if !$0 { attachmentError = nil } }
@@ -283,6 +314,21 @@ struct CodeSessionView: View {
                 queuedEditRun = nil
             }
         }
+        .quickLookPreview($previewFileURL)
+        .fullScreenCover(isPresented: Binding(
+            get: { previewImage != nil },
+            set: { if !$0 { previewImage = nil } }
+        )) {
+            if let image = previewImage {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .onTapGesture { previewImage = nil }
+                }
+            }
+        }
     }
 
     private var topHeaderBar: some View {
@@ -299,12 +345,10 @@ struct CodeSessionView: View {
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                     HStack(spacing: 5) {
-                        Text(session?.engineDisplayName ?? "T3")
+                        // 与 T3 一致：副标题是「项目 · 分支」，模型放进模型菜单。
+                        Text(session?.projectName ?? session?.engineDisplayName ?? "T3")
                         if let branch = session?.gitBranch, !branch.isEmpty {
                             Text("· \(branch)")
-                        }
-                        if let model = session?.shortModelLabel {
-                            Text("· \(model)")
                         }
                     }
                     .font(BoardFont.mono(10.5))
@@ -347,14 +391,7 @@ struct CodeSessionView: View {
                 .foregroundStyle(ClaudePalette.iconInk)
             }
         )
-        .background(
-            LinearGradient(
-                colors: [ClaudePalette.canvas, ClaudePalette.canvas.opacity(0.92), ClaudePalette.canvas.opacity(0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
+
     }
 
     @ViewBuilder
@@ -484,35 +521,6 @@ struct CodeSessionView: View {
         }
     }
 
-    private func sessionMetaBanner(_ session: CodeSessionSummary) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(session.running ? BoardTheme.accent : ClaudePalette.statusGreen)
-                .frame(width: 7, height: 7)
-            Text(syncStatusText(session))
-                .font(BoardFont.sans(12, weight: .medium))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-            Spacer(minLength: 8)
-            if let used = session.contextTokens, let total = session.contextWindow, used >= 0, total > 0 {
-                let percent = Double(used) / Double(total)
-                Text("上下文 \(percent.formatted(.percent.precision(.fractionLength(0))))")
-                    .font(BoardFont.mono(11))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .accessibilityValue("\(used.formatted()) / \(total.formatted()) tokens")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(ClaudePalette.composerPlusFill.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func syncStatusText(_ session: CodeSessionSummary) -> String {
-        if session.running {
-            return "运行中 · 与 Mac 上的 T3 实时同步"
-        }
-        return "待命中 · \(store.activeRouteLabel)"
-    }
-
     private var emptyConversationHint: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("\(session?.engineDisplayName ?? "Code") 会话已就绪")
@@ -530,6 +538,51 @@ struct CodeSessionView: View {
 
     // MARK: - Timeline Items
 
+
+    @ViewBuilder
+    private func userAttachments(_ item: CodeTimelineItem) -> some View {
+        if let attachments = item.attachments {
+            ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
+                if attachment.kind == "image", attachment.id != nil {
+                    CodeAttachmentThumbnail(store: store, attachment: attachment) { image in
+                        previewImage = image
+                    }
+                } else {
+                    Button {
+                        guard let id = attachment.id else { return }
+                        Task { previewFileURL = await store.attachmentFileURL(id: id, name: attachment.name) }
+                    } label: {
+                        Label(attachment.name, systemImage: "paperclip")
+                            .font(BoardFont.sans(12))
+                            .lineLimit(1)
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(attachment.id == nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conversationList(_ groups: [TimelineGroup]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                if group.isResponse {
+                    responseGroup(group, running: session?.running == true && groups.last?.id == group.id)
+                } else if let item = group.items.first {
+                    timelineRow(item)
+                }
+            }
+            if session?.running == true, groups.last?.isResponse != true {
+                ClaudeActivityRow(title: "正在处理…", isRunning: true) {
+                    activityID = groups.last?.id ?? sessionID
+                }
+            }
+        }
+        .transition(.opacity)
+    }
+
     @ViewBuilder
     private func timelineRow(_ item: CodeTimelineItem) -> some View {
         switch item.role {
@@ -541,14 +594,7 @@ struct CodeSessionView: View {
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .padding(.trailing, 4)
                 }
-                if let attachments = item.attachments {
-                    ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
-                        Label(attachment.name, systemImage: attachment.kind == "image" ? "photo" : "paperclip")
-                            .font(BoardFont.sans(12))
-                            .lineLimit(1)
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                    }
-                }
+                userAttachments(item)
                 if !item.text.isEmpty {
                     HStack {
                         Spacer(minLength: 42)
@@ -598,15 +644,23 @@ struct CodeSessionView: View {
         let duration = group.items.last(where: { ($0.durationMs ?? 0) > 0 && $0.role == "assistant" })?.durationMs
         let elapsed = duration.flatMap { $0.isFinite ? ($0 / 1000).formatted(.number.precision(.fractionLength(0...1))) : nil }
         return VStack(alignment: .leading, spacing: 8) {
-            if showsActivity {
+            if running {
+                // 运行中把每个工具按 T3 的样子一行一个摊开；结束后再折成一条。
+                ForEach(tools) { tool in
+                    toolRow(tool)
+                }
+                if tools.isEmpty, group.items.contains(where: { !$0.thinking.isEmpty || $0.role == "assistant" }) {
+                    ClaudeActivityRow(title: "思考中…", isRunning: true) { activityID = group.id }
+                }
+            } else if showsActivity {
                 ClaudeActivityRow(
                     title: activityTitle(
                         tools: tools,
                         isThinking: group.items.last.map { $0.role == "assistant" && $0.text.isEmpty && !$0.thinking.isEmpty } ?? false,
-                        running: running,
+                        running: false,
                         elapsed: elapsed
                     ),
-                    isRunning: running
+                    isRunning: false
                 ) { activityID = group.id }
             } else if let elapsed {
                 Text("耗时 \(elapsed) 秒")
@@ -619,6 +673,58 @@ struct CodeSessionView: View {
                 }
             }
         }
+    }
+
+    /// 单个工具的一行式展示，文案与 T3 的 work log 行一致：动词 + 目标。
+    private func toolRow(_ tool: CodeToolCall) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: toolIcon(tool.kind))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(tool.isError ? ClaudePalette.destructive : ClaudePalette.placeholderInk)
+                .frame(width: 18, alignment: .center)
+            Text(toolLine(tool))
+                .font(BoardFont.sans(12.5))
+                .foregroundStyle(tool.isError ? ClaudePalette.destructive : ClaudePalette.secondaryInk)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if tool.status == "running" {
+                ProgressView().controlSize(.mini)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func toolIcon(_ kind: String) -> String {
+        switch kind {
+        case "read": return "doc.text"
+        case "edit": return "pencil.line"
+        case "write": return "square.and.pencil"
+        case "bash": return "terminal"
+        case "search": return "magnifyingglass"
+        case "mcp": return "puzzlepiece.extension"
+        default: return "gearshape"
+        }
+    }
+
+    private func toolLine(_ tool: CodeToolCall) -> String {
+        let verb: String
+        switch tool.kind {
+        case "read": verb = "读取"
+        case "edit": verb = "修改"
+        case "write": verb = "写入"
+        case "bash": verb = "运行"
+        case "search": verb = "检索"
+        case "mcp": verb = "调用"
+        default: verb = tool.name.isEmpty ? "执行" : tool.name
+        }
+        let raw = (tool.diff?.path ?? tool.summary).components(separatedBy: .newlines).first ?? ""
+        var target = raw.trimmingCharacters(in: .whitespaces)
+        if ["read", "edit", "write"].contains(tool.kind) {
+            target = target.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? target
+        }
+        if target.isEmpty || target == tool.name { return verb }
+        return verb + " " + String(target.prefix(48))
     }
 
     private func activityTitle(tools: [CodeToolCall], isThinking: Bool, running: Bool, elapsed: String?) -> String {
@@ -649,16 +755,37 @@ struct CodeSessionView: View {
             return isThinking ? "思考过程 · 思考中…" : "正在处理…"
         }
 
-        var parts = ["思考过程"]
-        if !tools.isEmpty { parts.append("\(tools.count) 个步骤") }
-        if let elapsed { parts.append("\(elapsed) 秒") }
-        return parts.joined(separator: " · ")
+        if let elapsed { return "工作了 \(elapsed) 秒\(tools.isEmpty ? "" : " · \(tools.count) 步")" }
+        return tools.isEmpty ? "思考过程" : "\(tools.count) 个步骤"
     }
 
     // MARK: - Bottom Approval + Slash Commands + Composer
 
     private var bottomOverlay: some View {
         VStack(spacing: 8) {
+            if !isNearBottom, let proxy = scrollProxy {
+                HStack {
+                    Spacer()
+                    Button {
+                        ClaudeHaptics.impact()
+                        userScrolledUp = false
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            proxy.scrollTo("code-bottom-anchor", anchor: .bottom)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .frame(width: 32, height: 32)
+                            .background(ClaudePalette.surface, in: Circle())
+                            .overlay(Circle().stroke(ClaudePalette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回到底部")
+                }
+                .padding(.horizontal, 16)
+                .transition(.opacity)
+            }
             if let req = store.pendingApprovals.first(where: { $0.sessionId == sessionID }) {
                 let supportsTextReply = session?.readOnly != true
                 if let questions = req.questions, !questions.isEmpty {
@@ -720,6 +847,14 @@ struct CodeSessionView: View {
                 composerBar
             }
         }
+        .background(
+            LinearGradient(
+                colors: [ClaudePalette.canvas, ClaudePalette.canvas.opacity(0)],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .ignoresSafeArea(edges: .bottom)
+        )
     }
 
     private var queuedRunsBar: some View {
@@ -850,8 +985,6 @@ struct CodeSessionView: View {
                 forceExpanded: !pendingAttachments.isEmpty,
                 modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "默认模型",
                 thinkingLabel: thinkingLevel.title,
-                contextTokens: session?.contextTokens,
-                contextWindow: session?.contextWindow,
                 isFocused: $isComposerFocused,
                 onSelectThinking: {
                     guard canSubmit, !isRunning else { return }

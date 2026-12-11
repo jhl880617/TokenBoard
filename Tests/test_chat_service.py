@@ -381,7 +381,7 @@ class ChatHTTPEndpointTests(unittest.TestCase):
                 self.assertEqual(details[-1]["searchQueries"], ["文档"])
                 self.assertEqual(self.store.get_session(sid)["messages"][-1]["details"], details[-1])
 
-                self.assertEqual(captured_requests[0]["model"], chat_service.DEFAULT_CHAT_MODEL)
+                self.assertEqual(captured_requests[0]["model"], "client-override-attempt")
                 self.assertTrue(captured_requests[0]["stream"])
 
                 # Follow-up turn on the same session loads SQLite history.
@@ -767,6 +767,52 @@ class PiBackendTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join()
+
+    def test_models_catalog_endpoint_validation_and_passthrough(self):
+        self.assertIsNone(chat_service.normalize_model(None))
+        self.assertIsNone(chat_service.normalize_model("  "))
+        self.assertEqual(chat_service.normalize_model(" workbuddy/step-5 "), "workbuddy/step-5")
+        for invalid in ("bad model", "openai/", 42, "x" * 201):
+            with self.assertRaises(ValueError):
+                chat_service.normalize_model(invalid)
+
+        env = {"TOKENBOARD_CHAT_BACKEND": "pi", "TOKENBOARD_PI_BIN": str(self.fake_pi)}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("TOKENBOARD_CHAT_MODEL", None)
+            with chat_service._PI_MODEL_CACHE_LOCK:
+                chat_service._PI_MODEL_CACHE["checked_at"] = 0.0
+            catalog = chat_service.available_models()
+            self.assertTrue(catalog["ok"])
+            self.assertEqual([item["id"] for item in catalog["models"]], ["workbuddy/deepseek-v4.1-flash"])
+            self.assertEqual(catalog["models"][0]["contextWindow"], 1_000_000)
+            self.assertEqual(catalog["current"], "workbuddy/deepseek-v4.1-flash")
+
+            list(chat_service.stream_chat(self.store, message="指定模型", model="workbuddy/step-5"))
+            recorded_args = json.loads(self.args_log.read_text(encoding="utf-8"))
+            self.assertEqual(recorded_args[recorded_args.index("--model") + 1], "workbuddy/step-5")
+
+        secret = "secret-token-at-least-32-characters"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(StaticSource(), secret, chat_store=self.store))
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+            with patch("native_server.chat_service.available_models",
+                       return_value={"ok": True, "models": [], "current": "m"}) as mocked:
+                for suffix in ("", "?force=1"):
+                    with urlopen(Request(root + "/api/v1/chat/models" + suffix, headers=headers)) as response:
+                        self.assertEqual(json.load(response)["current"], "m")
+                self.assertEqual([call.kwargs.get("force") for call in mocked.call_args_list], [False, True])
+
+            invalid = json.dumps({"message": "hi", "model": "bad model"}).encode("utf-8")
+            with self.assertRaises(HTTPError) as error:
+                urlopen(Request(root + "/api/v1/chat/completions", data=invalid, method="POST", headers=headers))
+            self.assertEqual(error.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join()
 
     def test_async_background_run_survives_disconnect_replay_and_abort(self):
         class SlowPiScript:

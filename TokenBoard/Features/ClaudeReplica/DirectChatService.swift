@@ -30,6 +30,15 @@ enum ChatChannelMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ChatGatewayModelSettings {
+    static let modelKey = "tokenboard.chat.gateway.model"
+
+    static var model: String {
+        get { UserDefaults.standard.string(forKey: modelKey) ?? "" }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: modelKey) }
+    }
+}
+
 enum DirectChatProviderProtocol: String, CaseIterable, Identifiable, Sendable {
     case openAICompatible = "openai_compatible"
     case anthropic = "anthropic"

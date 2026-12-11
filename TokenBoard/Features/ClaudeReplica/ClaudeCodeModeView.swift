@@ -28,52 +28,116 @@ struct ClaudeCodeModeView: View {
     @State private var managementError: String?
     private let searchSource = "code-search"
     @State private var createdSessionID: String?
-    @State private var sessionFilter: CodeSessionFilter = .all
-    @State private var engineFilter = "all"
+    @State private var expandedShelves: Set<String> = []
+    @State private var collapsedProjects: Set<String> = []
+    @State private var showsArchived = false
+    @State private var showsScheduledTasks = false
+    @State private var projectFilter: String?
     @State private var showsProjects = false
     @State private var showsNewSession = false
     @State private var showsQRScanner = false
+    @State private var showsLinkPairing = false
     @State private var showsPairing = false
-    @State private var pairingError: String?
+    @State private var pairedCommandCopied = false
 
-    private enum CodeSessionFilter: String, CaseIterable, Identifiable {
-        case all = "全部会话"
-        case running = "运行中"
-        case awaiting = "待审批"
-        case archived = "已归档"
-
-        var id: String { rawValue }
-    }
-
-    private struct EngineOption: Identifiable {
+    private struct ProjectOption: Identifiable {
         let id: String
-        let label: String
+        let title: String
+        let project: CodeProject?
+        let isNoProject: Bool
     }
 
-    private var engineOptions: [EngineOption] {
-        var seen: Set<String> = ["all"]
-        var options = [EngineOption(id: "all", label: "全部")]
-        for engine in codeStore.hostStatus?.engines ?? [] where seen.insert(engine.engine).inserted {
-            options.append(EngineOption(id: engine.engine, label: engine.label))
+    private var projectOptions: [ProjectOption] {
+        var options: [ProjectOption] = codeStore.projects.map {
+            ProjectOption(id: $0.id, title: $0.displayTitle, project: $0, isNoProject: $0.isNoProject)
         }
-        for session in codeStore.sessions where seen.insert(session.engine).inserted {
-            options.append(EngineOption(id: session.engine, label: session.engineDisplayName))
+        var seen = Set(options.map(\.id))
+        for session in codeStore.sessions {
+            guard let projectId = session.projectId, !projectId.isEmpty, seen.insert(projectId).inserted else { continue }
+            let name = session.projectName
+            let noProject = name == "No project" || name == "无项目"
+            options.append(ProjectOption(
+                id: projectId,
+                title: noProject ? "无项目" : name,
+                project: nil,
+                isNoProject: noProject
+            ))
+        }
+        if !options.contains(where: \.isNoProject),
+           codeStore.sessions.contains(where: { $0.projectId == nil && $0.archived != true }) {
+            options.append(ProjectOption(
+                id: CodeProject.noProjectFilterID,
+                title: "无项目",
+                project: nil,
+                isNoProject: true
+            ))
+        }
+        // 无项目固定在横滑第二个（第一个是全部项目）。
+        if let index = options.firstIndex(where: \.isNoProject) {
+            let noProject = options.remove(at: index)
+            options.insert(noProject, at: 0)
         }
         return options
     }
 
+    private struct SessionGroup: Identifiable {
+        let id: String
+        let title: String
+        let sessions: [CodeSessionSummary]
+        var collapsible: Bool = false
+        var defaultCollapsed: Bool = false
+    }
+
+    private func matches(_ session: CodeSessionSummary, project: String?) -> Bool {
+        guard session.archived != true else { return false }
+        guard let project else { return true }
+        if project == CodeProject.noProjectFilterID { return session.projectId == nil }
+        return session.projectId == project
+    }
+
     private var filteredSessions: [CodeSessionSummary] {
-        codeStore.sessions.filter { session in
-            guard engineFilter == "all" || session.engine == engineFilter else { return false }
-            if sessionFilter == .archived { return session.archived == true }
-            guard session.archived != true else { return false }
-            switch sessionFilter {
-            case .all: return true
-            case .running: return session.running
-            case .awaiting: return session.awaitingApproval
-            case .archived: return false
+        codeStore.sessions.filter { matches($0, project: projectFilter) }
+    }
+
+    private var sessionGroups: [SessionGroup] {
+        let now = Date()
+        var pinned: [CodeSessionSummary] = []
+        var main: [CodeSessionSummary] = []
+        var snoozed: [CodeSessionSummary] = []
+        var settled: [CodeSessionSummary] = []
+        for session in filteredSessions {
+            if session.pinnedAt != nil {
+                pinned.append(session)
+            } else if let until = isoDate(session.snoozedUntil), until > now {
+                snoozed.append(session)
+            } else if session.settled == true {
+                settled.append(session)
+            } else {
+                main.append(session)
             }
         }
+        func byUpdated(_ items: [CodeSessionSummary]) -> [CodeSessionSummary] {
+            items.sorted { $0.updatedAt > $1.updatedAt }
+        }
+        func bySnooze(_ items: [CodeSessionSummary]) -> [CodeSessionSummary] {
+            items.sorted { ($0.snoozedUntil ?? "") < ($1.snoozedUntil ?? "") }
+        }
+        // 与 T3 一致：置顶常驻，稍后提醒与已结算默认收起；其余会话不再按项目分组。
+        var groups: [SessionGroup] = []
+        if !pinned.isEmpty {
+            let ordered = pinned.sorted { ($0.pinOrderKey ?? "~", $0.updatedAt) < ($1.pinOrderKey ?? "~", $1.updatedAt) }
+            groups.append(SessionGroup(id: "pinned", title: "置顶", sessions: ordered))
+        }
+        if !main.isEmpty {
+            groups.append(SessionGroup(id: "main", title: "", sessions: byUpdated(main)))
+        }
+        if !snoozed.isEmpty {
+            groups.append(SessionGroup(id: "snoozed", title: "稍后提醒", sessions: bySnooze(snoozed), collapsible: true, defaultCollapsed: true))
+        }
+        if !settled.isEmpty {
+            groups.append(SessionGroup(id: "settled", title: "已结算", sessions: byUpdated(settled), collapsible: true, defaultCollapsed: true))
+        }
+        return groups
     }
 
     private var searchSheet: some View {
@@ -187,12 +251,18 @@ struct ClaudeCodeModeView: View {
             }
         }
         .fullScreenCover(isPresented: $showsQRScanner) {
-            GenericQRScannerSheet(
-                title: "对准 T3 的配对二维码",
-                subtitle: "扫码后自动连接"
-            ) { scanned in
-                pair(scanned: scanned)
-            }
+            CodeQRScannerSheet(
+                onPaired: { _ in handleGatewayPaired() },
+                onSwitchToLink: { showsLinkPairing = true }
+            )
+        }
+        .sheet(isPresented: $showsLinkPairing) {
+            CodeLinkPairingSheet { _ in handleGatewayPaired() }
+                .environment(\.colorScheme, colorScheme)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.visible)
+                .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(isPresented: $showsPairing) {
             T3PairingSheet { codeStore.notifyConfigurationChanged() }
@@ -201,6 +271,10 @@ struct ClaudeCodeModeView: View {
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.visible)
                 .presentationBackground(ClaudePalette.canvas)
+        }
+        .onChange(of: projectOptions.map(\.id)) { _, ids in
+            // 项目被删除后不要把筛选停在一个已经不存在的项目上
+            if let projectFilter, !ids.contains(projectFilter) { self.projectFilter = nil }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -225,8 +299,7 @@ struct ClaudeCodeModeView: View {
                     .padding(.bottom, 14)
                 }
                 deviceSection
-                projectsRow
-                harnessPicker
+                projectPicker
                 sessionsSection
             }
             .padding(.bottom, 28)
@@ -236,6 +309,10 @@ struct ClaudeCodeModeView: View {
         }
         .task {
             await codeStore.refreshAllIfAuto()
+            #if DEBUG
+            if CommandLine.arguments.contains("--debug-scheduled") { showsScheduledTasks = true }
+            if CommandLine.arguments.contains("--debug-archived") { showsArchived = true }
+            #endif
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             header
@@ -282,6 +359,20 @@ struct ClaudeCodeModeView: View {
         } message: {
             Text(managementError ?? "")
         }
+        .sheet(isPresented: $showsArchived) {
+            CodeArchivedSheet(store: codeStore)
+                .presentationDetents([.large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.visible)
+                .presentationBackground(ClaudePalette.canvas)
+        }
+        .sheet(isPresented: $showsScheduledTasks) {
+            CodeScheduledTasksSheet(store: codeStore)
+                .presentationDetents([.large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.visible)
+                .presentationBackground(ClaudePalette.canvas)
+        }
         .sheet(isPresented: $showsProjects) {
             CodeProjectsSheet(store: codeStore)
                 .presentationDetents([.large])
@@ -294,7 +385,7 @@ struct ClaudeCodeModeView: View {
             createdSessionID = nil
             onOpenSession(id)
         }) {
-            CodeNewSessionSheet(store: codeStore, initialEngine: engineFilter == "all" ? nil : engineFilter) { createdSessionID = $0 }
+            CodeNewSessionSheet(store: codeStore, initialEngine: nil) { createdSessionID = $0 }
             .presentationDetents([.large])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.visible)
@@ -323,11 +414,11 @@ struct ClaudeCodeModeView: View {
                         }
                         .accessibilityHidden(true)
 
-                        Text("连接你的 Mac")
+                        Text("一次扫码，全部连好")
                             .font(BoardFont.sans(23, weight: .semibold))
                             .foregroundStyle(ClaudePalette.ink)
 
-                        Text("在 Mac 的 T3 里生成一次性配对码，\n扫码或手动填写即可同步会话与审批。")
+                        Text("在 Mac 的「终端」运行一条命令，\n用 TokenBoard 扫一下终端里的二维码。")
                             .font(BoardFont.sans(14.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                             .multilineTextAlignment(.center)
@@ -335,20 +426,47 @@ struct ClaudeCodeModeView: View {
                             .padding(.horizontal, 12)
                     }
 
+                    VStack(alignment: .leading, spacing: 14) {
+                        onboardingStep(
+                            number: 1,
+                            title: "在 Mac 打开「终端」",
+                            detail: "输入下面这行命令，终端会显示配对二维码"
+                        )
+                        commandPill
+                        onboardingStep(
+                            number: 2,
+                            title: "用 TokenBoard 扫描二维码",
+                            detail: "用量、Chat 与 Code 一次性连上，不用再单独配对 T3"
+                        )
+                    }
+                    .padding(18)
+                    .frame(maxWidth: 320)
+                    .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(ClaudePalette.border, lineWidth: 0.6)
+                    )
+                    .padding(.top, 24)
+
                     CodePairingActions(
-                        scanTitle: "扫码配对", linkTitle: "输入配对码",
-                        onScan: { showsQRScanner = true }, onPaste: { showsPairing = true }
+                        scanTitle: "扫码连接 Mac", linkTitle: "粘贴链接配对",
+                        onScan: { showsQRScanner = true }, onPaste: { showsLinkPairing = true }
                     )
                     .frame(maxWidth: 280)
-                    .padding(.top, 28)
+                    .padding(.top, 24)
 
-                    if let pairingError {
-                        Text(pairingError)
-                            .font(BoardFont.sans(12.5))
-                            .foregroundStyle(ClaudePalette.destructive)
-                            .multilineTextAlignment(.center)
-                            .padding(.top, 10)
+                    Button {
+                        ClaudeHaptics.impact()
+                        showsPairing = true
+                    } label: {
+                        Text("T3 已单独开好？手动配对 T3")
+                            .font(BoardFont.sans(13.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, 12)
 
                     Button {
                         ClaudeHaptics.impact()
@@ -361,7 +479,6 @@ struct ClaudeCodeModeView: View {
                             .padding(.vertical, 10)
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 10)
 
                     Spacer(minLength: 36)
                 }
@@ -382,107 +499,72 @@ struct ClaudeCodeModeView: View {
         }
     }
 
-    private func pair(scanned: String) {
-        guard let parsed = T3PairingLink.parse(scanned) else {
-            pairingError = "无法识别这个二维码，请对准 T3 的配对二维码。"
-            return
-        }
-        let address = parsed.address ?? T3Settings.baseURLText
-        guard !address.isEmpty else {
-            pairingError = "二维码里没有 Mac 地址，请先手动填写一次。"
-            return
-        }
-        pairingError = nil
-        Task {
-            do {
-                try await T3Settings.pair(baseURL: address, code: parsed.code)
-                ClaudeHaptics.impact()
-                codeStore.notifyConfigurationChanged()
-            } catch {
-                pairingError = error.localizedDescription
+    private func onboardingStep(number: Int, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)")
+                .font(BoardFont.sans(12.5, weight: .semibold))
+                .foregroundStyle(BoardTheme.accent)
+                .frame(width: 24, height: 24)
+                .background(BoardTheme.accent.opacity(0.12), in: Circle())
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(BoardFont.sans(14.5, weight: .medium))
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(detail)
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineSpacing(2)
             }
+            Spacer(minLength: 0)
         }
+    }
+
+    private var commandPill: some View {
+        Button {
+            UIPasteboard.general.string = "tbcode link"
+            ClaudeHaptics.impact()
+            pairedCommandCopied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.6))
+                pairedCommandCopied = false
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 13, weight: .medium))
+                Text("tbcode link")
+                    .font(.system(size: 14, weight: .medium, design: .monospaced))
+                Spacer(minLength: 0)
+                Text(pairedCommandCopied ? "已复制" : "复制")
+                    .font(BoardFont.sans(12.5, weight: .medium))
+                    .foregroundStyle(pairedCommandCopied ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
+            }
+            .foregroundStyle(ClaudePalette.ink)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(ClaudePalette.composerPlusFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func handleGatewayPaired() {
+        ClaudeHaptics.impact()
     }
 
     private var header: some View {
         ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar)) {
-            ClaudeJoinedCapsule {
-                Button {
-                    ClaudeHaptics.impact()
-                    isSearching = true
-                } label: {
-                    ClaudeGlyph.search.sized(16.5)
-                        .foregroundStyle(ClaudePalette.iconInk)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("搜索编程会话")
-                .claudeZoomSearchSource(
-                    id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
-                )
-            } trailing: {
-                Menu {
-                Picker("筛选会话", selection: $sessionFilter) {
-                    ForEach(CodeSessionFilter.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                Divider()
-                Button("扫码配对 T3", systemImage: "qrcode.viewfinder") {
-                    ClaudeHaptics.impact()
-                    showsQRScanner = true
-                }
-                Button("输入配对码", systemImage: "number") {
-                    ClaudeHaptics.impact()
-                    showsPairing = true
-                }
-                Button("刷新主机与会话", systemImage: "arrow.clockwise") {
-                    ClaudeHaptics.impact()
-                    Task { await codeStore.refreshAll() }
-                }
-                Button("网络与配对设置", systemImage: "network") {
-                    ClaudeHaptics.impact()
-                    openConnectors()
-                }
-                } label: {
-                    ClaudeGlyph.filter.sized(16.5)
-                        .foregroundStyle(ClaudePalette.iconInk)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .menuOrder(.fixed)
-                .accessibilityLabel("筛选与刷新编程会话")
+            ClaudeCircleIconButton(accessibilityLabel: "搜索编程会话") {
+                ClaudeHaptics.impact()
+                isSearching = true
+            } label: {
+                ClaudeGlyph.search.sized(17)
+                    .foregroundStyle(ClaudePalette.iconInk)
             }
+            .claudeZoomSearchSource(
+                id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
+            )
         }
-    }
-
-    @ViewBuilder
-    private var projectsRow: some View {
-        Button {
-            ClaudeHaptics.impact()
-            showsProjects = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "folder")
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(ClaudePalette.mutedInk)
-                    .frame(width: 24, height: 24)
-                Text("项目")
-                    .font(BoardFont.sans(17))
-                    .foregroundStyle(ClaudePalette.ink)
-                Spacer(minLength: 8)
-                Text("\(codeStore.projects.count)")
-                    .font(BoardFont.sans(13))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                ClaudeGlyph.forward.sized(12)
-                    .foregroundStyle(ClaudePalette.placeholderInk)
-            }
-            .padding(.horizontal, 24)
-            .frame(minHeight: 48)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("项目管理")
     }
 
     @ViewBuilder
@@ -542,17 +624,6 @@ struct ClaudeCodeModeView: View {
                     } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
                         statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)
                     }
-
-                    Text(codeStore.activeRouteLabel)
-                        .font(BoardFont.sans(11.5, weight: .medium))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(ClaudePalette.composerPlusFill))
-
-                    ClaudeGlyph.down.sized(14)
-                        .rotationEffect(.degrees(showGatewayDetails ? 180 : 0))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
                 }
             }
             .padding(.horizontal, 24)
@@ -582,7 +653,8 @@ struct ClaudeCodeModeView: View {
             }
 
             if let status = codeStore.hostStatus {
-                ForEach(Array(status.engines.enumerated()), id: \.element.id) { index, engine in
+                let engines = status.engines.filter(\.installed)
+                ForEach(Array(engines.enumerated()), id: \.element.id) { index, engine in
                     HStack(spacing: 10) {
                         Circle()
                             .fill(engine.ready ? ClaudePalette.statusGreen : (engine.installed ? ClaudePalette.claudeCoral : ClaudePalette.placeholderInk))
@@ -604,7 +676,7 @@ struct ClaudeCodeModeView: View {
                                 .lineLimit(2)
                         }
                         Spacer(minLength: 6)
-                        Text(engine.ready ? "已接入" : (engine.installed ? "未就绪" : "未安装"))
+                        Text(engine.ready ? "正常" : "未就绪")
                             .font(BoardFont.sans(11.5, weight: .medium))
                             .foregroundStyle(engine.ready ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
                             .padding(.horizontal, 8)
@@ -616,7 +688,7 @@ struct ClaudeCodeModeView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
 
-                    if index + 1 < status.engines.count || showVerbosePaths {
+                    if index + 1 < engines.count || showVerbosePaths {
                         ClaudeDivider(leading: 16, trailing: 16)
                     }
                 }
@@ -671,51 +743,82 @@ struct ClaudeCodeModeView: View {
     }
 
     @ViewBuilder
-    private var harnessPicker: some View {
+    private var projectPicker: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(engineOptions) { option in
-                    let selected = option.id == engineFilter
-                    Button {
-                        guard !selected else { return }
-                        ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            engineFilter = option.id
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if option.id != "all" {
-                                CodeHarnessIcon(engine: option.id, size: 14)
-                                    .accessibilityHidden(true)
-                            }
-                            Text(option.label)
-                                .font(BoardFont.sans(13, weight: selected ? .semibold : .medium))
-                                .fixedSize()
-                        }
-                        .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 34)
-                        .background(selected ? ClaudePalette.composerPlusFill : ClaudePalette.canvas, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(ClaudePalette.border.opacity(selected ? 0.9 : 0.55), lineWidth: 0.75)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("code.engine.\(option.id)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+            HStack(spacing: 10) {
+                projectChip(id: nil, label: "全部项目", count: codeStore.sessions.filter { matches($0, project: nil) }.count, option: nil)
+                ForEach(projectOptions) { option in
+                    projectChip(
+                        id: option.id,
+                        label: option.title,
+                        count: codeStore.sessions.filter { matches($0, project: option.id) }.count,
+                        option: option
+                    )
                 }
             }
             .padding(.horizontal, 24)
+            .contextMenu {
+                Button {
+                    ClaudeHaptics.impact()
+                    showsProjects = true
+                } label: {
+                    Label("管理项目", systemImage: "folder")
+                }
+            }
         }
         .scrollIndicators(.hidden)
+    }
+
+    private func projectChip(id: String?, label: String, count: Int, option: ProjectOption?) -> some View {
+        let selected = projectFilter == id
+        return Button {
+            guard !selected else { return }
+            ClaudeHaptics.impact()
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                projectFilter = id
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let option {
+                    CodeProjectIconView(
+                        project: option.project,
+                        fallbackName: option.title,
+                        size: 14
+                    )
+                } else {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .accessibilityHidden(true)
+                }
+                Text(label)
+                    .font(BoardFont.sans(13, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+                if count > 0 {
+                    Text("\(count)")
+                        .font(BoardFont.sans(11.5))
+                        .foregroundStyle(ClaudePalette.placeholderInk)
+                }
+            }
+            .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
+            .background(selected ? ClaudePalette.composerPlusFill : ClaudePalette.canvas, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(ClaudePalette.border.opacity(selected ? 0.9 : 0.55), lineWidth: 0.75)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("code.project.\(id ?? "all")")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
     private var sessionsSection: some View {
         HStack(spacing: 8) {
-            Text(sessionFilter == .all ? "最近会话" : "最近会话 · \(sessionFilter.rawValue)")
+            Text(sectionTitle)
                 .font(BoardFont.sans(13.5))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             Spacer()
@@ -724,6 +827,44 @@ struct ClaudeCodeModeView: View {
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.placeholderInk)
             }
+            Menu {
+                Button("已归档 \(codeStore.sessions.filter { $0.archived == true }.count)", systemImage: "archivebox") {
+                    ClaudeHaptics.impact()
+                    showsArchived = true
+                }
+                Button("定时任务", systemImage: "clock.arrow.circlepath") {
+                    ClaudeHaptics.impact()
+                    showsScheduledTasks = true
+                }
+                Button("管理项目", systemImage: "folder") {
+                    ClaudeHaptics.impact()
+                    showsProjects = true
+                }
+                Divider()
+                Button("扫码配对 T3", systemImage: "qrcode.viewfinder") {
+                    ClaudeHaptics.impact()
+                    showsQRScanner = true
+                }
+                Button("输入配对码", systemImage: "number") {
+                    ClaudeHaptics.impact()
+                    showsPairing = true
+                }
+                Button("刷新主机与会话", systemImage: "arrow.clockwise") {
+                    ClaudeHaptics.impact()
+                    Task { await codeStore.refreshAll() }
+                }
+                Button("网络与配对设置", systemImage: "network") {
+                    ClaudeHaptics.impact()
+                    openConnectors()
+                }
+            } label: {
+                ClaudeGlyph.more.sized(15)
+                    .foregroundStyle(ClaudePalette.placeholderInk)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .menuOrder(.fixed)
+            .accessibilityLabel("会话管理")
         }
         .padding(.horizontal, 24)
         .padding(.top, 24)
@@ -734,14 +875,78 @@ struct ClaudeCodeModeView: View {
                 .padding(.horizontal, 20)
         } else if filteredSessions.isEmpty {
             emptyStateCard.padding(.horizontal, 20)
-        } else {
-            LazyVStack(spacing: 1) {
-                ForEach(filteredSessions) { session in
-                    sessionRow(session)
+        } else if projectFilter == nil {
+            ForEach(sessionGroups) { group in
+                if group.id == "main" {
+                    sessionList(group.sessions)
+                } else {
+                    groupHeader(group)
+                    if isExpanded(group) {
+                        sessionList(group.sessions)
+                    }
                 }
             }
-            .padding(.horizontal, 20)
+        } else {
+            sessionList(filteredSessions)
         }
+    }
+
+    @ViewBuilder
+    private func groupHeader(_ group: SessionGroup) -> some View {
+        let expanded = isExpanded(group)
+        Button {
+            guard group.collapsible else { return }
+            ClaudeHaptics.impact()
+            if expanded {
+                if group.defaultCollapsed {
+                    expandedShelves.remove(group.id)
+                } else {
+                    collapsedProjects.insert(group.id)
+                }
+            } else if group.defaultCollapsed {
+                expandedShelves.insert(group.id)
+            } else {
+                collapsedProjects.remove(group.id)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let dot = groupDotColor(group) {
+                    Circle().fill(dot).frame(width: 6, height: 6)
+                }
+                Text(group.title)
+                Text("\(group.sessions.count)")
+                    .foregroundStyle(ClaudePalette.placeholderInk)
+                Spacer()
+                if group.collapsible {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+            }
+            .font(BoardFont.sans(12.5, weight: .medium))
+            .foregroundStyle(ClaudePalette.placeholderInk)
+            .lineLimit(1)
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sectionTitle: String {
+        guard let projectFilter, let option = projectOptions.first(where: { $0.id == projectFilter }) else {
+            return "最近会话"
+        }
+        return "\(option.title) · 最近会话"
+    }
+
+    private func sessionList(_ sessions: [CodeSessionSummary]) -> some View {
+        LazyVStack(spacing: 1) {
+            ForEach(sessions) { session in
+                sessionRow(session)
+            }
+        }
+        .padding(.horizontal, 20)
     }
 
     private func sessionRow(_ session: CodeSessionSummary) -> some View {
@@ -767,6 +972,40 @@ struct ClaudeCodeModeView: View {
         }
     }
 
+    /// 与 T3 的 shouldRecedeThreadListRow 一致：已读或进行中的行退到背景里。
+    private func isExpanded(_ group: SessionGroup) -> Bool {
+        guard group.collapsible else { return true }
+        return group.defaultCollapsed ? expandedShelves.contains(group.id) : !collapsedProjects.contains(group.id)
+    }
+
+    private func rowSubtitleError(_ session: CodeSessionSummary) -> String? {
+        let status = session.listStatus ?? "ready"
+        guard status == "failed" || status == "limited",
+              let error = session.lastError, !error.isEmpty else { return nil }
+        return error
+    }
+
+    private func projectFor(_ session: CodeSessionSummary) -> CodeProject? {
+        guard let projectId = session.projectId else { return nil }
+        return codeStore.projects.first { $0.id == projectId }
+    }
+
+    private func projectDisplayName(_ session: CodeSessionSummary) -> String {
+        if let project = projectFor(session) { return project.displayTitle }
+        if session.projectName == "No project" { return "无项目" }
+        return session.projectName.isEmpty ? "未归属项目" : session.projectName
+    }
+
+    /// 分组标题前的状态点，取组内最高优先级状态（红失败/限额、黄待处理、绿未读、蓝运行中）。
+    private func groupDotColor(_ group: SessionGroup) -> Color? {
+        let statuses = group.sessions.map { $0.listStatus ?? "ready" }
+        if statuses.contains(where: { $0 == "failed" || $0 == "limited" }) { return ClaudePalette.destructive }
+        if statuses.contains(where: { ["approval", "input", "request"].contains($0) }) { return ClaudePalette.claudeCoral }
+        if group.sessions.contains(where: { $0.unread == true }) { return ClaudePalette.statusGreen }
+        if statuses.contains(where: { ["working", "preparing"].contains($0) }) { return BoardTheme.accent }
+        return nil
+    }
+
     private func sessionRowLabel(_ session: CodeSessionSummary) -> some View {
         HStack(spacing: 12) {
             CodeHarnessIcon(engine: session.engine)
@@ -784,11 +1023,27 @@ struct ClaudeCodeModeView: View {
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                 }
-                HStack(spacing: 5) {
-                    Text([session.projectName, session.gitBranch].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                        .lineLimit(1)
-                    if session.gitAdded > 0 { Text("+\(session.gitAdded)").foregroundStyle(ClaudePalette.statusGreen) }
-                    if session.gitRemoved > 0 { Text("−\(session.gitRemoved)").foregroundStyle(ClaudePalette.destructive) }
+                HStack(spacing: 4) {
+                    if let error = rowSubtitleError(session) {
+                        Text(error)
+                            .lineLimit(1)
+                    } else {
+                        CodeProjectIconView(
+                            project: projectFor(session),
+                            fallbackName: projectDisplayName(session),
+                            size: 12
+                        )
+                        Text(projectDisplayName(session))
+                            .lineLimit(1)
+                        if let branch = session.gitBranch, !branch.isEmpty {
+                            Text("·")
+                                .foregroundStyle(ClaudePalette.placeholderInk)
+                            Text(branch)
+                                .lineLimit(1)
+                        }
+                        if session.gitAdded > 0 { Text("+\(session.gitAdded)").foregroundStyle(ClaudePalette.statusGreen) }
+                        if session.gitRemoved > 0 { Text("−\(session.gitRemoved)").foregroundStyle(ClaudePalette.destructive) }
+                    }
                 }
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.secondaryInk)
@@ -807,20 +1062,64 @@ struct ClaudeCodeModeView: View {
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .accessibilityLabel("已设提醒")
                 }
-                if session.awaitingApproval {
-                    statusPill("待审批", tint: ClaudePalette.claudeCoral)
-                } else if session.running {
-                    ProgressView().controlSize(.mini).accessibilityLabel("运行中")
-                } else {
-                    Text(relativeTimeString(from: session.updatedAt))
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.placeholderInk)
-                }
+                statusTrailing(session)
             }
         }
         .padding(.horizontal, 9)
         .frame(minHeight: 55)
         .contentShape(Rectangle())
+    }
+
+    /// 行尾状态，文案与优先级照 T3 的 resolveThreadListStatus。
+    @ViewBuilder
+    private func statusTrailing(_ session: CodeSessionSummary) -> some View {
+        switch session.listStatus ?? (session.awaitingApproval ? "approval" : session.running ? "working" : "ready") {
+        case "approval":
+            statusPill("待审批", tint: ClaudePalette.claudeCoral)
+        case "input":
+            statusPill("待回答", tint: ClaudePalette.claudeCoral)
+        case "request":
+            statusPill("待确认", tint: ClaudePalette.claudeCoral)
+        case "preparing":
+            Text("准备中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+        case "working":
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini).accessibilityLabel("运行中")
+                if let date = isoDate(session.activityStartedAt) {
+                    Text(date, style: .timer)
+                        .font(BoardFont.mono(11))
+                        .monospacedDigit()
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
+            }
+        case "waiting":
+            Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+        case "failed":
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(ClaudePalette.destructive)
+                .accessibilityLabel("失败")
+        case "limited":
+            Text("限额").font(BoardFont.sans(12, weight: .medium)).foregroundStyle(ClaudePalette.claudeCoral)
+        default:
+            if session.unread == true {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(ClaudePalette.statusGreen)
+                    .accessibilityLabel("已完成，未读")
+            } else {
+                Text(relativeTimeString(from: session.updatedAt))
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.placeholderInk)
+            }
+        }
+    }
+
+    private func isoDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
     }
 
     private func sessionMenu(_ session: CodeSessionSummary) -> UIMenu {
@@ -950,27 +1249,25 @@ struct ClaudeCodeModeView: View {
                 Button("重新连接") { Task { await codeStore.refreshAll() } }
                     .font(BoardFont.sans(14, weight: .medium))
                     .foregroundStyle(BoardTheme.accent)
-            } else if engineFilter != "all",
-                      let engine = codeStore.hostStatus?.engines.first(where: { $0.engine == engineFilter }),
-                      !engine.ready {
-                Text("\(engine.label) 尚未就绪")
+            } else if let projectFilter,
+                      let option = projectOptions.first(where: { $0.id == projectFilter }) {
+                Text("「\(option.title)」下没有会话")
                     .font(BoardFont.sans(16, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
-                Text("T3 当前没有启用这个引擎。")
+                Text("换一个项目，或点右下角「新建会话」。")
                     .font(BoardFont.sans(13.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)
-            } else if !searchQuery.isEmpty || sessionFilter != .all || engineFilter != "all" {
+            } else if !searchQuery.isEmpty {
                 Text("没有符合当前条件的会话")
                     .font(BoardFont.sans(16, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
-                Text("可以清空搜索关键词或切换为「全部会话」。")
+                Text("可以清空搜索关键词或切换项目。")
                     .font(BoardFont.sans(13.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)
                 Button("重置筛选条件") {
                     ClaudeHaptics.impact()
                     searchQuery = ""
-                    sessionFilter = .all
-                    engineFilter = "all"
+                    projectFilter = nil
                     isSearching = false
                 }
                 .font(BoardFont.sans(14, weight: .medium))

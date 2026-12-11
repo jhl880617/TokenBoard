@@ -88,7 +88,26 @@ tbcode link
 tbcode link --show-token
 ```
 
-在 iPhone 打开 App「**用量**」页、「**Code**」页或「**设置 → 连接器**」，点击 **「扫码配对」** 扫描终端二维码（或用 **「链接配对」** 粘贴配对 URL），App 将自动写入三路路由与钥匙串令牌。
+在 iPhone 打开 App 后，首次启动会先进入 **引导页**：在 **「扫码连接 Mac」** 扫描终端二维码，或用 **「粘贴链接配对」** 粘贴配对 URL，App 将自动写入三路路由与钥匙串令牌。已经配对过的设备可直接在「**用量**」页、「**Code**」页或「**设置 → 连接器**」重新配对。
+
+**首次启动门禁**：在连上 `tbcode` 之前只显示引导页，不会进入主界面。配对成功后 App 会自动依次打通用量、Chat 与 Code；随后选择 Chat 的提供方与模型、填写称呼并挑一个头像（或从照片库上传），点「进入 TokenBoard」才进入主界面。中途可「暂时跳过」资料。Mac 上 T3 未安装或未运行时，Code 一项显示警告但不阻塞。
+
+**如果 Mac 上装了 T3 并正在运行，这一次扫码会顺带把 Code 页也连上。** `tbcode` 会在扫码后由 App 通过已认证的网关现取一枚 T3 配对码，并把这些线路一起交给 App：
+
+- `http://<Mac 主机名>.local:3773`（默认优先）
+- `http://<局域网 IP>:3773`
+- T3 的公网隧道（自动读取 `~/.cloudflared/config.yml` 中指向 3773 的域名，或用 `tbcode config --t3-tunnel-url https://...` 指定）
+- 如果 Tailscale 在线，再自动追加 Tailscale 线路
+
+配对码在扫码当下生成，不在二维码里，所以不会遇到静态二维码里的码过期问题。T3 未安装或未运行时，扫码只连 TokenBoard 网关，Code 页仍可稍后手动配对。
+
+查看自动发现的 T3 状态与线路：
+
+```sh
+tbcode config            # 显示 T3 是否运行、端口、已发现线路
+tbcode config --t3-port 3773
+tbcode config --t3-tunnel-url https://t3.example.com
+```
 
 ---
 
@@ -117,14 +136,18 @@ tbcode prices sync
 
 ## 五、Code 页连接 T3
 
-iPhone `</> Code` 页直接连接 Mac 上正在运行的 T3，不再经过 `tbcode`。
+iPhone `</> Code` 页直接连接 Mac 上正在运行的 T3，不再经过 `tbcode` 终端同屏。
+
+**首选：随 `tbcode link` 扫码自动完成。** 前提是 Mac 上 T3 已安装（`~/.t3/bin/t3`）并正在运行；App 会自动拿到配对码与全部线路，无需再扫第二次。
+
+**备用：手动配对。** T3 没开、或想换一台 T3 时，仍可在 Code 页点「连接 T3」，手动填入 Mac 地址（如 `http://192.168.1.10:3773`）和一次性配对码：
 
 ```sh
 # 在 Mac 的 T3 里生成一次性配对码（默认 20 分钟内有效）
 ~/.t3/bin/t3 auth pairing create --json --ttl 20m --label "TokenBoard"
 ```
 
-然后在 iPhone 的 Code 页点「连接 T3」，扫 T3 里的配对二维码，或手动填入 Mac 地址（如 `http://192.168.1.10:3773`）和配对码。
+线路管理里会同时保留「配对带来」和「自动发现」的地址；T3 连上后只刷新自动发现线路，不会冲掉扫码带来的隧道地址。
 
 连接后可以：
 - 查看与搜索 Mac 上的全部会话，新建会话；

@@ -535,7 +535,11 @@ actor T3CodeBackend {
             case "message.updated":
                 guard let payload, let id = payload.t3String("id") else { break }
                 state.messages[id] = payload
-                if payload.t3String("role") == "user",
+                // 同一条用户消息同时有 message 与 turn item 两套事件，item 才是对话流的权威来源
+                // （t3code packages/client-runtime/src/work-log/threadFeed.ts 只用 item），
+                // 已经有对应 item 时不再单独发气泡，否则会变成两个气泡。
+                let hasItem = state.items.values.contains { $0.t3String("messageId") == id }
+                if payload.t3String("role") == "user", !hasItem,
                    let entry = T3Mapping.messageEntry(payload, engine: engineName(threadId: threadId, state: state)) {
                     pending.append((
                         "timeline_item",
@@ -761,49 +765,14 @@ actor T3CodeBackend {
     private func timelineItems(threadId: String, state: ThreadStream) -> [CodeTimelineItem] {
         let engine = engineName(threadId: threadId, state: state)
         let ordered = state.order.compactMap { state.items[$0] }
-        let covered = Set(ordered.compactMap { $0.t3String("messageId") })
-
-        var before: [String: [CodeTimelineItem]] = [:]
-        var after: [String: [CodeTimelineItem]] = [:]
-        var trailing: [CodeTimelineItem] = []
-        for message in state.messages.values {
-            guard let id = message.t3String("id"), !covered.contains(id),
-                  let entry = T3Mapping.messageEntry(message, engine: engine)?.item else { continue }
-            guard let runId = message.t3String("runId") else {
-                trailing.append(entry)
-                continue
-            }
-            if entry.role == "user" {
-                before[runId, default: []].append(entry)
-            } else {
-                after[runId, default: []].append(entry)
-            }
+        // T3 自己只用 turn item 构建对话流（见 t3code packages/client-runtime/src/work-log/threadFeed.ts）；
+        // 再叠加 messages 会让同一条用户消息出现两个气泡。只有完全没有 item 时才回退到 messages。
+        guard !ordered.isEmpty else {
+            return state.messages.values
+                .compactMap { T3Mapping.messageEntry($0, engine: engine)?.item }
+                .sorted { $0.timestamp < $1.timestamp }
         }
-        for key in before.keys { before[key]?.sort { $0.timestamp < $1.timestamp } }
-        for key in after.keys { after[key]?.sort { $0.timestamp < $1.timestamp } }
-
-        var lastIndexByRun: [String: Int] = [:]
-        for (index, item) in ordered.enumerated() {
-            if let runId = item.t3String("runId") { lastIndexByRun[runId] = index }
-        }
-
-        var result: [CodeTimelineItem] = []
-        for (index, item) in ordered.enumerated() {
-            if let runId = item.t3String("runId"), let messages = before.removeValue(forKey: runId) {
-                result.append(contentsOf: messages)
-            }
-            if let entry = timelineEntry(item, threadId: threadId, state: state)?.item {
-                result.append(entry)
-            }
-            if let runId = item.t3String("runId"),
-               lastIndexByRun[runId] == index,
-               let messages = after.removeValue(forKey: runId) {
-                result.append(contentsOf: messages)
-            }
-        }
-        let leftovers = before.values.flatMap { $0 } + after.values.flatMap { $0 } + trailing
-        result.append(contentsOf: leftovers.sorted { $0.timestamp < $1.timestamp })
-        return result
+        return ordered.compactMap { timelineEntry($0, threadId: threadId, state: state)?.item }
     }
 
     private func sessionSummary(threadId: String, state: ThreadStream?) -> CodeSessionSummary? {
@@ -960,6 +929,19 @@ actor T3CodeBackend {
             unavailableEngines: nil,
             projects: T3Mapping.projects(shell: shellValue(), sessions: sessions)
         )
+    }
+
+    /// 归档线程不在 shell 流里，单独拉一份快照。
+    func archivedSessions() async throws -> [CodeSessionSummary] {
+        try await ensureConnected()
+        let value = try await call("orchestration.getArchivedShellSnapshot")
+        let shell = CodeJSONValue.object([
+            "threads": .array([]),
+            "archivedThreads": value.field("threads") ?? .array([]),
+            "projects": value.field("projects") ?? .array([]),
+        ])
+        return T3Mapping.sessions(shell: shell, config: config)
+            .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     // MARK: - 分叉与合并
@@ -1497,6 +1479,114 @@ actor T3CodeBackend {
             "sizeBytes": .int(data.count),
         ])
     }
+
+    // MARK: - 定时任务
+
+    func scheduledTasks() async throws -> [CodeScheduledTask] {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        do {
+            for try await value in await client.subscribe("scheduledTasks.subscribe") {
+                return value.t3Array("tasks").compactMap { T3Mapping.scheduledTask($0) }
+            }
+        } catch {
+            throw mapped(error)
+        }
+        return []
+    }
+
+    func setScheduledTask(id: String, enabled: Bool) async throws {
+        _ = try await call("scheduledTasks.setEnabled", payload: .object([
+            "id": .string(id),
+            "enabled": .bool(enabled),
+        ]))
+    }
+
+    func deleteScheduledTask(id: String) async throws {
+        _ = try await call("scheduledTasks.delete", payload: .object(["id": .string(id)]))
+    }
+
+    func runScheduledTaskNow(id: String) async throws {
+        _ = try await call("scheduledTasks.runNow", payload: .object(["id": .string(id)]))
+    }
+
+    /// 取项目 favicon：先 `assets.createUrl` 换成签名 URL，再带 token 下载原图。
+    func projectFaviconData(workspaceRoot: String, faviconPath: String?) async throws -> Data {
+        try await ensureConnected()
+        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        var resource: [String: CodeJSONValue] = [
+            "_tag": .string("project-favicon"),
+            "cwd": .string(workspaceRoot),
+        ]
+        if let faviconPath, !faviconPath.isEmpty {
+            resource["path"] = .string(faviconPath)
+        }
+        let result = try await call(
+            "assets.createUrl",
+            payload: .object(["resource": .object(resource)])
+        )
+        guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
+        let path = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        if let token = try? T3Settings.token() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "项目图标下载失败")
+        }
+        return data
+    }
+
+    /// 取附件内容：先用 `assets.createUrl` 换成签名 URL，再带 token 下载字节。
+    func attachmentData(attachmentId: String) async throws -> Data {
+        try await ensureConnected()
+        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        let result = try await call(
+            "assets.createUrl",
+            payload: .object([
+                "resource": .object([
+                    "_tag": .string("attachment"),
+                    "attachmentId": .string(attachmentId),
+                ]),
+            ])
+        )
+        guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
+        let path = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        if let token = try? T3Settings.token() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "附件下载失败")
+        }
+        return data
+    }
+
+    #if DEBUG
+    /// 自检：上传一张 1px PNG，再用 assets.createUrl 下回来，最后删掉。
+    func debugAttachmentRoundTrip() async {
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? Data()
+        let testUpload = CodeAttachmentUpload(
+            kind: "image",
+            name: "tokenboard-test.png",
+            mimeType: "image/png",
+            dataBase64: png.base64EncodedString()
+        )
+        do {
+            try await ensureConnected()
+            guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+            let row = try await upload(testUpload, baseURL: baseURL)
+            guard let id = row.t3String("id") else { throw T3CodeError.invalidResponse }
+            let data = try await attachmentData(attachmentId: id)
+            print("tokenboard.attach.ok bytes=\(data.count) id=\(id)")
+            _ = try? await call("attachments.delete", payload: .object(["attachmentId": .string(id)]))
+        } catch {
+            print("tokenboard.attach.fail \(error)")
+        }
+    }
+    #endif
 
     func abort(sessionId: String) async throws {
         try await ensureConnected()

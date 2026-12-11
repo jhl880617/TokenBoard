@@ -222,6 +222,60 @@ def health_status(force: bool = False) -> dict:
     return {"ok": True, "model": model_name(), "titleUpdates": True}
 
 
+_VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$")
+
+
+def normalize_model(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("invalid model")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("/") or not _VALID_MODEL_RE.fullmatch(cleaned):
+        raise ValueError("invalid model")
+    return cleaned
+
+
+def available_models(force: bool = False) -> dict:
+    if chat_backend() != "pi":
+        return {"ok": True, "models": [], "current": model_name()}
+    pi_bin = pi_executable()
+    if not pi_bin:
+        ok, current = _probe_pi_model(force=force)
+        return {"ok": ok, "models": [], "current": current}
+    items: list[dict] = []
+    try:
+        proc = subprocess.run(
+            [pi_bin, "--list-models"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=_pi_env(),
+            cwd=tempfile.gettempdir(),
+        )
+        if proc.returncode == 0:
+            for raw_line in proc.stdout.splitlines():
+                cols = raw_line.split()
+                if len(cols) < 2 or cols[0].lower() == "provider":
+                    continue
+                provider, model = cols[0], cols[1]
+                if not _VALID_MODEL_RE.fullmatch(provider) or not _VALID_MODEL_RE.fullmatch(model):
+                    continue
+                entry = {
+                    "id": f"{provider}/{model}",
+                    "provider": provider,
+                    "model": model,
+                    "contextWindow": _parse_token_count_text(cols[2]) if len(cols) >= 3 else None,
+                }
+                items.append(entry)
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "models": [], "current": model_name()}
+    ok, current = _probe_pi_model(force=force)
+    return {"ok": ok, "models": items, "current": current}
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -829,6 +883,7 @@ def _build_pi_command(
     system_prompt: str,
     prompt_text: str,
     *,
+    model: str | None = None,
     thinking: str | None = None,
     enable_search: bool = True,
 ) -> list[str]:
@@ -849,6 +904,8 @@ def _build_pi_command(
         "--no-context-files",
         "--thinking", resolved_thinking,
     ]
+    if model:
+        cmd.extend(["--model", model])
     if enable_search and ANYSEARCH_EXTENSION_PATH.is_file():
         cmd.extend(["-e", str(ANYSEARCH_EXTENSION_PATH)])
     cmd.extend(["--system-prompt", system_prompt, "--", prompt_text])
@@ -876,6 +933,7 @@ def _is_search_tool(tool_name: str) -> bool:
 def _stream_from_pi(
     upstream_messages: list[dict],
     *,
+    model: str | None = None,
     thinking: str | None = None,
     enable_search: bool = True,
     tool_access_mode: str | None = None,
@@ -899,6 +957,7 @@ def _stream_from_pi(
         pi_bin,
         system_prompt,
         prompt_text,
+        model=model,
         thinking=thinking,
         enable_search=enable_search,
     )
@@ -1250,6 +1309,7 @@ def _stream_chat_iter(
         if chat_backend(base_url) == "pi":
             completed = yield from _stream_from_pi(
                 upstream_messages,
+                model=model,
                 thinking=thinking,
                 enable_search=bool(personalize and web_search),
                 tool_access_mode=tool_access_mode,
@@ -1658,6 +1718,7 @@ class ChatRunManager:
                 if backend_mode == "pi":
                     gen = _stream_from_pi(
                         upstream_messages,
+                        model=model,
                         thinking=thinking,
                         enable_search=bool(personalize and web_search),
                         tool_access_mode=tool_access_mode,

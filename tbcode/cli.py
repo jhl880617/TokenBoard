@@ -23,6 +23,7 @@ from daemon_config import DaemonConfigStore, detect_lan_ipv4, detect_tailscale_i
 import native_server  # noqa: E402
 import pair_qr  # noqa: E402
 from remote_prices import RemotePriceCatalog  # noqa: E402
+import t3_pairing  # noqa: E402
 
 HOME = Path.home()
 CONF = Path(os.environ.get("TOKENBOARD_CONFIG_DIR", HOME / ".config/tokenboard"))
@@ -110,6 +111,10 @@ def _cmd_config(args: argparse.Namespace) -> int:
         updates["tailscaleUrl"] = args.tailscale_url.strip().rstrip("/")
     if args.device_name is not None and args.device_name.strip():
         updates["deviceName"] = args.device_name.strip()
+    if args.t3_tunnel_url is not None:
+        updates["t3TunnelUrl"] = args.t3_tunnel_url.strip().rstrip("/")
+    if args.t3_port is not None:
+        updates["t3Port"] = args.t3_port
 
     cfg = store.save(updates) if updates else store.load()
     port = int(cfg.get("port") or 8766)
@@ -126,6 +131,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
         f"  Tailscale: {'已连接 ' + (ts_info.get('suggestedUrl') or ts_info.get('ip') or '') if ts_info.get('online') else '未连接/未启用'}"
     )
     print(f"  自定义隧道: {cfg.get('tunnelUrl') or '未配置'}")
+    t3 = t3_pairing.status()
+    t3_state = "未检测到" if not t3.get("installed") else ("运行中" if t3.get("running") else "未运行")
+    print(f"  T3 Code   : {t3_state}（端口 {t3.get('port')}，{len(t3.get('routes') or [])} 条线路）")
+    if t3.get("routes"):
+        for route in t3["routes"]:
+            print(f"              {route}")
+    print(f"  T3 隧道   : {cfg.get('t3TunnelUrl') or '自动读取 ~/.cloudflared/config.yml'}")
     if args.lan is not None:
         print(_color("33", f"\n提示：修改 --lan 后需重启本地守护进程生效（服务名：{SERVICE_LABEL}）："))
         print(f'  launchctl kickstart -k "gui/$(id -u)/{SERVICE_LABEL}"')
@@ -213,6 +225,13 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     print(f"  局域网   : {lan_url or '未开启（可用 tbcode config --lan on 打开）'}")
     print(f"  Tailscale: {ts_url or '未检测到（建议开 tailscale serve --bg http://127.0.0.1:8766）'}")
     print(f"  隧道域名 : {tunnel_url or '未配置（可用 tbcode config --tunnel-url https://... 写入）'}")
+    t3 = t3_pairing.status()
+    if t3.get("running"):
+        print(f"  T3 Code  : 已运行，扫码后 App 自动配对（{len(t3.get('routes') or [])} 条线路：{'、'.join(t3.get('routes') or [])}）")
+    elif t3.get("installed"):
+        print("  T3 Code  : 已安装但未运行，扫码后仅连接 TokenBoard 网关")
+    else:
+        print("  T3 Code  : 未检测到，扫码后仅连接 TokenBoard 网关")
 
     show_qr = bool(getattr(args, "qr", False) or (not getattr(args, "no_qr", False) and (args.show_token or sys.stdout.isatty())))
     if show_qr:
@@ -419,6 +438,8 @@ def build_parser() -> argparse.ArgumentParser:
         c.add_argument("--mode", choices=["auto", "lan", "tailscale", "tunnel"], help="默认选路策略")
         c.add_argument("--tailscale-url", help="手动覆盖 Tailscale 地址")
         c.add_argument("--tunnel-url", help="写入自定义公网隧道域名（如 Cloudflare Tunnel）")
+        c.add_argument("--t3-tunnel-url", help="T3 Code 的公网隧道域名（默认读取 Cloudflare 配置中指向 3773 的域名）")
+        c.add_argument("--t3-port", type=int, help="T3 Code 监听端口（默认 3773）")
         c.add_argument("--device-name", help="设备显示名称")
         c.set_defaults(func=_cmd_config)
 

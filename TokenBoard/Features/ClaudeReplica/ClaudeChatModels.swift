@@ -62,6 +62,23 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
     case usage
     case code
 
+    static let orderPreferenceKey = "claudeDockTabOrder"
+    static let defaultOrder: [ClaudeDockTab] = [.chat, .projects, .usage, .code]
+    static var defaultOrderRaw: String { defaultOrder.map(\.rawValue).joined(separator: ",") }
+
+    /// 读取设置页里保存的顺序，缺失的标签补在末尾。
+    static func ordered(raw: String) -> [ClaudeDockTab] {
+        var result: [ClaudeDockTab] = []
+        for part in raw.split(separator: ",") {
+            guard let tab = ClaudeDockTab(rawValue: String(part)), !result.contains(tab) else { continue }
+            result.append(tab)
+        }
+        for tab in allCases where !result.contains(tab) {
+            result.append(tab)
+        }
+        return result
+    }
+
     var id: String { rawValue }
 
     var title: String {
@@ -70,6 +87,15 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
         case .projects: "项目"
         case .usage: "用量"
         case .code: "Code"
+        }
+    }
+
+    var dockAssetName: String {
+        switch self {
+        case .chat: "ClaudeDockChat"
+        case .projects: "ClaudeDockProjects"
+        case .usage: "ClaudeDockUsage"
+        case .code: "ClaudeDockCode"
         }
     }
 

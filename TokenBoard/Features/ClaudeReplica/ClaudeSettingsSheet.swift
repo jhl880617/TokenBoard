@@ -8,6 +8,7 @@ enum ClaudeSettingsRoute: Hashable {
     case features
     case connectors
     case chatChannel
+    case dockTabs
 }
 
 /// Chat 设置页面（个人资料、账单/TokenBoard、通知、隐私、在线检测与外观）。
@@ -51,6 +52,8 @@ struct ClaudeSettingsSheet: View {
                                              onConnectionSaved: onConnectionSaved)
                     case .chatChannel:
                         ClaudeChatChannelPage(store: store, dashboardStore: dashboardStore)
+                    case .dockTabs:
+                        ClaudeDockTabsPage()
                     }
                 }
         }
@@ -74,6 +77,8 @@ struct ClaudeSettingsSheet: View {
                 targetRoute = .connectors
             } else if args.contains("--claude-chat-channel-demo") || args.contains("--claude-chat-channel-direct-demo") {
                 targetRoute = .chatChannel
+            } else if args.contains("--claude-dock-tabs") {
+                targetRoute = .dockTabs
             } else {
                 targetRoute = nil
             }
@@ -270,6 +275,13 @@ struct ClaudeSettingsSheet: View {
                 }
                 .menuOrder(.fixed)
             }
+            rowDivider
+            Button {
+                navPath.append(.dockTabs)
+            } label: {
+                rowContent(icon: ClaudeGlyph.sort.image, title: "标签栏顺序") { chevron }
+            }
+            .buttonStyle(.plain)
             rowDivider
             rowContent(icon: ClaudeGlyph.haptics.image, title: "触感反馈") {
                 Toggle("触感反馈", isOn: $hapticsEnabled)
@@ -741,6 +753,99 @@ struct ClaudeFeaturesPage: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
+    }
+}
+
+private struct ClaudeDockTabsPage: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(ClaudeDockTab.orderPreferenceKey) private var orderRaw = ClaudeDockTab.defaultOrderRaw
+    @State private var order: [ClaudeDockTab] = []
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("调整底部标签栏的显示顺序，保存后立即生效。")
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(order.enumerated()), id: \.element) { index, tab in
+                        row(tab: tab, index: index)
+                        if index + 1 < order.count {
+                            ClaudeDivider(leading: 20, trailing: 20)
+                        }
+                    }
+                }
+                .claudeCard()
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+            }
+            .padding(.bottom, 36)
+        }
+        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .navigationTitle("标签栏顺序")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
+                    dismiss()
+                }
+            }
+        }
+        .onAppear {
+            if order.isEmpty { order = ClaudeDockTab.ordered(raw: orderRaw) }
+        }
+    }
+
+    private func row(tab: ClaudeDockTab, index: Int) -> some View {
+        HStack(spacing: 14) {
+            Image(tab.dockAssetName)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 22, height: 22)
+                .foregroundStyle(ClaudePalette.mutedInk)
+            Text(tab.title)
+                .font(BoardFont.sans(16.5))
+                .foregroundStyle(ClaudePalette.ink)
+            Spacer(minLength: 8)
+            arrowButton(systemName: "chevron.up", enabled: index > 0) {
+                move(index, by: -1)
+            }
+            .accessibilityLabel("上移\(tab.title)")
+            arrowButton(systemName: "chevron.down", enabled: index + 1 < order.count) {
+                move(index, by: 1)
+            }
+            .accessibilityLabel("下移\(tab.title)")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    private func arrowButton(systemName: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(enabled ? ClaudePalette.secondaryInk : ClaudePalette.placeholderInk.opacity(0.4))
+                .frame(width: 34, height: 34)
+                .background(Capsule().fill(ClaudePalette.composerPlusFill))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private func move(_ index: Int, by offset: Int) {
+        let target = index + offset
+        guard order.indices.contains(index), order.indices.contains(target) else { return }
+        ClaudeHaptics.impact()
+        withAnimation(.snappy(duration: 0.18)) {
+            order.swapAt(index, target)
+        }
+        orderRaw = order.map(\.rawValue).joined(separator: ",")
     }
 }
 

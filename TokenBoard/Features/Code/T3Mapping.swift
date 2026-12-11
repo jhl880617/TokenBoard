@@ -117,7 +117,8 @@ enum T3Mapping {
                     : engine,
                 timestamp: message.t3String("createdAt") ?? message.t3String("updatedAt") ?? "",
                 toolCall: nil,
-                attachments: attachments.isEmpty ? nil : attachments
+                attachments: attachments.isEmpty ? nil : attachments,
+                runId: message.t3String("runId")
             ),
             ordinal: message.t3Int("ordinal") ?? Int.max
         )
@@ -155,7 +156,9 @@ enum T3Mapping {
         return CodeTimelineAttachment(
             kind: type == "image" ? "image" : "file",
             name: name,
-            mimeType: value.t3String("mimeType") ?? "application/octet-stream"
+            mimeType: value.t3String("mimeType") ?? "application/octet-stream",
+            id: value.t3String("id"),
+            sizeBytes: value.t3Int("sizeBytes")
         )
     }
 
@@ -219,7 +222,8 @@ enum T3Mapping {
                     sourceClient: source ?? engine,
                     timestamp: timestamp,
                     toolCall: toolCall,
-                    attachments: attachments
+                    attachments: attachments,
+                    runId: item.t3String("runId")
                 ),
                 ordinal: ordinal
             )
@@ -440,6 +444,24 @@ enum T3Mapping {
         return nil
     }
 
+    /// 与 T3 的 resolveThreadListStatus 同优先级：审批 > 提问 > 访客请求 > 连接 > 运行 > 失败 > 就绪。
+    static func listStatus(row: CodeJSONValue, pending: Bool) -> String {
+        if row.t3Bool("hasPendingApprovals") == true { return "approval" }
+        if row.t3Bool("hasPendingUserInput") == true { return "input" }
+        if (row.t3Int("pendingGuestMessageCount") ?? 0) > 0 { return "request" }
+        let runtime = row.field("runtime")
+        let runtimeStatus = runtime?.t3String("status") ?? row.t3String("status") ?? ""
+        if runtimeStatus == "running", row.t3Bool("blockedOnThreadWait") == true { return "waiting" }
+        if runtimeStatus == "preparing" { return "preparing" }
+        if ["queued", "starting", "running", "waiting"].contains(runtimeStatus) { return "working" }
+        if runtimeStatus == "idle" { return "waiting" }
+        if runtimeStatus == "failed" {
+            return row.t3String("lastErrorClass") == "usage_limit" ? "limited" : "failed"
+        }
+        if pending { return "approval" }
+        return "ready"
+    }
+
     static func isRunning(row: CodeJSONValue) -> Bool {
         let status = row.t3String("status") ?? ""
         if activeStatuses.contains(status) { return true }
@@ -489,34 +511,101 @@ enum T3Mapping {
         )
         summary.engineLabel = providerLabel ?? instanceId
         summary.pinnedAt = row.t3String("pinnedAt")
+        summary.pinOrderKey = row.t3String("pinOrderKey")
         summary.snoozedUntil = row.t3String("snoozedUntil")
         summary.settled = row.t3String("settledAt") != nil || row.t3String("settledOverride") == "settled"
         summary.unread = isUnread(row: row)
         summary.runtimeMode = row.t3String("runtimeMode")
         summary.interactionMode = row.t3String("interactionMode")
         summary.projectId = row.t3String("projectId")
+        summary.listStatus = T3Mapping.listStatus(row: row, pending: pending)
+        summary.lastError = row.t3String("lastError")
+        summary.activityStartedAt = row.t3String("activityRunStartedAt")
+            ?? row.field("latestRun")?.t3String("startedAt")
         return summary
+    }
+
+    /// T3 的 schedule 是个判别联合，转成一句人读的说明。
+    static func scheduleText(_ value: CodeJSONValue?) -> String {
+        guard let value else { return "未设定" }
+        switch value.t3String("type") ?? "" {
+        case "interval":
+            let ms = value.t3Int("everyMs") ?? 0
+            let minutes = max(1, ms / 60_000)
+            if minutes < 60 { return "每 \(minutes) 分钟" }
+            if minutes % 60 == 0 && minutes < 1440 { return "每 \(minutes / 60) 小时" }
+            let days = minutes / 1440
+            return days * 1440 == minutes ? "每 \(days) 天" : "每 \(minutes) 分钟"
+        case "fixed_time":
+            let time = value.t3String("timeOfDay") ?? ""
+            let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+            let weekdays = value.t3Array("weekdays").compactMap { $0.intValue }
+                .sorted()
+                .compactMap { $0 >= 0 && $0 < 7 ? names[$0] : nil }
+            return weekdays.isEmpty ? "每天 \(time)" : "\(weekdays.joined(separator: "、")) \(time)"
+        case "once":
+            return "执行一次 \(value.t3String("runAt") ?? "")"
+        default:
+            return "未设定"
+        }
+    }
+
+    static func scheduledTask(_ row: CodeJSONValue) -> CodeScheduledTask? {
+        guard let id = row.t3String("id"), let title = row.t3String("title") else { return nil }
+        return CodeScheduledTask(
+            id: id,
+            title: title,
+            prompt: row.t3String("prompt") ?? "",
+            enabled: row.t3Bool("enabled") ?? false,
+            scheduleText: scheduleText(row.field("schedule")),
+            nextRunAt: row.t3String("nextRunAt"),
+            lastRunStatus: row.t3String("lastRunStatus"),
+            lastRunError: row.t3String("lastRunError"),
+            runCount: row.t3Int("runCount") ?? 0
+        )
     }
 
     static func projects(shell: CodeJSONValue?, sessions: [CodeSessionSummary]) -> [CodeProject] {
         guard let shell else { return [] }
         var counts: [String: Int] = [:]
+        var latest: [String: String] = [:]
         for session in sessions where session.archived != true {
+            if let id = session.projectId {
+                latest[id] = max(latest[id] ?? "", session.updatedAt)
+            }
             if let id = session.projectId { counts[id, default: 0] += 1 }
         }
         return shell.t3Array("projects").compactMap { row in
             guard let id = row.t3String("id") else { return nil }
             let root = row.t3String("workspaceRoot") ?? ""
+            var icon: CodeProjectIcon? = nil
+            if let iconRow = row.field("projectIcon"),
+               let kindRaw = iconRow.t3String("kind"),
+               let kind = CodeProjectIcon.Kind(rawValue: kindRaw) {
+                icon = CodeProjectIcon(
+                    kind: kind,
+                    name: iconRow.t3String("name"),
+                    text: iconRow.t3String("text"),
+                    emoji: iconRow.t3String("emoji"),
+                    color: iconRow.t3String("color")
+                )
+            }
             return CodeProject(
                 id: id,
                 title: row.t3String("title") ?? (root.isEmpty ? "未命名项目" : URL(fileURLWithPath: root).lastPathComponent),
                 workspaceRoot: root,
                 pinned: row.t3String("pinnedAt") != nil || row.t3Bool("pinned") == true,
-                sessionCount: counts[id] ?? 0
+                sessionCount: counts[id] ?? 0,
+                faviconPath: row.t3String("faviconPath"),
+                icon: icon
             )
         }
         .sorted { lhs, rhs in
             if lhs.pinned != rhs.pinned { return lhs.pinned }
+            // T3 默认按项目最新活动排序，不按标题。
+            let left = latest[lhs.id] ?? ""
+            let right = latest[rhs.id] ?? ""
+            if left != right { return left > right }
             return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
     }
@@ -524,7 +613,8 @@ enum T3Mapping {
     /// T3 用「上次看过的时间」判断未读：最近一轮结束时间比它新就是未读。
     private static func isUnread(row: CodeJSONValue) -> Bool {
         guard let completed = row.field("latestRun")?.t3String("completedAt") else { return false }
-        guard let visited = row.t3String("lastVisitedAt") else { return true }
+        // T3 的 isUnread：没访问记录就算已读，否则从未点开过的线程会全部亮未读。
+        guard let visited = row.t3String("lastVisitedAt") else { return false }
         return timestamp(completed) > timestamp(visited)
     }
 
@@ -535,12 +625,23 @@ enum T3Mapping {
         return fractional.date(from: raw)?.timeIntervalSince1970 ?? 0
     }
 
+    /// 与 T3 的 isListedThreadLineage 一致：子代理、旁聊、工作流步骤线程不单独列（分叉 fork 要列）。
+    private static func isHiddenLineage(_ row: CodeJSONValue) -> Bool {
+        let lineage = row.t3Object("lineage")
+        if lineage["relationshipToParent"]?.stringValue == "subagent" { return true }
+        if lineage["sideChat"]?.boolValue == true { return true }
+        if lineage["workflowStep"]?.boolValue == true { return true }
+        return false
+    }
+
     static func sessions(shell: CodeJSONValue?, config: CodeJSONValue?) -> [CodeSessionSummary] {
         guard let shell else { return [] }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
         var result: [CodeSessionSummary] = []
         for row in shell.t3Array("threads") {
+            // 子代理线程挂在父线程下，T3 的主列表不单独列它们（本机 133 条里有 96 条是这种）。
+            guard !isHiddenLineage(row) else { continue }
             guard let summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],
@@ -550,6 +651,7 @@ enum T3Mapping {
             result.append(summary)
         }
         for row in shell.t3Array("archivedThreads") {
+            guard !isHiddenLineage(row) else { continue }
             guard let summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],

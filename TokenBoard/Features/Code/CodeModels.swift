@@ -192,6 +192,13 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var runtimeMode: String? = nil
     var interactionMode: String? = nil
     var projectId: String? = nil
+    /// 列表行状态，取值照 T3 的 resolveThreadListStatus：working/preparing/waiting/failed/limited/approval/input/request/ready。
+    var listStatus: String? = nil
+    var lastError: String? = nil
+    /// T3 的置顶顺序键，置顶组按它排，不按时间。
+    var pinOrderKey: String? = nil
+    /// 运行开始时间，用来在行尾走计时，和 T3 一致。
+    var activityStartedAt: String? = nil
 
     var engineDisplayName: String {
         if let engineLabel, !engineLabel.isEmpty { return engineLabel }
@@ -238,6 +245,8 @@ struct CodeTimelineAttachment: Codable, Hashable, Sendable {
     let kind: String
     let name: String
     let mimeType: String
+    var id: String? = nil
+    var sizeBytes: Int? = nil
 }
 
 struct CodeAttachmentUpload: Encodable, Identifiable, Equatable, Sendable {
@@ -284,6 +293,8 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var timestamp: String
     var toolCall: CodeToolCall?
     var attachments: [CodeTimelineAttachment]? = nil
+    /// 所属 run，用于把同一条消息的重复投递合并成一个气泡。
+    var runId: String? = nil
 }
 
 struct CodeApprovalRequest: Codable, Identifiable, Hashable, Sendable {
@@ -510,6 +521,19 @@ struct CodeSessionsListResponse: Codable, Sendable {
     var projects: [CodeProject]? = nil
 }
 
+/// T3 的项目图标：自选 lucide / emoji / 文字缩写，颜色是调色板 token。
+struct CodeProjectIcon: Codable, Hashable, Sendable {
+    enum Kind: String, Codable, Hashable, Sendable {
+        case lucide, emoji, monogram
+    }
+
+    var kind: Kind
+    var name: String? = nil
+    var text: String? = nil
+    var emoji: String? = nil
+    var color: String? = nil
+}
+
 /// 项目 = Mac 上一个工作目录，会话都挂在项目下。
 struct CodeProject: Codable, Identifiable, Hashable, Sendable {
     let id: String
@@ -517,6 +541,44 @@ struct CodeProject: Codable, Identifiable, Hashable, Sendable {
     var workspaceRoot: String
     var pinned: Bool = false
     var sessionCount: Int = 0
+    var faviconPath: String? = nil
+    var icon: CodeProjectIcon? = nil
+
+    /// 没有归属项目的会话在筛选器里的合成 id。
+    static let noProjectFilterID = "__no_project__"
+
+    var isNoProject: Bool {
+        if title == "No project" || title == "无项目" { return true }
+        let trimmed = workspaceRoot.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return trimmed.hasSuffix(".t3/scratch")
+    }
+
+    var displayTitle: String { isNoProject ? "无项目" : title }
+
+    var iconCacheKey: String {
+        [
+            id,
+            faviconPath ?? "",
+            icon?.kind.rawValue ?? "",
+            icon?.name ?? "",
+            icon?.text ?? "",
+            icon?.emoji ?? "",
+            icon?.color ?? "",
+        ].joined(separator: "|")
+    }
+}
+
+/// Mac 上的定时任务（T3 的 scheduled task）。
+struct CodeScheduledTask: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    var title: String
+    var prompt: String
+    var enabled: Bool
+    var scheduleText: String
+    var nextRunAt: String? = nil
+    var lastRunStatus: String? = nil
+    var lastRunError: String? = nil
+    var runCount: Int = 0
 }
 
 struct CodeSSEEvent: Decodable, Sendable {
@@ -538,6 +600,25 @@ enum CodeSessionFilter: String, CaseIterable, Identifiable, Sendable {
 
 #if DEBUG
 enum CodeDemoFixtures {
+    static let demoProjects: [CodeProject] = [
+        CodeProject(
+            id: "demo-project-design", title: "Design", workspaceRoot: "/Users/demo/Projects/Design",
+            sessionCount: 1, icon: CodeProjectIcon(kind: .emoji, emoji: "🎨", color: "pink")
+        ),
+        CodeProject(
+            id: "demo-project-tokenboard", title: "TokenBoard-iOS", workspaceRoot: "/Users/demo/Projects/TokenBoard-iOS",
+            sessionCount: 2, icon: CodeProjectIcon(kind: .monogram, text: "TB", color: "blue")
+        ),
+        CodeProject(
+            id: "demo-project-agent", title: "AgentConfig", workspaceRoot: "/Users/demo/Projects/AgentConfig",
+            sessionCount: 1, icon: CodeProjectIcon(kind: .lucide, name: "terminal", color: "emerald")
+        ),
+        CodeProject(
+            id: "demo-project-none", title: "No project", workspaceRoot: "/Users/tao-xu/.t3/scratch",
+            sessionCount: 0, icon: CodeProjectIcon(kind: .lucide, name: "message-square-dashed", color: "gray")
+        ),
+    ]
+
     static let demoSessions: [CodeSessionSummary] = [
         CodeSessionSummary(
             id: "demo-antigravity-code", engine: "antigravity", cwd: "/Users/demo/Projects/Design",

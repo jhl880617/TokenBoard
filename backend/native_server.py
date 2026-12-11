@@ -40,6 +40,7 @@ if __package__:
     from .fx_rates import FxRateStore
     from .quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
     from .remote_prices import RemotePriceCatalog
+    from . import t3_pairing
     from .workbuddy_points import WorkBuddyPoints
 else:
     from balance_sources import BalanceSourceStore, fetch_vpn_subscription, probe_source
@@ -60,6 +61,7 @@ else:
     from fx_rates import FxRateStore
     from quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
     from remote_prices import RemotePriceCatalog
+    import t3_pairing
     from workbuddy_points import WorkBuddyPoints
 
 HOME = Path.home()
@@ -867,7 +869,9 @@ def make_handler(source, secret, chat_store=None):
                 "/api/v1/widget",
                 "/api/v1/prices",
                 "/api/v1/sources",
+                "/api/v1/t3/pairing",
                 "/api/v1/chat/health",
+                "/api/v1/chat/models",
                 "/api/v1/chat/profile",
                 "/api/v1/chat/sessions",
             ) and session_id is None and not is_chat_events:
@@ -882,11 +886,18 @@ def make_handler(source, secret, chat_store=None):
                 if hasattr(source, "prices_payload"):
                     return self._send_json(200, source.prices_payload())
                 return self._send_json(200, {"fxUsdCny": 7.0, "official": [], "custom": [], "unpriced": []})
+            if path == "/api/v1/t3/pairing":
+                return self._send_json(200, t3_pairing.pairing_payload())
             if path == "/api/v1/chat/health":
                 qs = parse_qs(parts.query)
                 force_raw = (qs.get("force") or [""])[0].strip().lower()
                 force = force_raw in ("1", "true", "yes")
                 return self._send_json(200, chat_service.health_status(force=force))
+            if path == "/api/v1/chat/models":
+                qs = parse_qs(parts.query)
+                force_raw = (qs.get("force") or [""])[0].strip().lower()
+                force = force_raw in ("1", "true", "yes")
+                return self._send_json(200, chat_service.available_models(force=force))
             if path == "/api/v1/chat/profile":
                 return self._send_json(200, _chat_store().get_profile())
             if path == "/api/v1/chat/sessions":
@@ -1215,6 +1226,10 @@ def make_handler(source, secret, chat_store=None):
                 not session_id or incognito or not isinstance(retry_message_id, str) or not retry_message_id
             ):
                 return self._send(400, b'{"error":"bad retry request"}')
+            try:
+                model = chat_service.normalize_model(body.get("model"))
+            except ValueError:
+                return self._send_json(400, {"error": "请填写有效模型"})
             thinking = body.get("thinking")
             if thinking is not None:
                 if not isinstance(thinking, str) or thinking.strip().lower() not in chat_service.VALID_THINKING_LEVELS:
@@ -1250,6 +1265,7 @@ def make_handler(source, secret, chat_store=None):
                 message=message,
                 history=history,
                 incognito=incognito,
+                model=model,
                 thinking=thinking,
                 editing_message_id=editing_message_id,
                 retry_message_id=retry_message_id,
