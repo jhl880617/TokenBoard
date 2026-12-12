@@ -241,7 +241,7 @@ struct CodeQRScannerSheet: View {
                         ClaudeHaptics.impact()
                         torchOn.toggle()
                     } label: {
-                        Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                        (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(torchOn ? BoardTheme.accent : .white)
                             .frame(width: 44, height: 44)
@@ -399,7 +399,7 @@ struct GenericQRScannerSheet: View {
                             ClaudeHaptics.impact()
                             torchOn.toggle()
                         } label: {
-                            Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                            (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(torchOn ? BoardTheme.accent : .white)
                                 .frame(width: 44, height: 44)

@@ -234,7 +234,7 @@ struct CodeSessionComposerHost: View {
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                     if run.attachmentCount > 0 {
-                        Label("\(run.attachmentCount)", systemImage: "paperclip")
+                        Label { Text("\(run.attachmentCount)") } icon: { ClaudeGlyph.paperclip.sized(13) }
                             .font(BoardFont.sans(11))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
@@ -426,7 +426,7 @@ struct CodeSessionComposerHost: View {
             HStack(spacing: 8) {
                 ForEach(pendingAttachments) { item in
                     HStack(spacing: 6) {
-                        Label(item.name, systemImage: item.kind == "image" ? "photo" : "paperclip")
+                        Label { Text(item.name) } icon: { (item.kind == "image" ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13) }
                             .lineLimit(1)
                             .frame(maxWidth: 150)
                         Button {

@@ -136,7 +136,7 @@ struct CodeSessionTranscriptContent: View {
                         guard let id = attachment.id else { return }
                         Task { previewFileURL = await store.attachmentFileURL(id: id, name: attachment.name) }
                     } label: {
-                        Label(attachment.name, systemImage: "paperclip")
+                        Label { Text(attachment.name) } icon: { ClaudeGlyph.paperclip.sized(13) }
                             .font(BoardFont.sans(12))
                             .lineLimit(1)
                             .foregroundStyle(ClaudePalette.secondaryInk)

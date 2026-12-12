@@ -345,7 +345,7 @@ public struct ActivityHeatmap: View {
                                     scrollTarget = HeatmapScrollTarget(column: today / 7, tick: scrollTarget.tick + 1)
                                 }
                             } label: {
-                                Image(systemName: "calendar")
+                                ClaudeGlyph.calendar.sized(18)
                                     .font(.system(size: axisSize + 1, weight: .medium))
                                     .foregroundStyle(style.text)
                                     .frame(width: 26, height: 26)
@@ -474,7 +474,7 @@ public struct ActivityHeatmap: View {
             // The streak's label on a glass chip, the flame lit in the accent while the streak is alive.
             PieceLiquidGroup {
                 HStack(spacing: 5) {
-                    Image(systemName: alive ? "flame.fill" : "flame")
+                    (alive ? ClaudeGlyph.fire : ClaudeGlyph.flame).sized(14)
                         .font(BoardFont.font(metaSize, weight: .medium))
                         .foregroundStyle(alive && !redactionReasons.contains(.placeholder) ? style.accent : style.secondary)
                         .symbolEffect(.bounce, value: reduceMotion ? 0 : summary.currentStreak)

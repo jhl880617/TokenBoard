@@ -223,7 +223,7 @@ struct ClaudeCodeModeView: View {
     private func remoteMatchLabel(_ match: T3ThreadSearchMatch) -> some View {
         let session = codeStore.sessions.first { $0.id == match.threadId }
         return HStack(spacing: 12) {
-            Image(systemName: match.source == "user" ? "person" : "sparkles")
+            (match.source == "user" ? ClaudeGlyph.user : ClaudeGlyph.sparkles).sized(ClaudeGlyph.Size.inline)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(ClaudePalette.secondaryInk)
                 .frame(width: 24)
@@ -662,7 +662,7 @@ struct ClaudeCodeModeView: View {
 
         let row = HStack(spacing: 12) {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: "laptopcomputer")
+                ClaudeGlyph.laptop.image
                     .font(.system(size: 18, weight: .regular))
                     .foregroundStyle(ClaudePalette.mutedInk)
                     .frame(width: 24, height: 24)
@@ -753,7 +753,7 @@ struct ClaudeCodeModeView: View {
                         size: 14
                     )
                 } else {
-                    Image(systemName: "square.grid.2x2")
+                    ClaudeGlyph.grid.image
                         .font(.system(size: 12.5, weight: .medium))
                         .accessibilityHidden(true)
                 }
@@ -845,7 +845,7 @@ struct ClaudeCodeModeView: View {
                     .foregroundStyle(ClaudePalette.placeholderInk)
                 Spacer()
                 if group.collapsible {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    (expanded ? ClaudeGlyph.down : ClaudeGlyph.chevron).sized(ClaudeGlyph.Size.inline)
                         .font(.system(size: 10, weight: .semibold))
                 }
             }
@@ -1071,7 +1071,7 @@ struct ClaudeCodeModeView: View {
         case "waiting":
             Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
         case "failed":
-            Image(systemName: "exclamationmark.circle.fill")
+            ClaudeGlyph.alertCircle.sized(13)
                 .font(.system(size: 13))
                 .foregroundStyle(ClaudePalette.destructive)
                 .accessibilityLabel("失败")
@@ -1079,7 +1079,7 @@ struct ClaudeCodeModeView: View {
             Text("限额").font(BoardFont.sans(12, weight: .medium)).foregroundStyle(ClaudePalette.claudeCoral)
         default:
             if session.unread == true {
-                Image(systemName: "checkmark.circle.fill")
+                ClaudeGlyph.seal.sized(13)
                     .font(.system(size: 13))
                     .foregroundStyle(ClaudePalette.statusGreen)
                     .accessibilityLabel("已完成，未读")

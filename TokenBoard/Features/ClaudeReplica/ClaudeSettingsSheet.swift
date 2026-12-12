@@ -437,7 +437,7 @@ struct ClaudePrivacyPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(spacing: 0) {
-                    ClaudeSettingsRowContent(icon: Image(systemName: "internaldrive"), title: "本地缓存") {
+                    ClaudeSettingsRowContent(icon: ClaudeGlyph.drive.image, title: "本地缓存") {
                         Text("\(store.sessions.count) 个会话 · \(store.cachedMessageCount) 条消息")
                             .font(BoardFont.sans(15))
                             .foregroundStyle(ClaudePalette.secondaryInk)
@@ -450,7 +450,7 @@ struct ClaudePrivacyPage: View {
                             syncFeedback = store.errorBanner == nil ? "已同步最新会话" : "同步失败"
                         }
                     } label: {
-                        ClaudeSettingsRowContent(icon: Image(systemName: "arrow.triangle.2.circlepath"), title: "同步历史") {
+                        ClaudeSettingsRowContent(icon: ClaudeGlyph.sync.image, title: "同步历史") {
                             if store.isLoadingSessions {
                                 ProgressView().controlSize(.small)
                             } else if let syncFeedback {
@@ -758,11 +758,11 @@ private struct ClaudeDockTabsPage: View {
                     .background(Capsule().fill(ClaudePalette.composerPlusFill))
                     .padding(.trailing, 4)
             }
-            arrowButton(systemName: "chevron.up", enabled: index > 0) {
+            arrowButton(glyph: .up, enabled: index > 0) {
                 move(index, by: -1)
             }
             .accessibilityLabel("上移\(tab.title)")
-            arrowButton(systemName: "chevron.down", enabled: index + 1 < order.count) {
+            arrowButton(glyph: .down, enabled: index + 1 < order.count) {
                 move(index, by: 1)
             }
             .accessibilityLabel("下移\(tab.title)")
@@ -783,10 +783,9 @@ private struct ClaudeDockTabsPage: View {
         hiddenRaw = ClaudeDockTab.allCases.filter { next.contains($0) }.map(\.rawValue).joined(separator: ",")
     }
 
-    private func arrowButton(systemName: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    private func arrowButton(glyph: ClaudeGlyph, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 14, weight: .semibold))
+            glyph.sized(14)
                 .foregroundStyle(enabled ? ClaudePalette.secondaryInk : ClaudePalette.placeholderInk.opacity(0.4))
                 .frame(width: 34, height: 34)
                 .background(Capsule().fill(ClaudePalette.composerPlusFill))
@@ -879,7 +878,7 @@ struct ClaudeConnectorsPage: View {
                     showsBalanceSources = true
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "creditcard")
+                        ClaudeGlyph.creditCard.image
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(BoardTheme.accent)
                             .frame(width: 24)

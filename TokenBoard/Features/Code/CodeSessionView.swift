@@ -16,7 +16,6 @@ struct CodeSessionView: View {
     @State private var showsDiff = false
     @State private var showsNewSession = false
     @State private var createdSessionID: String?
-    @State private var showsHeaderBlur = false
     @State private var showsRenameAlert = false
     @State private var renameDraft = ""
     @State private var activityID: String?
@@ -28,6 +27,7 @@ struct CodeSessionView: View {
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
+    @State private var transcriptLanded = false
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
     @State private var sharingText: IdentifiableCodeText?
@@ -74,8 +74,11 @@ struct CodeSessionView: View {
             .padding(.horizontal, 18)
             .padding(.top, 8)
             .padding(.bottom, 12)
+            // 落地前先不画：否则会先看到半空内容再被拉到最底。
+            .opacity(transcriptLanded ? 1 : 0)
         }
         .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .defaultScrollAnchor(debugScrollToTop ? .top : .bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
         .onAppear {
             followsLatest = !debugScrollToTop
@@ -93,15 +96,6 @@ struct CodeSessionView: View {
         } action: { _, away in
             awayFromBottom = away
             if isReadingWithGesture { followsLatest = !away }
-        }
-        // 只用一个开关：滚动时不再每次位置变化都写状态，避免整页 body 跟着重算。
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > 2
-        } action: { _, scrolledUnder in
-            guard scrolledUnder != showsHeaderBlur else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) {
-                showsHeaderBlur = scrolledUnder
-            }
         }
         .onScrollPhaseChange { _, phase in
             switch phase {
@@ -131,18 +125,23 @@ struct CodeSessionView: View {
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         }
         .onChange(of: sessionID) { _, _ in
+            transcriptLanded = false
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
         }
         .onChange(of: store.isSessionLoading) { _, loading in
             guard !loading, !debugScrollToTop else { return }
-            Task { await pinToBottom(proxy) }
+            Task {
+                await pinToBottom(proxy)
+                transcriptLanded = true
+            }
         }
+        .padding(.top, -topInset)
+        // 顺序很重要：先上移，再挂背景，否则背景会被一起推出屏幕。
         .overlay(alignment: .top) {
             topHeaderBackdrop
         }
-        .padding(.top, -topInset)
         .overlay(alignment: .top) {
             topHeaderBar
         }
@@ -171,6 +170,11 @@ struct CodeSessionView: View {
                 if abs(y - footerTop) > 0.5 { footerTop = y }
             }
         }
+        .task(id: sessionID) {
+            // 1.2s 还没落地就直接显示，不能因为一次异常永久白屏。
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if !transcriptLanded { transcriptLanded = true }
+        }
         .coordinateSpace(name: "claude-chat")
         .overlay {
             if awayFromBottom && footerTop > 31 {
@@ -181,10 +185,12 @@ struct CodeSessionView: View {
         }
         .task(id: sessionID) {
             // 进会话先无条件贴底：历史消息是异步分页灌进来的，靠 initialOffset 会停在半空。
+            transcriptLanded = false
             followsLatest = true
             isReadingWithGesture = false
             await store.openSession(sessionID)
             await pinToBottom(proxy)
+            transcriptLanded = true
             if store.timeline.contains(where: { $0.scheduledTaskId != nil }) && store.scheduledTasks.isEmpty {
                 await store.loadScheduledTasks()
             }
@@ -217,46 +223,31 @@ struct CodeSessionView: View {
 
     private var topHeaderBackdrop: some View {
         // 羽化段拉长到 46pt，并用多段渐出代替两段直落，边缘才不会出现一条硬线。
-        let solidBottom = max(1, topInset + 34)
-        let feather: CGFloat = 46
+        // 这个 overlay 被外层 .padding(.top, -topInset) 一起上移了 topInset，
+        // 所以本地坐标要补回一份，屏幕上才会在标题栏底下实心、再往后羽化。
+        let solidBottom = max(1, topInset + 54)
+        let feather: CGFloat = 22
         let totalHeight = solidBottom + feather
         let solidStop = Double(solidBottom / totalHeight)
         func stop(_ offset: CGFloat) -> Double {
             Double(min(totalHeight, solidBottom + feather * offset) / totalHeight)
         }
-        let headerAlpha = 0.97
-        return ZStack {
-            Rectangle()
-                .fill(.thinMaterial)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: solidStop),
-                            .init(color: .black.opacity(0.62), location: stop(0.34)),
-                            .init(color: .black.opacity(0.26), location: stop(0.68)),
-                            .init(color: .clear, location: 1)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-                .opacity(showsHeaderBlur ? 1 : 0)
-
-            LinearGradient(
+        // 不用 .thinMaterial：那是实时背景模糊，滚动时每帧都要重新采样，长对话一滑就卡。
+        // 单层多段渐变已经够柔和，且是静态图层。
+        return LinearGradient(
                 stops: [
-                    .init(color: ClaudePalette.canvas.opacity(headerAlpha), location: 0),
-                    .init(color: ClaudePalette.canvas.opacity(headerAlpha - 0.04), location: solidStop),
-                    .init(color: ClaudePalette.canvas.opacity(0.84), location: stop(0.34)),
-                    .init(color: ClaudePalette.canvas.opacity(0.58), location: stop(0.62)),
-                    .init(color: ClaudePalette.canvas.opacity(0.26), location: stop(0.85)),
+                    .init(color: ClaudePalette.canvas, location: 0),
+                    .init(color: ClaudePalette.canvas, location: solidStop),
+                    .init(color: ClaudePalette.canvas.opacity(0.72), location: stop(0.45)),
+                    .init(color: ClaudePalette.canvas.opacity(0.32), location: stop(0.8)),
                     .init(color: ClaudePalette.canvas.opacity(0), location: 1)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
-        }
         .frame(height: totalHeight)
+        // 再往上顶一段，盖住状态栏后面的滚动内容。
+        .offset(y: -topInset)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

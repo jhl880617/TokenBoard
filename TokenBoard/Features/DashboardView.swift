@@ -90,8 +90,7 @@ struct DashboardView: View {
                                     showsSourcesSheet = true
                                 } label: {
                                     HStack(spacing: 10) {
-                                        Image(systemName: "plus.circle.fill")
-                                            .font(.system(size: 18))
+                                        ClaudeGlyph.plus.sized(18)
                                             .foregroundStyle(BoardTheme.accent)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text("添加 API 余额或机场订阅")
@@ -118,7 +117,7 @@ struct DashboardView: View {
                             .id("dashboard.scroll.footer")
                     } else if let error = store.errorMessage {
                         ContentUnavailableView {
-                            Label { Text("载入失败").font(BoardType.cardTitle) } icon: { Image(systemName: "wifi.exclamationmark") }
+                            Label { Text("载入失败").font(BoardType.cardTitle) } icon: { ClaudeGlyph.wifi.sized(20) }
                         } description: { Text(error).font(BoardType.body) } actions: {
                             Button { Task { await store.load() } } label: { Text("重试").font(BoardType.body) }
                         }
@@ -220,7 +219,7 @@ struct DashboardView: View {
 
     private var onboardingCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("连接你的 Mac", systemImage: "laptopcomputer")
+            Label { Text("连接你的 Mac") } icon: { ClaudeGlyph.laptop.sized(18) }
                 .font(BoardFont.sans(20, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
             Text("在 Mac 终端运行 `tbcode link`，扫码或粘贴链接即可查看用量与额度。")

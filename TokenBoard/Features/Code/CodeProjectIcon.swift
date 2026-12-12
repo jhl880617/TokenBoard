@@ -336,8 +336,7 @@ struct CodeProjectIconView: View {
                 .interpolation(.high)
                 .scaledToFit()
         } else {
-            Image(systemName: "square.dashed")
-                .font(.system(size: size * 0.86, weight: .regular))
+            ClaudeGlyph.squareDashed.sized(size * 0.86)
                 .foregroundStyle(CodeProjectIconPalette.color(for: color))
         }
     }

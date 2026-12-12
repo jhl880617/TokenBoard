@@ -353,11 +353,11 @@ struct TokenBoardOnboardingView: View {
         case .running:
             ProgressView().controlSize(.small)
         case .done:
-            Image(systemName: "checkmark.circle.fill")
+            ClaudeGlyph.seal.sized(18)
                 .font(.system(size: 19))
                 .foregroundStyle(ClaudePalette.statusGreen)
         case .warning:
-            Image(systemName: "exclamationmark.triangle.fill")
+            ClaudeGlyph.warning.sized(18)
                 .font(.system(size: 17))
                 .foregroundStyle(ClaudePalette.claudeCoral)
         }
@@ -371,7 +371,7 @@ struct TokenBoardOnboardingView: View {
                 brandBar
                     .padding(.top, 8)
 
-                Label("网关已连接", systemImage: "checkmark.seal.fill")
+                Label { Text("网关已连接") } icon: { ClaudeGlyph.seal.sized(15) }
                     .font(BoardFont.sans(12.5, weight: .medium))
                     .foregroundStyle(ClaudePalette.statusGreen)
                     .padding(.top, 28)
@@ -482,7 +482,7 @@ struct TokenBoardOnboardingView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "checkmark.circle.fill")
+                ClaudeGlyph.seal.sized(18)
                     .foregroundStyle(BoardTheme.accent)
             }
             .padding(.horizontal, 16)

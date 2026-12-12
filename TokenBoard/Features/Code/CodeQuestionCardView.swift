@@ -58,8 +58,7 @@ struct CodeQuestionCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Image(systemName: "questionmark.bubble")
-                    .font(.system(size: 14, weight: .regular))
+                ClaudeGlyph.help.sized(14)
                     .foregroundStyle(BoardTheme.accent)
                 Text(questions.count > 1 ? "智能体有 \(questions.count) 个问题" : "智能体在问你")
                     .font(BoardFont.sans(14.5, weight: .semibold))
@@ -134,8 +133,7 @@ struct CodeQuestionCardView: View {
                     toggle(question, option)
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: selectionIcon(question: question, selected: selected))
-                            .font(.system(size: 16, weight: .medium))
+                        selectionGlyph(question: question, selected: selected).sized(16)
                             .foregroundStyle(selected ? BoardTheme.accent : ClaudePalette.secondaryInk)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(option.label)
@@ -180,9 +178,9 @@ struct CodeQuestionCardView: View {
         }
     }
 
-    private func selectionIcon(question: CodeQuestion, selected: Bool) -> String {
-        if question.multiSelect { return selected ? "checkmark.square.fill" : "square" }
-        return selected ? "largecircle.filled.circle" : "circle"
+    private func selectionGlyph(question: CodeQuestion, selected: Bool) -> ClaudeGlyph {
+        if question.multiSelect { return selected ? .check : .squareDashed }
+        return selected ? .selectedCircle : .circle
     }
 
     private func toggle(_ question: CodeQuestion, _ option: CodeQuestionOption) {

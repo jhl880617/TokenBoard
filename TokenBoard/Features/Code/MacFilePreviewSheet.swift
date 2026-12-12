@@ -43,7 +43,7 @@ struct MacFilePreviewSheet: View {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let errorText {
             VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 26))
+                ClaudeGlyph.warning.sized(26)
                     .foregroundStyle(ClaudePalette.secondaryInk)
                 Text(errorText)
                     .font(BoardFont.sans(14))

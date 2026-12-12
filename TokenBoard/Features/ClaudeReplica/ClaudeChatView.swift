@@ -20,7 +20,7 @@ struct ClaudeChatView: View {
     var usesSharedConversationControls = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @Environment(\.scenePhase) private var scenePhase
-    @State private var statusBarBlurOpacity = 0.0
+    @State private var showsTopBlur = false
     @State private var previewPath: String?
     @State private var transcriptPosition = ScrollPosition()
     @State private var followsLatest = true
@@ -87,7 +87,7 @@ struct ClaudeChatView: View {
             }
         .coordinateSpace(name: "claude-chat")
         .overlay {
-            if editingMessage == nil && awayFromBottom && !followsLatest && footerTop > 31 {
+            if editingMessage == nil && awayFromBottom && footerTop > 31 {
                 GeometryReader { geometry in
                     jumpToLatestButton.position(x: geometry.size.width / 2, y: footerTop - 31)
                 }
@@ -431,7 +431,7 @@ struct ClaudeChatView: View {
                 )
             }
             .frame(height: topInset)
-            .opacity(statusBarBlurOpacity)
+            .opacity(showsTopBlur ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -552,7 +552,6 @@ struct ClaudeChatView: View {
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .scrollPosition($transcriptPosition)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
-        .defaultScrollAnchor(editingMessage == nil && autoScrollEnabled && followsLatest ? .bottom : nil, for: .sizeChanges)
         .defaultScrollAnchor(.top, for: .alignment)
         .onAppear {
             followsLatest = true
@@ -570,11 +569,11 @@ struct ClaudeChatView: View {
             awayFromBottom = away
             if isReadingWithGesture { followsLatest = !away }
         }
-        .onScrollGeometryChange(for: Double.self) { geometry in
-            let distance = geometry.contentOffset.y + geometry.contentInsets.top
-            return min(1, max(0, Double((distance - toolbarHeight) / 20)))
-        } action: { _, opacity in
-            statusBarBlurOpacity = opacity
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > toolbarHeight + 2
+        } action: { _, scrolledUnder in
+            guard scrolledUnder != showsTopBlur else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) { showsTopBlur = scrolledUnder }
         }
         .onScrollPhaseChange { _, phase in
             switch phase {
@@ -608,8 +607,13 @@ struct ClaudeChatView: View {
             ClaudeHaptics.impact()
             isReadingWithGesture = false
             followsLatest = true
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
-                transcriptPosition.scrollTo(edge: .bottom)
+            // 单次 scrollTo 在长对话里经常停在半空，连着补几次。
+            Task {
+                for attempt in 0..<4 {
+                    transcriptPosition.scrollTo(edge: .bottom)
+                    if attempt < 3 { try? await Task.sleep(nanoseconds: 60_000_000) }
+                }
+                awayFromBottom = false
             }
         } label: {
             ClaudeGlyph.down.sized(25).foregroundStyle(ClaudePalette.iconInk)

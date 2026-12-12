@@ -577,7 +577,7 @@ struct ClaudeReplicaRootView: View {
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "plus.circle.fill")
+                            ClaudeGlyph.plus.sized(18)
                                 .font(.system(size: 18))
                                 .foregroundStyle(ClaudePalette.ink)
                                 .frame(width: 22)
@@ -621,7 +621,7 @@ struct ClaudeReplicaRootView: View {
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "plus.circle.fill")
+                            ClaudeGlyph.plus.sized(18)
                                 .font(.system(size: 18))
                                 .foregroundStyle(ClaudePalette.ink)
                                 .frame(width: 22)

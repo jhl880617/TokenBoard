@@ -78,7 +78,7 @@ struct BalanceSourcesSheet: View {
                             ClaudeHaptics.impact()
                             showsEditor = true
                         } label: {
-                            Label("添加 API 余额或机场订阅", systemImage: "plus")
+                            Label { Text("添加 API 余额或机场订阅") } icon: { ClaudeGlyph.plus.sized(15) }
                                 .font(BoardFont.sans(15.5, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: 48)
@@ -234,8 +234,7 @@ struct BalanceSourcesSheet: View {
                 .foregroundStyle(Color.blue)
                 .frame(width: 28)
         } else {
-            Image(systemName: "creditcard")
-                .font(.system(size: 18, weight: .medium))
+            ClaudeGlyph.creditCard.sized(18)
                 .foregroundStyle(BoardTheme.accent)
                 .frame(width: 28)
         }

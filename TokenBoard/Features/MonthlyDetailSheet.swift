@@ -201,7 +201,7 @@ struct MonthlyDetailSheet: View {
                     .navigationTitle(month.displayTitle)
                 } else {
                     ContentUnavailableView {
-                        Label { Text("暂无月度记录").font(BoardType.cardTitle) } icon: { Image(systemName: "calendar") }
+                        Label { Text("暂无月度记录").font(BoardType.cardTitle) } icon: { ClaudeGlyph.calendar.sized(18) }
                     }
                     .navigationTitle("月度明细")
                 }
@@ -218,12 +218,12 @@ struct MonthlyDetailSheet: View {
                 if recordedMonthCount > 1 {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         monthSwitchButton(
-                            systemName: "chevron.left",
+                            glyph: .back,
                             label: "上一个月",
                             target: olderMonth
                         )
                         monthSwitchButton(
-                            systemName: "chevron.right",
+                            glyph: .chevron,
                             label: "下一个月",
                             target: newerMonth
                         )
@@ -234,7 +234,7 @@ struct MonthlyDetailSheet: View {
     }
 
     private func monthSwitchButton(
-        systemName: String,
+        glyph: ClaudeGlyph,
         label: String,
         target: DailyActivity.Month?
     ) -> some View {
@@ -245,8 +245,7 @@ struct MonthlyDetailSheet: View {
                 currentMonthID = target.id
             }
         } label: {
-            Image(systemName: systemName)
-                .font(.system(size: 14, weight: .semibold))
+            glyph.sized(14)
                 .foregroundStyle(ClaudePalette.iconInk)
                 .opacity(target == nil ? 0.3 : 1)
         }

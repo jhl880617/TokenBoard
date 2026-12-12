@@ -417,7 +417,7 @@ struct ModelPricingView: View {
                 HStack {
                     ClaudeSectionHeader(title: "模型价格库（\(filteredLibrary.count)）", leading: 4, top: 22, bottom: 0)
                     Spacer()
-                    Image(systemName: "chevron.down")
+                    ClaudeGlyph.down.sized(13)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                         .rotationEffect(.degrees(showOfficialSection ? 0 : -90))
@@ -441,7 +441,7 @@ struct ModelPricingView: View {
                         Button {
                             searchQuery = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
+                            ClaudeGlyph.cancelCircle.sized(15)
                                 .font(.system(size: 15))
                                 .foregroundStyle(ClaudePalette.tertiaryInk)
                         }
@@ -789,7 +789,7 @@ private struct ModelPriceEditorSheet: View {
                                         .font(BoardFont.sans(15, weight: .medium))
                                         .foregroundStyle(ClaudePalette.ink)
                                     Spacer(minLength: 8)
-                                    Image(systemName: "chevron.up.chevron.down")
+                                    ClaudeGlyph.upDown.sized(13)
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(ClaudePalette.tertiaryInk)
                                 }
@@ -1065,7 +1065,7 @@ private struct ModelLibraryPickerSheet: View {
                         Button {
                             query = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
+                            ClaudeGlyph.cancelCircle.sized(15)
                                 .font(.system(size: 15))
                                 .foregroundStyle(ClaudePalette.tertiaryInk)
                         }

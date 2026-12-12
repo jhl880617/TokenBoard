@@ -23,7 +23,7 @@ struct CodeAttachmentThumbnail: View {
                 }
                 .buttonStyle(.plain)
             } else if failed {
-                Label(attachment.name, systemImage: "photo.badge.exclamationmark")
+                Label { Text(attachment.name) } icon: { ClaudeGlyph.photo.sized(15) }
                     .font(BoardFont.sans(12))
                     .foregroundStyle(ClaudePalette.placeholderInk)
                     .lineLimit(1)

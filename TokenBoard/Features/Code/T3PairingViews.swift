@@ -389,7 +389,7 @@ struct T3ConnectionCard: View {
             ClaudeDivider(leading: 20, trailing: 20)
             actionRow(title: "扫码配对", image: "CodeMenuQR") { showsScanner = true }
             ClaudeDivider(leading: 20, trailing: 20)
-            actionRow(title: "输入配对码", systemImage: "number") { showsPairing = true }
+            actionRow(title: "输入配对码", image: "ClaudeIconKeypad") { showsPairing = true }
 
             if isConfigured {
                 ClaudeDivider(leading: 20, trailing: 20)
@@ -456,7 +456,7 @@ struct T3ConnectionCard: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "server.rack")
+            ClaudeGlyph.server.image
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(statusColor)
                 .frame(width: 24)
@@ -496,7 +496,7 @@ struct T3ConnectionCard: View {
             draft = T3RouteDraft(id: state.route.url, original: state.route.url)
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: state.route.isLAN ? "wifi" : "globe")
+                (state.route.isLAN ? ClaudeGlyph.wifi : ClaudeGlyph.globe).sized(ClaudeGlyph.Size.text)
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(state.isActive ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
                     .frame(width: 24)
@@ -544,7 +544,7 @@ struct T3ConnectionCard: View {
                 withAnimation(.easeInOut(duration: 0.18)) { showsScopes.toggle() }
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "lock.open")
+                    ClaudeGlyph.lockOpen.image
                         .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24)
@@ -612,17 +612,6 @@ struct T3ConnectionCard: View {
         case .discovered: return "自动发现"
         case .manual: return "手动添加"
         }
-    }
-
-    private func actionRow(
-        title: String,
-        systemImage: String,
-        isDestructive: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        actionRow(title: title, icon: AnyView(
-            Image(systemName: systemImage).font(.system(size: ClaudeGlyph.Size.control, weight: .medium))
-        ), isDestructive: isDestructive, action: action)
     }
 
     private func actionRow(

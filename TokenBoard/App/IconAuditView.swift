@@ -120,7 +120,7 @@ struct IconAuditView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 12) {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "laptopcomputer")
+                    ClaudeGlyph.laptop.sized(16)
                         .font(.system(size: 18, weight: .regular))
                         .foregroundStyle(ClaudePalette.mutedInk)
                         .frame(width: 24, height: 24)

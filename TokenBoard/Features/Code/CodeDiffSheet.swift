@@ -51,7 +51,7 @@ struct CodeDiffSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     if let branch = diff.branch, !branch.isEmpty {
-                        Label(branch, systemImage: "arrow.triangle.branch")
+                        Label { Text(branch) } icon: { ClaudeGlyph.branch.sized(15) }
                             .font(BoardFont.mono(12.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
                             .padding(.horizontal, 10)

@@ -598,7 +598,7 @@ private struct BoardUnavailable: View {
     var message: String? = nil
     var body: some View {
         ContentUnavailableView {
-            Label { Text(title).font(BoardType.cardTitle) } icon: { Image(systemName: "chart.bar.xaxis") }
+            Label { Text(title).font(BoardType.cardTitle) } icon: { ClaudeGlyph.chart.sized(18) }
         } description: {
             if let message { Text(message).font(BoardType.body) }
         }
