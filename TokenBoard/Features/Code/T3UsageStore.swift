@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// T3 用量：直接读 Mac 上 T3 的 server.getUsageSummary，合并进用量页的同一套结构。
+/// T3 用量：直接读 Mac 上 T3 的 server.getUsageSummary，按实际 CLI 细分合并进用量页。
 @MainActor @Observable
 final class T3UsageStore {
     static let shared = T3UsageStore()
@@ -12,6 +12,8 @@ final class T3UsageStore {
         let day: String
         let hour: Int?
         let key: String
+        let providerID: String
+        let source: String
         let model: String
         let tokens: Int
         let input: Int
@@ -165,6 +167,7 @@ final class T3UsageStore {
             }
             let current = dayRows.filter { $0.day >= startDay && $0.day <= today }
             var previousLocal = 0
+            var previousByCLI: [String: Int] = [:]
             let models: [ModelUsage] = Dictionary(grouping: current, by: \.key)
                 .keys.sorted()
                 .compactMap { key in
@@ -174,6 +177,7 @@ final class T3UsageStore {
                         .filter { $0.key == key && $0.day >= previousStartDay && $0.day <= previousEndDay }
                         .reduce(0) { $0 + $1.tokens }
                     previousLocal += previous
+                    previousByCLI[first.providerID, default: 0] += previous
                     var buckets = Array(repeating: 0, count: count)
                     if period == .today {
                         for item in hourRows where item.key == key {
@@ -190,8 +194,8 @@ final class T3UsageStore {
                     return ModelUsage(
                         id: Self.providerID + ":" + key,
                         name: first.model,
-                        providerID: Self.providerID,
-                        source: Self.source,
+                        providerID: first.providerID,
+                        source: first.source,
                         tokenCount: rows.reduce(0) { $0 + $1.tokens },
                         estimatedCostUSD: costs.count == rows.count ? costs.reduce(0, +) : nil,
                         requestCount: rows.reduce(0) { $0 + $1.records },
@@ -205,7 +209,9 @@ final class T3UsageStore {
                     )
                 }
             var previous = base?.previousByProvider ?? [:]
-            previous[Self.providerID] = previousLocal
+            for (pid, count) in previousByCLI {
+                previous[pid, default: 0] += count
+            }
             return UsageSummary(
                 period: period,
                 models: (base?.models ?? []) + models,
@@ -223,8 +229,8 @@ final class T3UsageStore {
                 return DailyModel(
                     id: Self.providerID + ":" + key,
                     name: items[0].model,
-                    providerID: Self.providerID,
-                    source: Self.source,
+                    providerID: items[0].providerID,
+                    source: items[0].source,
                     tokenCount: items.reduce(0) { $0 + $1.tokens },
                     requestCount: items.reduce(0) { $0 + $1.records },
                     estimatedCostUSD: costs.count == items.count ? costs.reduce(0, +) : nil
@@ -260,12 +266,15 @@ final class T3UsageStore {
         let cached = totals?.t3Int("cachedInputTokens") ?? 0
         let creation = totals?.t3Int("cacheCreationTokens") ?? 0
         let output = totals?.t3Int("outputTokens") ?? 0
-        let provider = value.t3String("provider") ?? "t3"
+        let rawProvider = value.t3String("provider")
+        let resolved = Self.normalizedProvider(rawProvider)
         let priced = value.t3String("costSource") != "unpriced"
         return Row(
             day: day,
             hour: value.t3String("hourStart").flatMap(hour),
-            key: provider + ":" + model,
+            key: resolved.id + ":" + model,
+            providerID: resolved.id,
+            source: resolved.source,
             model: model,
             tokens: uncached + cached + creation + output,
             input: uncached,
@@ -276,6 +285,38 @@ final class T3UsageStore {
             cost: priced ? (value.field("costUsd")?.numberValue ?? 0) : nil,
             records: value.t3Int("records") ?? 0
         )
+    }
+
+    private static func normalizedProvider(_ raw: String?) -> (id: String, source: String) {
+        let key = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "codex", "openai-codex": return ("codex", "Codex")
+        case "claude", "claude-code", "claude_code", "claudeagent": return ("claude-code", "Claude Code")
+        case "pi": return ("pi", "Pi")
+        case "antigravity", "agy": return ("antigravity", "Antigravity")
+        case "grok": return ("grok", "Grok")
+        case "cursor", "grok-build", "grokbuild": return ("cursor", "Grok Build")
+        case "kiro", "kiro-cli": return ("kiro", "Kiro")
+        case "opencode", "opencode-v2": return ("opencode", "OpenCode")
+        case "muse": return ("muse", "Muse Code")
+        case "fx": return ("fx", "fx")
+        case "workbuddy": return ("workbuddy", "WorkBuddy")
+        case "deepseek": return ("deepseek", "DeepSeek")
+        case "kimi", "moonshot": return ("kimi", "Kimi")
+        case "openrouter": return ("openrouter", "OpenRouter")
+        case "": return (Self.providerID, Self.source)
+        default:
+            if key.contains("codex") { return ("codex", "Codex") }
+            if key.contains("claude") { return ("claude-code", "Claude Code") }
+            if key.contains("antigravity") || key.hasPrefix("agy-") || key.hasPrefix("agy_") { return ("antigravity", "Antigravity") }
+            if key.contains("grok-build") || key.contains("grokbuild") || key.contains("cursor") { return ("cursor", "Grok Build") }
+            if key.contains("grok") { return ("grok", "Grok") }
+            if key.contains("opencode") { return ("opencode", "OpenCode") }
+            if key.contains("kiro") { return ("kiro", "Kiro") }
+            if key.contains("muse") { return ("muse", "Muse Code") }
+            if key.hasPrefix("pi-") || key.hasPrefix("pi_") || key.hasSuffix("-pi") { return ("pi", "Pi") }
+            return (key, CodeHarnessIconAsset.displayName(engine: key))
+        }
     }
 
     private static let plainISO: ISO8601DateFormatter = {

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// ChatGPT 式顶栏：左圆形按钮 + 居中标题 + 右圆形按钮，背景是柔和的毛玻璃。
+/// ChatGPT 式顶栏：左圆形液态玻璃按钮 + 居中标题 + 右圆形液态玻璃按钮。
 /// 用于所有「顶部有标题文字」的页面；对话页这类无居中标题的保持原样。
 struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
     let title: String
@@ -13,26 +13,61 @@ struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
                 .font(BoardFont.sans(17, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
                 .lineLimit(1)
-                .padding(.horizontal, 60)
-            HStack(spacing: 12) {
-                leading()
-                Spacer(minLength: 0)
-                trailing()
+                .padding(.horizontal, 68)
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    leading()
+                    Spacer(minLength: 0)
+                    trailing()
+                }
             }
         }
-        .frame(height: 52)
+        .frame(height: 44)
         .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
         .background {
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                ClaudePalette.canvas.opacity(0.86)
-            }
-            .ignoresSafeArea(edges: .top)
+            ClaudeProgressiveHeaderBlur()
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
         }
     }
 }
 
-/// 44pt 圆形图标按钮，ChatGPT 顶栏的统一控件尺寸。
+/// 渐进式顶栏模糊背景（对齐 iOS 26 ChatGPT / Gemini：顶部柔和模糊 + 轻微画布渐变过渡，避免硬切实色遮挡）。
+struct ClaudeProgressiveHeaderBlur: View {
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white, location: 0.58),
+                            .init(color: .white.opacity(0.65), location: 0.78),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            LinearGradient(
+                stops: [
+                    .init(color: ClaudePalette.canvas.opacity(0.88), location: 0),
+                    .init(color: ClaudePalette.canvas.opacity(0.55), location: 0.58),
+                    .init(color: ClaudePalette.canvas.opacity(0.18), location: 0.82),
+                    .init(color: ClaudePalette.canvas.opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// 44pt 圆形液态玻璃图标按钮，与系统原生顶栏控件尺寸与材质统一。
 struct AppHeaderCircleButton: View {
     let glyph: ClaudeGlyph
     let label: String
@@ -47,9 +82,7 @@ struct AppHeaderCircleButton: View {
             glyph.sized(ClaudeGlyph.Size.control)
                 .foregroundStyle(tint)
                 .frame(width: 44, height: 44)
-                .background(Circle().fill(ClaudePalette.canvas))
-                .overlay(Circle().strokeBorder(ClaudePalette.separator.opacity(0.9), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.06), radius: 5, y: 1)
+                .glassEffect(.regular.interactive(), in: .circle)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -57,7 +90,7 @@ struct AppHeaderCircleButton: View {
     }
 }
 
-/// 顶栏右侧的圆形确认按钮（✓ / 载入中），与左侧圆形按钮同尺寸。
+/// 顶栏右侧的圆形液态玻璃确认按钮（✓ / 载入中），与左侧圆形按钮同尺寸。
 struct AppHeaderSaveButton: View {
     let label: String
     let canSave: Bool
@@ -65,22 +98,26 @@ struct AppHeaderSaveButton: View {
     let action: () -> Void
 
     var body: some View {
+        let active = canSave || saving
         Button {
             ClaudeHaptics.impact()
             action()
         } label: {
             Group {
                 if saving {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ClaudePalette.canvas)
                 } else {
                     ClaudeGlyph.check.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(active ? ClaudePalette.canvas : ClaudePalette.placeholderInk.opacity(0.65))
                 }
             }
-            .foregroundStyle(canSave ? ClaudePalette.iconInk : ClaudePalette.mutedInk)
             .frame(width: 44, height: 44)
-            .background(Circle().fill(ClaudePalette.canvas))
-            .overlay(Circle().strokeBorder(ClaudePalette.separator.opacity(0.9), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.06), radius: 5, y: 1)
+            .glassEffect(
+                active ? .regular.tint(ClaudePalette.ink).interactive() : .regular,
+                in: .circle
+            )
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -99,6 +136,8 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .background(ClaudeInteractivePopEnabler(enabled: true))
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .top, spacing: 0) {
                 AppTitledHeaderBar(title: title) {
@@ -130,7 +169,6 @@ extension View {
         ))
     }
 
-    /// 无右侧按钮的版本。
     /// 无右侧按钮的版本；`leadingGlyph` 传 `.back` 时即「返回」样式。
     func appTitledHeader(
         _ title: String,

@@ -68,6 +68,22 @@ enum ModelPricingError: LocalizedError, Sendable {
 actor ModelPricingClient {
     static let shared = ModelPricingClient()
 
+    private static var cacheURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("model-prices-cache.json")
+    }
+
+    nonisolated static func loadCachedSync() -> ModelPricesPayload? {
+        guard let data = try? Data(contentsOf: cacheURL) else { return nil }
+        return try? JSONDecoder().decode(ModelPricesPayload.self, from: data)
+    }
+
+    private func saveCache(_ payload: ModelPricesPayload) {
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        try? FileManager.default.createDirectory(at: Self.cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: Self.cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
@@ -192,6 +208,7 @@ actor ModelPricingClient {
                     throw ModelPricingError.httpStatus(http.statusCode, extractError(from: data))
                 }
                 let decoded = try JSONDecoder().decode(ModelPricesPayload.self, from: data)
+                saveCache(decoded)
                 return decoded
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }

@@ -112,6 +112,17 @@ final class ClaudeChatStore {
         messagesCache = cached.messagesBySession
         sessionOptions = cached.sessionOptions ?? [:]
         projects = cached.projects ?? []
+        if isDirectMode {
+            let local = DirectChatSettings.loadLocalProfile()
+            personalProfile = ClaudePersonalProfile(
+                fullName: local.fullName,
+                nickname: local.nickname,
+                instructions: local.instructions,
+                avatar: local.avatar
+            )
+        } else if let cachedProfile = cached.personalProfile {
+            personalProfile = cachedProfile
+        }
 
         pendingFirstSessionIds = cached.pendingFirstSessionIds ?? []
 
@@ -181,6 +192,7 @@ final class ClaudeChatStore {
         let task = Task {
             personalProfile = try await ClaudeChatClient.personalProfile()
             hasLoadedProfile = true
+            persistCache()
         }
         profileLoad = task
         defer { profileLoad = nil }
@@ -198,10 +210,12 @@ final class ClaudeChatStore {
             ))
             personalProfile = cleaned
             hasLoadedProfile = true
+            persistCache()
             return
         }
         personalProfile = try await ClaudeChatClient.personalProfile(saving: profile)
         hasLoadedProfile = true
+        persistCache()
     }
 
     /// 输入框模型胶囊的短名称（直连读取已配置模型，网关读取健康检查模型）。
@@ -1636,7 +1650,8 @@ final class ClaudeChatStore {
                 messagesBySession: realMessages,
                 sessionOptions: sessionOptions.filter { !$0.key.hasPrefix("demo-") },
                 projects: projects,
-                sessionListSyncedAt: lastSyncedAt
+                sessionListSyncedAt: lastSyncedAt,
+                personalProfile: personalProfile
             ))
             return
         }
@@ -1648,7 +1663,8 @@ final class ClaudeChatStore {
             projects: projects,
             sessionListSyncedAt: lastSyncedAt,
             resumeSessionId: nil,
-            pendingFirstSessionIds: pendingFirstSessionIds
+            pendingFirstSessionIds: pendingFirstSessionIds,
+            personalProfile: personalProfile
         ))
     }
 }

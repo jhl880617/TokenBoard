@@ -178,7 +178,7 @@ struct ClaudeComposerView: View {
         } label: {
             ZStack {
                 Circle().fill(ClaudePalette.composerPlusFill)
-                ClaudePlusIcon(color: ClaudePalette.iconInk)
+                ClaudePlusIcon(color: ClaudePalette.iconInk, size: ClaudeGlyph.Size.control)
             }
             .frame(width: controlSize, height: controlSize)
             .contentShape(Circle())

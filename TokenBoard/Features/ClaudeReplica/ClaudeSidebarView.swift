@@ -73,7 +73,7 @@ struct ClaudeSidebarView: View {
                 ClaudeHaptics.impact()
                 isSearching = true
             } label: {
-                ClaudeGlyph.search.image
+                ClaudeGlyph.search.sized(ClaudeGlyph.Size.control)
                     .foregroundStyle(ClaudePalette.iconInk)
             }
             .claudeZoomSearchSource(id: searchSource, namespace: searchTransition, color: ClaudePalette.sidebar)
@@ -179,7 +179,7 @@ struct ClaudeSidebarView: View {
 
     private func navRowLabel(icon: ClaudeGlyph, title: String, iconColor: Color = ClaudePalette.ink) -> some View {
         HStack(spacing: 12) {
-            icon.image
+            icon.sized(ClaudeGlyph.Size.emphasis)
                 .accessibilityHidden(true)
                 .foregroundStyle(iconColor)
                 .frame(width: 22)
@@ -203,14 +203,20 @@ struct ClaudeSidebarView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 ForEach(pinnedProjects) { project in
-                    ClaudeContextMenuRow(
-                        background: store.mode.projectID == project.id ? ClaudePalette.sidebarSelected : ClaudePalette.sidebar
-                    ) {
+                    Button {
                         openPage(.project(project.id))
                     } label: {
                         navRowLabel(icon: .projects, title: project.title, iconColor: project.accentColor)
-                    } menu: {
-                        ClaudeProjectMenu(store: store, project: project, showsPin: true).contextMenu
+                            .background(
+                                store.mode.projectID == project.id ? ClaudePalette.sidebarSelected : ClaudePalette.sidebar,
+                                in: sessionShape
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .clipShape(sessionShape)
+                    .contentShape(.contextMenuPreview, sessionShape)
+                    .contextMenu {
+                        ClaudeProjectMenu(store: store, project: project, showsPin: true)
                     }
                     .listRowInsets(historyInsets)
                     .listRowBackground(Color.clear)
@@ -247,7 +253,7 @@ struct ClaudeSidebarView: View {
                 HStack(spacing: 6) {
                     Text("查看全部")
                         .font(BoardFont.sans(15))
-                    ClaudeGlyph.chevron.image
+                    ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(ClaudePalette.mutedInk)
@@ -309,7 +315,7 @@ struct ClaudeSidebarView: View {
         iconColor: Color = ClaudePalette.mutedInk
     ) -> some View {
         HStack(spacing: 12) {
-            icon.image
+            icon.sized(ClaudeGlyph.Size.emphasis)
                 .accessibilityHidden(true)
                 .foregroundStyle(iconColor)
                 .frame(width: 22)
@@ -359,11 +365,11 @@ struct ClaudeSessionMenu: View {
     var contextMenu: UIMenu {
         guard let session else { return UIMenu(children: []) }
         let pin = UIAction(title: store.isPinned(session) ? "取消置顶" : "置顶",
-                           image: UIImage(named: store.isPinned(session) ? "ClaudeIconPinSlash" : "ClaudeIconPin")) { _ in
+                           image: ClaudeGlyph.menuImage(store.isPinned(session) ? "PinSlash" : "Pin")) { _ in
             store.togglePin(session)
         }
         var actions: [UIMenuElement] = [
-            UIAction(title: "重命名", image: UIImage(named: "ClaudeIconRename")) { _ in rename(session) }
+            UIAction(title: "重命名", image: ClaudeGlyph.menuImage("Rename")) { _ in rename(session) }
         ]
         let projects = store.projects.filter { !$0.isArchived }
         if !projects.isEmpty || store.projectID(for: session) != nil {
@@ -373,15 +379,15 @@ struct ClaudeSessionMenu: View {
             if store.projectID(for: session) != nil {
                 assignments.append(UIAction(title: "移出项目") { _ in store.assign(session, to: nil) })
             }
-            actions.append(UIMenu(title: "添加到项目", image: UIImage(named: "ClaudeIconProjects"), children: assignments))
+            actions.append(UIMenu(title: "添加到项目", image: ClaudeGlyph.menuImage("Projects"), children: assignments))
         }
         if showsArchive {
             actions.append(UIAction(title: store.isArchived(session) ? "取消归档" : "归档",
-                                    image: UIImage(named: "ClaudeIconArchive")) { _ in
+                                    image: ClaudeGlyph.menuImage("Archive")) { _ in
                 store.setArchived(!store.isArchived(session), sessionIDs: [session.id])
             })
         }
-        let delete = UIAction(title: "删除", image: UIImage(named: "ClaudeIconTrash"), attributes: .destructive) { _ in
+        let delete = UIAction(title: "删除", image: ClaudeGlyph.menuImage("Trash"), attributes: .destructive) { _ in
             store.sessionToDelete = session
         }
         return UIMenu(children: [
@@ -470,20 +476,20 @@ struct ClaudeConversationPreview<Content: View, Footer: View>: View {
     @ViewBuilder let footer: () -> Footer
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(BoardFont.mixedSans(title, size: 17, weight: .semibold))
-                .font(BoardFont.sans(17, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(BoardFont.mixedSans(title, size: 15.5, weight: .semibold))
+                .font(BoardFont.sans(15.5, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
                 .lineLimit(2)
 
             content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             footer()
         }
-        .padding(16)
-        .padding(.bottom, 10)
-        .frame(width: 340, height: 432, alignment: .topLeading)
+        .padding(14)
+        .padding(.bottom, 4)
+        .frame(width: 288, height: 296, alignment: .topLeading)
         .background(ClaudePalette.canvas)
-        .clipShape(.rect(cornerRadius: 32))
+        .clipShape(.rect(cornerRadius: 26))
         .background {
             ClaudeSessionPreviewSurface().allowsHitTesting(false)
         }

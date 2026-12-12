@@ -84,12 +84,12 @@ struct IconAuditView: View {
                     """, fileRoot: "/Users/tao-xu/Documents/T3 Code/TokenBoard")
                 } }
 
-                if shows(6) { section("现状：尺寸 / 字重 / 线宽都不统一") {
+                if shows(6) { section("现状：HugeIcons 矢量光学归一化 + 尺寸档位统一") {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Glyph .sized(): 已收敛到 11 / 13 / 15 / 17 / 20 / 25 六档")
-                        Text("墨色: iconInk = composeInk = moreInk（原来是三个近黑）")
-                        Text("SF .font(size:): 12 13 14 15 16 17 18 19 20 31 32 42 46（多为文字旁的小图标）")
-                        Text("来源: ClaudeIcon PNG / CodeMenu PNG / CodeHarness PNG / SF Symbols 四套并存")
+                        Text("SVG 资产: 全部 106 枚统一 18×18pt 基准画布、光学边界归一化与 1.5 等效线宽")
+                        Text("Glyph .sized(): 顶栏 17pt / 行首 20pt / 文本 15pt / 箭头与角标 13pt")
+                        Text("墨色: iconInk = composeInk = moreInk，所有线性图标均为 template 矢量")
+                        Text("保留: 底部 Dock 图标与 11 枚彩色 CodeHarness 品牌图标保持原样")
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(ClaudePalette.secondaryInk)
@@ -120,8 +120,7 @@ struct IconAuditView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 12) {
                 ZStack(alignment: .topTrailing) {
-                    ClaudeGlyph.laptop.sized(16)
-                        .font(.system(size: 18, weight: .regular))
+                    ClaudeGlyph.laptop.sized(ClaudeGlyph.Size.emphasis)
                         .foregroundStyle(ClaudePalette.mutedInk)
                         .frame(width: 24, height: 24)
                     CodeLinkDot(phase: phase)

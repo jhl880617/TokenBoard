@@ -51,6 +51,7 @@ struct ClaudeBrowseView: View {
     }
 
     private var hasBack: Bool {
+        if page == .recent { return true }
         if case .project(_, fromList: true) = page { return true }
         return false
     }
@@ -97,7 +98,7 @@ struct ClaudeBrowseView: View {
                     footer
                         .padding(.horizontal, 23)
                         .padding(.top, 6)
-                        .padding(.bottom, page == .projects ? 10 : (searching ? 7 : -6))
+                        .padding(.bottom, searching ? 7 : 10)
                 }
             }
             .task(id: page) {
@@ -160,7 +161,7 @@ struct ClaudeBrowseView: View {
                     store.toggleProjectPin(project.id)
                     ClaudeHaptics.impact()
                 } label: {
-                    (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(25)
+                    (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(ClaudeGlyph.Size.control)
                         .offset(x: 2)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -170,7 +171,7 @@ struct ClaudeBrowseView: View {
                 Menu {
                     ClaudeProjectMenu(store: store, project: project)
                 } label: {
-                    ClaudeGlyph.more.image
+                    ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
                         .offset(x: -2)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -206,7 +207,7 @@ struct ClaudeBrowseView: View {
                 Menu {
                     Picker("项目", selection: $showArchivedProjects) {
                         Label("您的项目", image: "ClaudeIconUser").tag(false)
-                        Label("已归档", image: "ClaudeIconMenuArchive").tag(true)
+                        Label("已归档", image: "ClaudeIconArchive").tag(true)
                     }
                 } label: {
                     ClaudeGlyph.filter.sized(17)
@@ -373,7 +374,7 @@ struct ClaudeBrowseView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(sessions) { session in
-                            ClaudeContextMenuRow(allowsMenu: !selecting) {
+                            Button {
                                 if selecting {
                                     if selectedSessions.contains(session.id) { selectedSessions.remove(session.id) }
                                     else { selectedSessions.insert(session.id) }
@@ -384,13 +385,21 @@ struct ClaudeBrowseView: View {
                             } label: {
                                 row(icon: .chat, title: store.displayTitle(for: session),
                                     subtitle: relativeDate(session.updatedAt), selected: selecting ? selectedSessions.contains(session.id) : nil)
-                            } menu: {
-                                ClaudeSessionMenu(store: store, session: session).contextMenu
+                                    .background(ClaudePalette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .contextMenu {
+                                if !selecting {
+                                    ClaudeSessionMenu(store: store, session: session)
+                                }
                             }
                         }
                     }
                     .padding(.horizontal, 20)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable { await store.refreshSessions(silent: true) }
             }
@@ -400,7 +409,7 @@ struct ClaudeBrowseView: View {
     }
 
     private func projectListRow(_ project: ClaudeChatProject) -> some View {
-        ClaudeContextMenuRow {
+        Button {
             navigate { store.mode = .project(project.id, fromList: true) }
         } label: {
             HStack(spacing: 14) {
@@ -420,9 +429,14 @@ struct ClaudeBrowseView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 54)
+            .background(ClaudePalette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .contentShape(Rectangle())
-        } menu: {
-            ClaudeProjectMenu(store: store, project: project, showsPin: true).contextMenu
+        }
+        .buttonStyle(.plain)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contextMenu {
+            ClaudeProjectMenu(store: store, project: project, showsPin: true)
         }
     }
 
@@ -430,11 +444,9 @@ struct ClaudeBrowseView: View {
         HStack(alignment: .top, spacing: 14) {
             Group {
                 if let selected {
-                    Image(selected ? "ClaudeIconSelectedCircle" : "ClaudeIconCircle").renderingMode(.template).font(.system(size: 19))
+                    (selected ? ClaudeGlyph.selectedCircle : .circle).sized(ClaudeGlyph.Size.emphasis)
                 } else {
-                    icon.image
-                        .resizable().scaledToFit()
-                        .frame(width: projectIcon ? 12 : 18, height: projectIcon ? 12 : 18)
+                    icon.sized(projectIcon ? ClaudeGlyph.Size.inline : 18)
                 }
             }
             .foregroundStyle(ClaudePalette.mutedInk)
@@ -511,9 +523,7 @@ struct ClaudeBrowseView: View {
 
     private func emptyState(icon: ClaudeGlyph, title: String, subtitle: String? = nil) -> some View {
         VStack(spacing: 6) {
-            Group {
-                if icon == .artifacts { icon.sized(20) } else { icon.image }
-            }
+            icon.sized(ClaudeGlyph.Size.emphasis)
                 .foregroundStyle(ClaudePalette.secondaryInk)
                 .frame(width: 48, height: 48)
                 .background(ClaudePalette.composerPlusFill, in: Circle())
@@ -568,7 +578,7 @@ enum ClaudeSessionFilter: String, CaseIterable {
         switch self {
         case .all: "ClaudeIconChats"
         case .pinned: "ClaudeIconMenuPin"
-        case .archived: "ClaudeIconMenuArchive"
+        case .archived: "ClaudeIconArchive"
         }
     }
 }
@@ -632,7 +642,7 @@ private struct ClaudeBrowseSearchAction: View {
         Button(action: action) {
             ZStack {
                 HStack(spacing: 10.5) {
-                    ClaudePlusIcon(color: .white, size: 14)
+                    ClaudePlusIcon(color: .white, size: ClaudeGlyph.Size.text)
                     Text(title).font(BoardFont.sans(15))
                 }
                 .foregroundStyle(.white)
@@ -666,12 +676,12 @@ struct ClaudeProjectMenu: View {
     var contextMenu: UIMenu {
         var groups: [UIMenuElement] = []
         if showsPin {
-            let pin = UIAction(title: pinTitle, image: UIImage(named: pinIcon)) { _ in togglePin() }
+            let pin = UIAction(title: pinTitle, image: ClaudeGlyph.menuImage(project.isPinned ? "PinSlash" : "Pin")) { _ in togglePin() }
             groups.append(UIMenu(options: .displayInline, children: [pin]))
         }
-        let edit = UIAction(title: "编辑详情", image: UIImage(named: "ClaudeIconNote")) { _ in editProject() }
-        let archive = UIAction(title: archiveTitle, image: UIImage(named: "ClaudeIconArchive")) { _ in toggleArchive() }
-        let delete = UIAction(title: "删除", image: UIImage(named: "ClaudeIconTrash")?.withRenderingMode(.alwaysOriginal),
+        let edit = UIAction(title: "编辑详情", image: ClaudeGlyph.menuImage("Note")) { _ in editProject() }
+        let archive = UIAction(title: archiveTitle, image: ClaudeGlyph.menuImage("Archive")) { _ in toggleArchive() }
+        let delete = UIAction(title: "删除", image: ClaudeGlyph.menuImage("Trash"),
                               attributes: .destructive) { _ in confirmDeletion() }
         groups.append(UIMenu(options: .displayInline, children: [edit]))
         groups.append(UIMenu(options: .displayInline, children: [archive, delete]))
@@ -932,7 +942,7 @@ private struct ClaudeProjectInstructionsSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(38)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
 }
@@ -964,7 +974,7 @@ private struct ClaudeProjectFilesSheet: View {
                         showingImporter = true
                     } label: {
                         HStack(spacing: 8) {
-                            ClaudePlusIcon(color: ClaudePalette.ink, size: 13)
+                            ClaudePlusIcon(color: ClaudePalette.ink, size: ClaudeGlyph.Size.text)
                             Text("从设备导入文本或代码文件")
                                 .font(BoardFont.sans(15.5, weight: .medium))
                                 .foregroundStyle(ClaudePalette.ink)
@@ -1100,7 +1110,7 @@ private struct ClaudeProjectFilesSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(38)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
 }
@@ -1240,7 +1250,7 @@ private struct ClaudeProjectMemorySheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(38)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
 }

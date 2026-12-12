@@ -20,12 +20,12 @@ struct ClaudeChatView: View {
     var usesSharedConversationControls = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showsTopBlur = false
     @State private var previewPath: String?
     @State private var transcriptPosition = ScrollPosition()
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
+    @State private var chatLanded = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var responseDetails: ClaudeResponseDetailsRoute?
     @State private var messageSheet: ClaudeMessageSheet?
@@ -67,6 +67,11 @@ struct ClaudeChatView: View {
             .environment(\.openURL, OpenURLAction { url in
                 if let path = ClaudePathLinker.path(from: url) {
                     previewPath = path
+                    return .handled
+                }
+                if linkOpenModeRaw == ClaudeLinkOpenMode.inAppBrowser.rawValue,
+                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    inAppBrowserURL = IdentifiedURL(url: url)
                     return .handled
                 }
                 return .systemAction
@@ -119,7 +124,7 @@ struct ClaudeChatView: View {
         .sheet(item: $responseDetails) { route in
             ClaudeResponseDetailsSheet(store: store, route: route)
                 .presentationDetents(route.kind.detents)
-                .presentationDragIndicator(.visible)
+                .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(38)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -130,18 +135,10 @@ struct ClaudeChatView: View {
         .sheet(isPresented: $showsIncognitoInfo) {
             ClaudeIncognitoInfoSheet()
         }
-        .environment(\.openURL, OpenURLAction { url in
-            if linkOpenModeRaw == ClaudeLinkOpenMode.inAppBrowser.rawValue,
-               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                inAppBrowserURL = IdentifiedURL(url: url)
-                return .handled
-            }
-            return .systemAction
-        })
         .sheet(isPresented: $showsThinkingSheet) {
             ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
                 .presentationDetents([.height(385)])
-                .presentationDragIndicator(.visible)
+                .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(38)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -199,10 +196,10 @@ struct ClaudeChatView: View {
                 }
             } else {
                 transcriptScroll
-                    .overlay(alignment: .top) {
-                        statusBarBlur
-                    }
                     .padding(.top, -topInset)
+                    .overlay(alignment: .top) {
+                        ClaudeTopHeaderBackdrop(topInset: topInset)
+                    }
                     .overlay(alignment: .top) {
                         topBar
                     }
@@ -392,7 +389,7 @@ struct ClaudeChatView: View {
                 ClaudeHaptics.impact()
                 store.startNewChat(incognito: false)
             } label: {
-                ClaudeGlyph.compose.image
+                ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
                     .foregroundStyle(ClaudePalette.composeInk)
                     .offset(x: 1)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -403,7 +400,7 @@ struct ClaudeChatView: View {
             Menu {
                 ClaudeSessionMenu(store: store, session: store.activeSession, sharesConversation: true)
             } label: {
-                ClaudeGlyph.more.image
+                ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
                     .foregroundStyle(ClaudePalette.moreInk)
                     .offset(x: 2.0 / 3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -413,27 +410,6 @@ struct ClaudeChatView: View {
             .tint(ClaudePalette.ink)
             .accessibilityLabel("更多对话操作")
         }
-    }
-
-    private var statusBarBlur: some View {
-        Rectangle()
-            .fill(.ultraThinMaterial)
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.35),
-                        .init(color: .black, location: 0.70),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .frame(height: topInset)
-            .opacity(showsTopBlur ? 1 : 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
     }
 
     // MARK: - Empty Hero
@@ -548,6 +524,7 @@ struct ClaudeChatView: View {
                     .frame(height: 40)
             }
             .padding(.horizontal, 16)
+            .opacity(chatLanded ? 1 : 0)
         }
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .scrollPosition($transcriptPosition)
@@ -557,6 +534,19 @@ struct ClaudeChatView: View {
             followsLatest = true
             awayFromBottom = false
             isReadingWithGesture = false
+        }
+        .task(id: store.activeSessionId) {
+            guard store.activeSessionId != nil, !store.isStreaming, outgoing == nil else {
+                chatLanded = true
+                return
+            }
+            chatLanded = false
+            transcriptPosition.scrollTo(edge: .bottom)
+            try? await Task.sleep(nanoseconds: 36_000_000)
+            if !Task.isCancelled && followsLatest && !isReadingWithGesture {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+            chatLanded = true
         }
         .contentMargins(
             .top, topInset + toolbarHeight + toolbarTopPadding + toolbarBottomPadding,
@@ -569,12 +559,6 @@ struct ClaudeChatView: View {
             awayFromBottom = away
             if isReadingWithGesture { followsLatest = !away }
         }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > toolbarHeight + 2
-        } action: { _, scrolledUnder in
-            guard scrolledUnder != showsTopBlur else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) { showsTopBlur = scrolledUnder }
-        }
         .onScrollPhaseChange { _, phase in
             switch phase {
             case .interacting, .decelerating:
@@ -584,6 +568,17 @@ struct ClaudeChatView: View {
                 if isReadingWithGesture { followsLatest = !awayFromBottom }
                 isReadingWithGesture = false
             default: break
+            }
+        }
+        .onChange(of: isComposerFocused) { _, focused in
+            guard focused, editingMessage == nil else { return }
+            followsLatest = true
+            Task {
+                for attempt in 0..<4 {
+                    transcriptPosition.scrollTo(edge: .bottom)
+                    if attempt < 3 { try? await Task.sleep(nanoseconds: 60_000_000) }
+                }
+                awayFromBottom = false
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -616,7 +611,7 @@ struct ClaudeChatView: View {
                 awayFromBottom = false
             }
         } label: {
-            ClaudeGlyph.down.sized(25).foregroundStyle(ClaudePalette.iconInk)
+            ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
         }
     }
 
@@ -624,8 +619,7 @@ struct ClaudeChatView: View {
 
     private func errorBannerView(_ text: String) -> some View {
         HStack(spacing: 10) {
-            Image("ClaudeIconWarning").renderingMode(.template)
-                .font(BoardFont.sans(15))
+            ClaudeGlyph.warning.sized(ClaudeGlyph.Size.text)
                 .foregroundStyle(ClaudePalette.destructive)
 
             Text(text)
@@ -820,19 +814,27 @@ struct ClaudeMessageRow: View {
                 .hidden()
                 .accessibilityHidden(true)
         } else {
-            ClaudeContextMenuHost(content: bubble, background: .clear, cornerRadius: ClaudeUserBubble.cornerRadius) {
-                let copy = UIAction(title: "复制", image: UIImage(named: "ClaudeIconCopy")) { _ in
-                    UIPasteboard.general.string = message.content
-                    ClaudeHaptics.impact()
+            bubble
+                .contentShape(.contextMenuPreview, ClaudeUserBubble.shape)
+                .contextMenu {
+                    Button {
+                        UIPasteboard.general.string = message.content
+                        ClaudeHaptics.impact()
+                    } label: {
+                        Label("复制", image: "ClaudeIconCopy")
+                    }
+                    Button { onShare() } label: {
+                        Label("发送到", image: "ClaudeIconMessageForward")
+                    }
+                    Button { onSelectText() } label: {
+                        Label("选择文本", image: "ClaudeIconMessageSelection")
+                    }
+                    if let onEdit {
+                        Button { onEdit() } label: {
+                            Label("编辑", image: "ClaudeIconRename")
+                        }
+                    }
                 }
-                let share = UIAction(title: "发送到", image: UIImage(named: "ClaudeIconMessageForward")) { _ in onShare() }
-                let select = UIAction(title: "选择文本", image: UIImage(named: "ClaudeIconMessageSelection")) { _ in onSelectText() }
-                var actions = [copy, share, select]
-                if let onEdit {
-                    actions.append(UIAction(title: "编辑", image: UIImage(named: "ClaudeIconRename")) { _ in onEdit() })
-                }
-                return UIMenu(children: actions)
-            }
         }
     }
 
@@ -852,7 +854,7 @@ struct ClaudeMessageRow: View {
     }
 
     private var detailChevron: some View {
-        ClaudeGlyph.forward.sized(11)
+        ClaudeGlyph.chevron.sized(11)
             .accessibilityHidden(true)
     }
 
@@ -982,7 +984,7 @@ struct ClaudeActivityRow: View {
             HStack(spacing: 8) {
                 Group {
                     if isRunning { ClaudeThinkingDots() }
-                    else { Image("ClaudeIconHistory").renderingMode(.template).font(.system(size: 16)) }
+                    else { ClaudeGlyph.history.sized(ClaudeGlyph.Size.text) }
                 }
                 .frame(width: 23, alignment: .leading)
                 .accessibilityHidden(true)
@@ -993,7 +995,7 @@ struct ClaudeActivityRow: View {
                 .font(BoardFont.sans(14))
                 .lineLimit(1)
                 .contentTransition(.opacity)
-                ClaudeGlyph.forward.sized(11).accessibilityHidden(true)
+                ClaudeGlyph.chevron.sized(11).accessibilityHidden(true)
             }
             .foregroundStyle(ClaudePalette.secondaryInk)
             .frame(minHeight: 32)
@@ -1231,17 +1233,17 @@ private struct ClaudeThinkingEffortSheet: View {
                     .font(BoardFont.sans(17, weight: .semibold))
                     .foregroundStyle(ClaudePalette.ink)
                 HStack {
-                    ClaudeCircleIconButton(accessibilityLabel: "关闭思考强度", size: 40, hitSize: 44) {
+                    ClaudeCircleIconButton(accessibilityLabel: "关闭思考强度", size: 44, hitSize: 44) {
                         dismiss()
                     } label: {
-                        ClaudeGlyph.back.sized(20).foregroundStyle(ClaudePalette.iconInk)
+                        ClaudeGlyph.back.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
                     }
                     Spacer()
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 18)
 
             VStack(spacing: 0) {
                 ForEach(Array(ClaudeThinkingEffort.allCases.enumerated()), id: \.element.id) { index, level in
@@ -1347,7 +1349,7 @@ private struct ClaudeIncognitoInfoSheet: View {
         }
         .presentationDetents([.height(370)])
         .presentationCornerRadius(38)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
 

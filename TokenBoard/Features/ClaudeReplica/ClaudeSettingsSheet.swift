@@ -153,10 +153,11 @@ struct ClaudeSettingsSheet: View {
             HStack(spacing: 8) {
                 ClaudeProfileAvatar(size: 38, profile: store.personalProfile)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(store.personalProfile.fullName.isEmpty ? "个人" : store.personalProfile.fullName)
+                    let primaryName = store.personalProfile.fullName.isEmpty ? "个人" : store.personalProfile.fullName
+                    Text(primaryName)
                         .font(BoardFont.sans(17))
                         .foregroundStyle(ClaudePalette.ink)
-                    if !store.personalProfile.nickname.isEmpty {
+                    if !store.personalProfile.nickname.isEmpty && store.personalProfile.nickname != primaryName {
                         Text(store.personalProfile.nickname)
                             .font(BoardFont.sans(14.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
@@ -234,7 +235,7 @@ struct ClaudeSettingsSheet: View {
                         Text(linkOpenMode.rawValue)
                             .font(BoardFont.sans(15.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
-                        ClaudeGlyph.sort.sized(13)
+                        ClaudeGlyph.upDown.sized(14)
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     .padding(.vertical, 6)
@@ -246,7 +247,7 @@ struct ClaudeSettingsSheet: View {
             Button {
                 navPath.append(.dockTabs)
             } label: {
-                rowContent(icon: ClaudeGlyph.sort.image, title: "底部标签栏") { chevron }
+                rowContent(icon: ClaudeGlyph.grid.image, title: "底部标签栏") { chevron }
             }
             .buttonStyle(.plain)
             rowDivider
@@ -535,7 +536,7 @@ struct ClaudeFeaturesPage: View {
                     )
                     ClaudeDivider(leading: 58, trailing: 20)
                     HStack(alignment: .top, spacing: 14) {
-                        ClaudeGlyph.sliders.image
+                        ClaudeGlyph.sliders.sized(ClaudeGlyph.Size.emphasis)
                             .foregroundStyle(ClaudePalette.mutedInk)
                             .frame(width: 24, height: 24)
                             .padding(.top, 2)
@@ -567,7 +568,7 @@ struct ClaudeFeaturesPage: View {
                                 Text(store.thinkingEffort.title)
                                     .font(BoardFont.sans(15))
                                     .foregroundStyle(ClaudePalette.secondaryInk)
-                                ClaudeGlyph.sort.sized(13)
+                                ClaudeGlyph.upDown.sized(14)
                                     .foregroundStyle(ClaudePalette.secondaryInk)
                             }
                             .padding(.vertical, 6)
@@ -653,6 +654,9 @@ struct ClaudeFeaturesPage: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 14) {
             icon
+                .resizable()
+                .scaledToFit()
+                .frame(width: ClaudeGlyph.Size.emphasis, height: ClaudeGlyph.Size.emphasis)
                 .foregroundStyle(ClaudePalette.mutedInk)
                 .frame(width: 24, height: 24)
                 .padding(.top, 2)
@@ -721,6 +725,7 @@ private struct ClaudeDockTabsPage: View {
             .padding(.bottom, 36)
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("底部标签栏", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
             if order.isEmpty { order = ClaudeDockTab.ordered(raw: orderRaw) }
@@ -825,9 +830,12 @@ struct ClaudeConnectorsPage: View {
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
     @State private var showsBalanceSources = false
+    @State private var showsAdvancedRoutes = false
     @State private var statusMessage: String?
     @State private var isTesting = false
     @Environment(\.colorScheme) private var colorScheme
+
+    private let rowIconSize: CGFloat = 18
 
     private var canSaveAndTest: Bool {
         let hasAnyURL = ![lanURL, tailscaleURL, tunnelURL, gatewayURL]
@@ -835,77 +843,24 @@ struct ClaudeConnectorsPage: View {
         return hasAnyURL && !isTesting
     }
 
+    private var configuredGatewayRouteCount: Int {
+        [lanURL, tailscaleURL, tunnelURL, gatewayURL]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .count
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if prioritizeRoutes { routeFields }
-                ClaudeSectionHeader(title: "快速配对", leading: 20, top: 14, bottom: 10)
-                pairingCard
                 if prioritizeRoutes {
-                    Text("在 Mac 终端运行 `tbcode link` 可扫码更新连接。")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 8)
+                    gatewaySection(top: 14)
+                    t3Section(top: 22)
+                } else {
+                    t3Section(top: 14)
+                    gatewaySection(top: codeStore != nil ? 22 : 14)
                 }
 
-                if !prioritizeRoutes { routeFields }
-
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(BoardFont.sans(12.5))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 8)
-                }
-
-                ClaudeSectionHeader(title: "Tailscale 连接说明", leading: 20, top: 22, bottom: 10)
-                tailscaleReservedCard
-                Text("当前版本请开启 iPhone 官方 Tailscale 客户端，或在上方填写支持 HTTPS 的公网隧道域名。")
-                    .font(BoardFont.sans(12))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 8)
-
-                if codeStore != nil {
-                    ClaudeSectionHeader(title: "T3 连接", leading: 20, top: 22, bottom: 10)
-                    T3ConnectionCard { codeStore?.notifyConfigurationChanged() }
-                }
-
-                ClaudeSectionHeader(title: "用量来源", leading: 20, top: 22, bottom: 10)
-                Button {
-                    ClaudeHaptics.impact()
-                    showsBalanceSources = true
-                } label: {
-                    HStack(spacing: 12) {
-                        ClaudeGlyph.creditCard.image
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(BoardTheme.accent)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("余额与订阅来源")
-                                .font(BoardFont.sans(16, weight: .medium))
-                                .foregroundStyle(ClaudePalette.ink)
-                            Text("添加 API 余额（自动探测）或扫码导入机场订阅")
-                                .font(BoardFont.sans(12.5))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                        }
-                        Spacer(minLength: 8)
-                        ClaudeGlyph.chevron.image
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 15)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .claudeCard()
-
-                Text("用量统计与 Chat 对话共用加密钥匙串中的网关凭据。Mac 终端运行 `tbcode link --show-token` 即可生成一键配对链接。")
-                    .font(BoardFont.sans(12.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
+                usageSourcesSection
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -914,6 +869,11 @@ struct ClaudeConnectorsPage: View {
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("连接", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .onAppear {
+            if prioritizeRoutes || !ConnectionSettings.configured {
+                showsAdvancedRoutes = true
+            }
+        }
         .fullScreenCover(isPresented: $showsQRScanner) {
             CodeQRScannerSheet(
                 onPaired: applyImportedPairing,
@@ -925,12 +885,110 @@ struct ClaudeConnectorsPage: View {
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
-                .presentationDragIndicator(.visible)
+                .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(isPresented: $showsBalanceSources) {
             BalanceSourcesSheet(dashboardStore: dashboardStore)
                 .environment(\.colorScheme, colorScheme)
+        }
+    }
+
+    @ViewBuilder
+    private func t3Section(top: CGFloat) -> some View {
+        if codeStore != nil {
+            ClaudeSectionHeader(title: "T3 主机", leading: 20, top: top, bottom: 10)
+            T3ConnectionCard { codeStore?.notifyConfigurationChanged() }
+        }
+    }
+
+    private func gatewaySection(top: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ClaudeSectionHeader(title: "Mac 网关（用量与 Chat）", leading: 20, top: top, bottom: 10)
+            pairingCard
+
+            VStack(spacing: 0) {
+                Button {
+                    ClaudeHaptics.impact()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showsAdvancedRoutes.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        ClaudeGlyph.sliders.sized(rowIconSize)
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .frame(width: 24, height: 24)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("通道地址与访问凭据")
+                                .font(BoardFont.sans(15.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Text(configuredGatewayRouteCount > 0 ? "已配置 \(configuredGatewayRouteCount) 条通道 · 点击编辑" : "手动填写局域网、Tailscale 或公网隧道")
+                                .font(BoardFont.sans(12.5))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        Spacer(minLength: 8)
+                        ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .rotationEffect(.degrees(showsAdvancedRoutes ? 90 : 0))
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showsAdvancedRoutes {
+                    ClaudeDivider(leading: 20, trailing: 20)
+                    routesAndTokenCardBody
+                }
+            }
+            .claudeCard()
+            .padding(.top, 12)
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+            }
+
+            Text("在 Mac 终端运行 `tbcode link` 可扫码一键配对；外网访问请开启 Tailscale 或填写公网隧道域名。")
+                .font(BoardFont.sans(12))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+        }
+    }
+
+    private var usageSourcesSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ClaudeSectionHeader(title: "用量来源", leading: 20, top: 22, bottom: 10)
+            Button {
+                ClaudeHaptics.impact()
+                showsBalanceSources = true
+            } label: {
+                HStack(spacing: 12) {
+                    ClaudeGlyph.creditCard.sized(rowIconSize)
+                        .foregroundStyle(BoardTheme.accent)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("余额与订阅来源")
+                            .font(BoardFont.sans(15.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Text("添加 API 余额（自动探测）或扫码导入机场订阅")
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    Spacer(minLength: 8)
+                    ClaudeSettingsChevron()
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .claudeCard()
         }
     }
 
@@ -941,23 +999,23 @@ struct ClaudeConnectorsPage: View {
                 showsQRScanner = true
             } label: {
                 HStack(spacing: 12) {
-                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 20, height: 20)
+                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit()
+                        .frame(width: rowIconSize, height: rowIconSize)
                         .foregroundStyle(BoardTheme.accent)
-                        .frame(width: 24)
+                        .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("扫码配对")
-                            .font(BoardFont.sans(16, weight: .medium))
+                            .font(BoardFont.sans(15.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
                         Text("对准 Mac 终端 `tbcode link` 二维码一键配对")
                             .font(BoardFont.sans(12.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     Spacer(minLength: 8)
-                    ClaudeGlyph.chevron.image
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    ClaudeSettingsChevron()
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 15)
+                .padding(.vertical, 14)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -969,23 +1027,22 @@ struct ClaudeConnectorsPage: View {
                 showsLinkPairing = true
             } label: {
                 HStack(spacing: 12) {
-                    ClaudeGlyph.link.sized(20)
+                    ClaudeGlyph.link.sized(rowIconSize)
                         .foregroundStyle(Color.blue)
-                        .frame(width: 24)
+                        .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("链接配对")
-                            .font(BoardFont.sans(16, weight: .medium))
+                            .font(BoardFont.sans(15.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
-                        Text("粘贴 `tbcode link --show-token` 链接或 JSON 自动填入")
+                        Text("粘贴配对链接或 JSON 自动填入")
                             .font(BoardFont.sans(12.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     Spacer(minLength: 8)
-                    ClaudeGlyph.chevron.image
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    ClaudeSettingsChevron()
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 15)
+                .padding(.vertical, 14)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -993,14 +1050,7 @@ struct ClaudeConnectorsPage: View {
         .claudeCard()
     }
 
-    private var routeFields: some View {
-        VStack(spacing: 0) {
-            ClaudeSectionHeader(title: "三路通道与访问凭据", leading: 20, top: 22, bottom: 10)
-            routesAndTokenCard
-        }
-    }
-
-    private var routesAndTokenCard: some View {
+    private var routesAndTokenCardBody: some View {
         VStack(spacing: 0) {
             fieldRow(title: "局域网", placeholder: "http://192.168.x.x:8766", text: $lanURL, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
@@ -1009,6 +1059,8 @@ struct ClaudeConnectorsPage: View {
             fieldRow(title: "公网隧道", placeholder: "https://your-domain.example.com", text: $tunnelURL, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
             fieldRow(title: "兜底网关", placeholder: "留空自动按策略选用", text: $gatewayURL, secure: false)
+            ClaudeDivider(leading: 20, trailing: 20)
+            fieldRow(title: "Node 主机", placeholder: "mac-mini.tailnet.ts.net", text: $tailscaleHostname, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
             fieldRow(title: "访问令牌", placeholder: "Bearer Token", text: $gatewayToken, secure: true)
             ClaudeDivider(leading: 20, trailing: 20)
@@ -1032,14 +1084,6 @@ struct ClaudeConnectorsPage: View {
             }
             .padding(.horizontal, 20)
         }
-        .claudeCard()
-    }
-
-    private var tailscaleReservedCard: some View {
-        VStack(spacing: 0) {
-            fieldRow(title: "Node 主机", placeholder: "mac-mini.tailnet.ts.net", text: $tailscaleHostname, secure: false)
-        }
-        .claudeCard()
     }
 
     private func fieldRow(title: String, placeholder: String, text: Binding<String>, secure: Bool, keyboard: UIKeyboardType = .URL) -> some View {
@@ -1298,7 +1342,7 @@ struct ClaudeChatChannelPage: View {
                             Text(providerProtocol.title)
                                 .font(BoardFont.sans(15))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
-                            ClaudeGlyph.sort.sized(13)
+                            ClaudeGlyph.upDown.sized(14)
                                 .foregroundStyle(ClaudePalette.secondaryInk)
                         }
                         .padding(.vertical, 6)
@@ -1587,7 +1631,9 @@ private struct ClaudeSettingsRowContent<Trailing: View>: View {
     var body: some View {
         HStack(spacing: 15) {
             icon
-                .font(.system(size: 20, weight: .regular))
+                .resizable()
+                .scaledToFit()
+                .frame(width: ClaudeGlyph.Size.emphasis, height: ClaudeGlyph.Size.emphasis)
                 .foregroundStyle(tint ?? ClaudePalette.mutedInk)
                 .frame(width: 24)
                 .accessibilityHidden(true)
@@ -1606,7 +1652,7 @@ private struct ClaudeSettingsRowContent<Trailing: View>: View {
 
 private struct ClaudeSettingsChevron: View {
     var body: some View {
-        ClaudeGlyph.chevron.image
+        ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
             .foregroundStyle(Color(red: 137 / 255.0, green: 135 / 255.0, blue: 130 / 255.0))
     }
 }

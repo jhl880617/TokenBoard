@@ -6,6 +6,8 @@ struct CodeCachedIndexSnapshot: Codable, Sendable {
     var projects: [CodeProject]
     var archivedSessions: [CodeSessionSummary]
     var scheduledTasks: [CodeScheduledTask]
+    var hostStatus: CodeHostStatus? = nil
+    var availableModels: [CodeModelOption]? = nil
     var savedAt: Date
 }
 

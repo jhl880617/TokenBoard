@@ -90,7 +90,7 @@ struct CodeApprovalCardView: View {
                                     .foregroundStyle(ClaudePalette.ink)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
-                                ClaudeGlyph.forward.sized(13)
+                                ClaudeGlyph.chevron.sized(13)
                                     .foregroundStyle(ClaudePalette.secondaryInk)
                             }
                             .padding(.horizontal, 14)

@@ -9,28 +9,78 @@ struct CodeNewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedCwd = ""
     @State private var selectedEngine = ""
-    @State private var title = ""
     @State private var thinking: CodeThinkingLevel? = nil
     @State private var modelID: String?
     @State private var showsModelPicker = false
     @State private var requestError: String?
     @State private var creating = false
 
+    private struct ProjectChoice: Identifiable {
+        let id: String
+        let title: String
+        let cwd: String
+        let project: CodeProject?
+        let isNoProject: Bool
+    }
+
+    /// 隐藏未使用或未就绪的 CLI：有历史会话时仅保留用过的就绪 CLI，否则显示所有就绪 CLI。
+    private var visibleEngines: [CodeEngineStatus] {
+        let ready = store.hostStatus?.engines.filter(\.ready) ?? []
+        guard !ready.isEmpty else { return [] }
+        var used = Set(store.sessions.map(\.engine))
+        if let initialEngine, !initialEngine.isEmpty { used.insert(initialEngine) }
+        guard !used.isEmpty else { return ready }
+        let filtered = ready.filter { used.contains($0.engine) }
+        return filtered.isEmpty ? ready : filtered
+    }
+
+    /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
+    private var projectChoices: [ProjectChoice] {
+        var choices: [ProjectChoice] = []
+        var seenCwds = Set<String>()
+
+        for project in store.projects {
+            let cwd = project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cwd.isEmpty, seenCwds.insert(cwd).inserted else { continue }
+            choices.append(ProjectChoice(
+                id: project.id,
+                title: project.displayTitle,
+                cwd: cwd,
+                project: project,
+                isNoProject: project.isNoProject
+            ))
+        }
+
+        if !choices.contains(where: \.isNoProject) {
+            let fallbackNoProjectCwd = store.sessions.first(where: {
+                $0.projectId == nil || $0.projectName == "No project" || $0.projectName == "无项目"
+            })?.cwd ?? (NSHomeDirectory() + "/.t3/scratch")
+            choices.insert(ProjectChoice(
+                id: CodeProject.noProjectFilterID,
+                title: "无项目",
+                cwd: fallbackNoProjectCwd,
+                project: nil,
+                isNoProject: true
+            ), at: 0)
+        } else if let idx = choices.firstIndex(where: \.isNoProject), idx != 0 {
+            let item = choices.remove(at: idx)
+            choices.insert(item, at: 0)
+        }
+        return choices
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ClaudeSectionHeader(title: "引擎", leading: 4, top: 6, bottom: 8)
+                    ClaudeSectionHeader(title: "CLI", leading: 4, top: 6, bottom: 8)
                     engineCard
 
-                    ClaudeSectionHeader(title: "最近工作区", leading: 4, top: 20, bottom: 8)
-                    recentWorkspacesCard
+                    ClaudeSectionHeader(title: "项目", leading: 4, top: 20, bottom: 8)
+                    projectsCard
 
-                    ClaudeSectionHeader(title: "浏览 Mac 目录", leading: 4, top: 20, bottom: 8)
-                    browseDirectoriesCard
-
-                    ClaudeSectionHeader(title: "会话设置", leading: 4, top: 20, bottom: 8)
-                    optionsCard
+                    ClaudeSectionHeader(title: "模型", leading: 4, top: 20, bottom: 8)
+                    modelCard
 
                     if let requestError {
                         Text(requestError)
@@ -57,25 +107,34 @@ struct CodeNewSessionSheet: View {
         .presentationBackground(ClaudePalette.canvas)
         .interactiveDismissDisabled(creating)
         .sheet(isPresented: $showsModelPicker) {
-            CodeModelSelectionSheet(store: store, modelID: modelID, thinking: thinking, allowsDefaultModel: true, engine: selectedEngine.isEmpty ? nil : selectedEngine) { id, resolvedLevel in
+            CodeModelSelectionSheet(
+                store: store,
+                modelID: modelID,
+                thinking: thinking,
+                allowsDefaultModel: true,
+                engine: selectedEngine.isEmpty ? nil : selectedEngine,
+                onSelectEngine: { newEngine in
+                    if !newEngine.isEmpty { selectedEngine = newEngine }
+                }
+            ) { id, resolvedLevel in
                 modelID = id
                 thinking = CodeThinkingLevel.optionalFromServer(resolvedLevel)
             }
         }
         .task {
-            let ready = store.hostStatus?.engines.filter(\.ready) ?? []
-            if let initialEngine, ready.contains(where: { $0.engine == initialEngine }) {
+            let engines = visibleEngines
+            if let initialEngine, engines.contains(where: { $0.engine == initialEngine }) {
                 selectedEngine = initialEngine
-            } else if let first = ready.first {
+            } else if let first = engines.first {
                 selectedEngine = first.engine
             }
-            await store.loadDefaultWorkspaces()
             if selectedCwd.isEmpty {
                 let preferred = initialCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
-                selectedCwd = (preferred?.isEmpty == false ? preferred : nil)
-                    ?? store.workspaces?.recent.first?.cwd
-                    ?? store.workspaces?.browse.path
-                    ?? ""
+                if let preferred, !preferred.isEmpty, projectChoices.contains(where: { $0.cwd == preferred }) {
+                    selectedCwd = preferred
+                } else {
+                    selectedCwd = projectChoices.first?.cwd ?? ""
+                }
             }
         }
     }
@@ -85,11 +144,11 @@ struct CodeNewSessionSheet: View {
     }
 
     private var engineCard: some View {
-        let engines = store.hostStatus?.engines ?? []
+        let engines = visibleEngines
         return VStack(spacing: 0) {
             if engines.isEmpty {
                 HStack {
-                    Text(store.isRefreshing ? "正在读取 T3 引擎…" : "T3 没有可用引擎")
+                    Text(store.isRefreshing ? "正在读取可用 CLI…" : "暂无可用 CLI")
                         .font(BoardFont.sans(15))
                         .foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer()
@@ -105,29 +164,23 @@ struct CodeNewSessionSheet: View {
                         modelID = nil
                         thinking = nil
                     } label: {
-                    HStack(spacing: 10) {
-                        CodeHarnessIcon(engine: eng.engine, driver: eng.driver)
-                        VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 12) {
+                            CodeHarnessIcon(engine: eng.engine, driver: eng.driver)
                             Text(eng.label)
-                                .font(BoardFont.sans(15.5, weight: eng.ready ? .semibold : .regular))
-                                .foregroundStyle(eng.ready ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                            Text(eng.note)
-                                .font(BoardFont.sans(12))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .font(BoardFont.sans(15.5, weight: eng.engine == selectedEngine ? .semibold : .regular))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Spacer()
+                            if eng.engine == selectedEngine {
+                                ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
+                                    .foregroundStyle(BoardTheme.accent)
+                            }
                         }
-                        Spacer()
-                        if eng.engine == selectedEngine {
-                            ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(BoardTheme.accent)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .contentShape(Rectangle())
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 50)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!eng.ready || creating)
+                    .disabled(creating)
                     .accessibilityAddTraits(eng.engine == selectedEngine ? .isSelected : [])
                     if index + 1 < engines.count {
                         ClaudeDivider(leading: 16, trailing: 16)
@@ -138,215 +191,79 @@ struct CodeNewSessionSheet: View {
         .claudeCard()
     }
 
-    private var recentWorkspacesCard: some View {
-        let recents = store.workspaces?.recent ?? []
+    private var projectsCard: some View {
+        let choices = projectChoices
         return VStack(spacing: 0) {
-            if recents.isEmpty {
-                Text(store.isWorkspacesLoading ? "正在读取工作区…" : "暂无历史工作区，请从下方选择目录")
-                    .font(BoardFont.sans(14))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                ForEach(Array(recents.prefix(6).enumerated()), id: \.element.id) { index, ws in
-                    workspaceRow(title: ws.name, subtitle: ws.cwd, branch: ws.gitBranch) {
-                        selectedCwd = ws.cwd
-                    }
-                    if index + 1 < min(6, recents.count) {
-                        ClaudeDivider(leading: 16, trailing: 16)
-                    }
-                }
-            }
-        }
-        .claudeCard()
-    }
-
-    private var browseDirectoriesCard: some View {
-        let browse = store.workspaces?.browse
-        return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let parent = browse?.parentPath {
-                    Button {
-                        ClaudeHaptics.impact()
-                        Task { await store.loadWorkspaces(browse: parent) }
-                    } label: {
-                        Label("上级", image: "ClaudeIconBack")
-                            .font(BoardFont.sans(13, weight: .medium))
-                            .foregroundStyle(BoardTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-                Text(browse?.path ?? "~")
-                    .font(BoardFont.mono(12))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                Spacer()
-                if let cur = browse?.path {
-                    Button("选当前目录") {
-                        ClaudeHaptics.impact()
-                        selectedCwd = cur
-                    }
-                    .font(BoardFont.sans(12.5, weight: .medium))
-                    .foregroundStyle(BoardTheme.accent)
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            ClaudeDivider(leading: 16, trailing: 16)
-
-            LazyVStack(spacing: 0) {
-                ForEach(Array((browse?.directories ?? []).enumerated()), id: \.element.id) { index, dir in
-                    HStack(spacing: 10) {
-                        Button {
-                            ClaudeHaptics.impact()
-                            selectedCwd = dir.path
-                        } label: {
-                            HStack(spacing: 10) {
-                                ClaudeGlyph.folder.sized(15)
-                                    .foregroundStyle(selectedCwd == dir.path ? BoardTheme.accent : ClaudePalette.mutedInk)
-                                Text(dir.name)
-                                    .font(BoardFont.sans(15))
-                                    .foregroundStyle(ClaudePalette.ink)
-                                    .lineLimit(1)
-                                Spacer()
-                                if selectedCwd == dir.path {
-                                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(BoardTheme.accent)
-                                }
-                            }
-                            .contentShape(Rectangle())
+            ForEach(Array(choices.enumerated()), id: \.element.id) { index, item in
+                let isSelected = selectedCwd == item.cwd
+                Button {
+                    guard !isSelected else { return }
+                    ClaudeHaptics.impact()
+                    selectedCwd = item.cwd
+                } label: {
+                    HStack(spacing: 12) {
+                        CodeProjectIconView(
+                            project: item.project,
+                            fallbackName: item.title,
+                            size: 18
+                        )
+                        Text(item.title)
+                            .font(BoardFont.sans(15.5, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        if isSelected {
+                            ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
+                                .foregroundStyle(BoardTheme.accent)
                         }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            ClaudeHaptics.impact()
-                            Task { await store.loadWorkspaces(browse: dir.path) }
-                        } label: {
-                            ClaudeGlyph.chevron.sized(13)
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("进入\(dir.name)")
                     }
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 46)
-                    if index + 1 < (browse?.directories ?? []).count {
-                        ClaudeDivider(leading: 42, trailing: 16)
-                    }
+                    .frame(minHeight: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(creating)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                if index + 1 < choices.count {
+                    ClaudeDivider(leading: 16, trailing: 16)
                 }
             }
         }
         .claudeCard()
     }
 
-    private var optionsCard: some View {
+    private var modelCard: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("目标目录")
-                    .font(BoardFont.sans(15))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                Spacer()
-                Text(selectedCwd.isEmpty ? "未选择" : selectedCwd)
-                    .font(BoardFont.mono(12))
-                    .foregroundStyle(ClaudePalette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-
-            ClaudeDivider(leading: 16, trailing: 16)
-
-            HStack(spacing: 12) {
-                Text("会话标题")
-                    .font(BoardFont.sans(15))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                TextField("可选，不填则由首条指令生成", text: $title)
-                    .font(BoardFont.sans(15))
-                    .foregroundStyle(ClaudePalette.ink)
-                    .multilineTextAlignment(.trailing)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-
-            ClaudeDivider(leading: 16, trailing: 16)
-
             Button {
+                ClaudeHaptics.impact()
                 showsModelPicker = true
             } label: {
                 let selectedOption = store.availableModels.first {
                     $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
                 }
                 let supported = CodeThinkingLevel.supportedCases(for: selectedOption)
-                HStack {
-                    Text("模型与思考").foregroundStyle(ClaudePalette.secondaryInk)
-                    Spacer()
+                HStack(spacing: 6) {
+                    Text("模型与思考")
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    Spacer(minLength: 8)
                     Text(selectedOption?.displayName ?? "默认模型")
                         .lineLimit(1)
                     if let level = thinking, !supported.isEmpty, supported.contains(level) {
                         Text(level.title).foregroundStyle(ClaudePalette.secondaryInk)
                     }
-                    ClaudeGlyph.forward.sized(11)
+                    ClaudeGlyph.upDown.sized(13)
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
                 }
                 .font(BoardFont.sans(15))
                 .foregroundStyle(ClaudePalette.ink)
                 .padding(.horizontal, 16)
-                .frame(minHeight: 50)
+                .frame(minHeight: 52)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(creating)
         }
         .claudeCard()
-    }
-
-    private func workspaceRow(title: String, subtitle: String, branch: String?, action: @escaping () -> Void) -> some View {
-        let isSelected = selectedCwd == subtitle
-        return Button {
-            ClaudeHaptics.impact()
-            action()
-        } label: {
-            HStack(spacing: 12) {
-                ClaudeGlyph.folder.sized(17)
-                    .foregroundStyle(isSelected ? BoardTheme.accent : ClaudePalette.mutedInk)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(title)
-                            .font(BoardFont.sans(15.5, weight: .medium))
-                            .foregroundStyle(ClaudePalette.ink)
-                        if let branch, !branch.isEmpty {
-                            Text(branch)
-                                .font(BoardFont.mono(11))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(ClaudePalette.composerPlusFill, in: Capsule())
-                        }
-                    }
-                    Text(subtitle)
-                        .font(BoardFont.mono(11.5))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                }
-                Spacer()
-                if isSelected {
-                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(BoardTheme.accent)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func create() {
@@ -359,7 +276,7 @@ struct CodeNewSessionSheet: View {
             }
             if let sid = await store.createSession(
                 cwd: selectedCwd, engine: selectedEngine, model: modelID,
-                thinkingLevel: thinking?.resolvedForModel(model), title: title
+                thinkingLevel: thinking?.resolvedForModel(model), title: nil
             ) {
                 onCreated(sid)
                 dismiss()
@@ -377,10 +294,13 @@ struct CodeModelSelectionSheet: View {
     let requiresImages: Bool
     let allowsDefaultModel: Bool
     let engine: String?
+    let onSelectEngine: ((String) -> Void)?
     let onSave: (String?, String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var activeEngine: String?
     @State private var modelID: String?
+    @State private var pendingScrollTarget: String?
     @State private var modelWheelReady = false
     @State private var thinkingWheelReady = false
     @State private var thinking: CodeThinkingLevel?
@@ -392,13 +312,16 @@ struct CodeModelSelectionSheet: View {
         requiresImages: Bool = false,
         allowsDefaultModel: Bool = false,
         engine: String? = nil,
+        onSelectEngine: ((String) -> Void)? = nil,
         onSave: @escaping (String?, String?) -> Void
     ) {
         self.store = store
         self.requiresImages = requiresImages
         self.allowsDefaultModel = allowsDefaultModel
         self.engine = engine
+        self.onSelectEngine = onSelectEngine
         self.onSave = onSave
+        _activeEngine = State(initialValue: engine)
         _modelID = State(initialValue: modelID)
         _thinking = State(initialValue: thinking)
     }
@@ -410,6 +333,14 @@ struct CodeModelSelectionSheet: View {
     }
 
     private var levels: [CodeThinkingLevel] { CodeThinkingLevel.supportedCases(for: selectedModel) }
+
+    private var visibleFavorites: [CodeFavoriteModel] {
+        let all = store.favoriteModels
+        guard let current = activeEngine, !current.isEmpty else { return all }
+        let same = all.filter { $0.engine == current }
+        let others = all.filter { $0.engine != current }
+        return same + others
+    }
 
     private struct Choice: Identifiable {
         let id: String
@@ -426,9 +357,71 @@ struct CodeModelSelectionSheet: View {
     private let rowHeight: CGFloat = 46
     private let thinkingColumnWidth: CGFloat = 104
 
+    private func isFavoriteSelected(_ favorite: CodeFavoriteModel) -> Bool {
+        if let current = activeEngine, !current.isEmpty, current != favorite.engine { return false }
+        return modelID == favorite.fullId || modelID == favorite.modelId
+    }
+
+    private func selectFavorite(_ favorite: CodeFavoriteModel) {
+        ClaudeHaptics.impact()
+        if favorite.engine != activeEngine {
+            activeEngine = favorite.engine
+            modelID = favorite.fullId
+            pendingScrollTarget = favorite.fullId
+            Task { await store.loadModels(engine: favorite.engine) }
+        } else {
+            modelID = favorite.fullId
+            pendingScrollTarget = favorite.fullId
+        }
+    }
+
     var body: some View {
+        let favorites = visibleFavorites
         NavigationStack {
             VStack(alignment: .leading, spacing: 10) {
+                if !favorites.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("收藏")
+                            .font(BoardFont.sans(12, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.leading, 14)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(favorites) { fav in
+                                    let selected = isFavoriteSelected(fav)
+                                    Button {
+                                        selectFavorite(fav)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 13)
+                                            Text(fav.displayName)
+                                                .font(BoardFont.sans(12.5, weight: selected ? .semibold : .medium))
+                                                .lineLimit(1)
+                                                .fixedSize()
+                                        }
+                                        .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 32)
+                                        .background(
+                                            selected ? ClaudePalette.composerPlusFill : ClaudePalette.surface,
+                                            in: Capsule()
+                                        )
+                                        .overlay {
+                                            Capsule().strokeBorder(
+                                                selected ? BoardTheme.accent.opacity(0.65) : ClaudePalette.border.opacity(0.75),
+                                                lineWidth: 0.75
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+                }
+
                 HStack(spacing: 0) {
                     Text("模型")
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -463,11 +456,36 @@ struct CodeModelSelectionSheet: View {
                 }
                 .frame(height: rowHeight * 3)
 
-                Text(selectedModel?.summaryDescription ?? "使用 T3 当前的默认模型")
-                    .font(BoardFont.sans(13))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .lineLimit(2)
-                    .padding(.horizontal, 14)
+                HStack(alignment: .center, spacing: 10) {
+                    Text(selectedModel?.summaryDescription ?? "使用 T3 当前的默认模型")
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    if let currentModel = selectedModel {
+                        let starred = store.isFavoriteModel(engine: activeEngine, modelID: currentModel.fullId)
+                        Button {
+                            ClaudeHaptics.impact()
+                            store.toggleFavoriteModel(engine: activeEngine, model: currentModel)
+                        } label: {
+                            HStack(spacing: 4) {
+                                (starred ? ClaudeGlyph.starFilled : ClaudeGlyph.star).sized(13)
+                                Text(starred ? "已收藏" : "收藏")
+                                    .font(BoardFont.sans(12.5, weight: .medium))
+                            }
+                            .foregroundStyle(starred ? BoardTheme.accent : ClaudePalette.secondaryInk)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                (starred ? BoardTheme.accent.opacity(0.12) : ClaudePalette.composerPlusFill),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(starred ? "取消收藏此模型" : "收藏此模型")
+                    }
+                }
+                .padding(.horizontal, 14)
             }
             .padding(.horizontal, 20)
             .padding(.top, 4)
@@ -475,17 +493,19 @@ struct CodeModelSelectionSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .appTitledHeader("模型与思考", leadingLabel: "取消选择模型") {
                 AppHeaderSaveButton(label: "确认模型", canSave: !choices.isEmpty) {
+                    if let activeEngine, !activeEngine.isEmpty {
+                        onSelectEngine?(activeEngine)
+                    }
                     let resolved = levels.isEmpty ? nil : displayedThinking?.resolvedForModel(selectedModel)
                     onSave(selectedModel?.fullId, resolved)
                     dismiss()
                 }
             }
         }
-        .task { await store.loadModels(engine: engine) }
-        .presentationDetents([.height(316)])
+        .task { await store.loadModels(engine: activeEngine) }
+        .presentationDetents([.height(favorites.isEmpty ? 320 : 386)])
         .presentationContentInteraction(.scrolls)
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(38)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
 
@@ -493,7 +513,7 @@ struct CodeModelSelectionSheet: View {
     private var modelWheel: some View {
         if choices.isEmpty {
             Button(store.isModelsLoading ? "正在载入模型…" : "重新载入模型") {
-                Task { await store.loadModels(force: true, engine: engine) }
+                Task { await store.loadModels(force: true, engine: activeEngine) }
             }
             .font(BoardFont.sans(15, weight: .medium))
             .foregroundStyle(BoardTheme.accent)
@@ -535,12 +555,20 @@ struct CodeModelSelectionSheet: View {
                         modelID = rows[index].id
                     }
                 }
+                .onChange(of: pendingScrollTarget) { _, target in
+                    guard let target, rows.contains(where: { $0.id == target }) else { return }
+                    withAnimation(.snappy(duration: 0.25)) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                    pendingScrollTarget = nil
+                }
                 .task(id: rows.map(\.id)) {
                     modelWheelReady = false
                     alignSelection()
                     await Task.yield()
                     guard !Task.isCancelled, let modelID else { return }
                     proxy.scrollTo(modelID, anchor: .center)
+                    pendingScrollTarget = nil
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled else { return }
                     modelWheelReady = true

@@ -77,6 +77,7 @@ struct CodeSessionView: View {
             // 落地前先不画：否则会先看到半空内容再被拉到最底。
             .opacity(transcriptLanded ? 1 : 0)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .defaultScrollAnchor(debugScrollToTop ? .top : .bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
@@ -116,7 +117,11 @@ struct CodeSessionView: View {
         }
         .onChange(of: store.timeline.count) { _, _ in
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            if transcriptLanded {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+                }
+            } else {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
             }
         }
@@ -130,17 +135,10 @@ struct CodeSessionView: View {
             awayFromBottom = false
             isReadingWithGesture = false
         }
-        .onChange(of: store.isSessionLoading) { _, loading in
-            guard !loading, !debugScrollToTop else { return }
-            Task {
-                await pinToBottom(proxy)
-                transcriptLanded = true
-            }
-        }
         .padding(.top, -topInset)
         // 顺序很重要：先上移，再挂背景，否则背景会被一起推出屏幕。
         .overlay(alignment: .top) {
-            topHeaderBackdrop
+            ClaudeTopHeaderBackdrop(topInset: topInset)
         }
         .overlay(alignment: .top) {
             topHeaderBar
@@ -184,12 +182,18 @@ struct CodeSessionView: View {
             }
         }
         .task(id: sessionID) {
-            // 进会话先无条件贴底：历史消息是异步分页灌进来的，靠 initialOffset 会停在半空。
-            transcriptLanded = false
-            followsLatest = true
+            transcriptLanded = debugScrollToTop
+            followsLatest = !debugScrollToTop
+            awayFromBottom = false
             isReadingWithGesture = false
             await store.openSession(sessionID)
-            await pinToBottom(proxy)
+            if !debugScrollToTop {
+                proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+                try? await Task.sleep(nanoseconds: 36_000_000)
+                if !Task.isCancelled && followsLatest && !isReadingWithGesture {
+                    proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+                }
+            }
             transcriptLanded = true
             if store.timeline.contains(where: { $0.scheduledTaskId != nil }) && store.scheduledTasks.isEmpty {
                 await store.loadScheduledTasks()
@@ -207,50 +211,19 @@ struct CodeSessionView: View {
         }
     }
 
-    /// 连续贴底几次：LazyVStack 的行是边滚边量的，单次 scrollTo 常停在半空。
+    /// 快速贴底（首帧即滚动，仅补 1 次 35ms 校验，避免多次重排卡顿）。
     private func pinToBottom(_ proxy: ScrollViewProxy) async {
         guard !debugScrollToTop else { return }
-        for attempt in 0..<5 {
-            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
-            if attempt < 4 {
-                try? await Task.sleep(nanoseconds: 60_000_000)
-            }
-        }
+        proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+        try? await Task.sleep(nanoseconds: 35_000_000)
+        guard !Task.isCancelled else { return }
+        proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         followsLatest = true
         awayFromBottom = false
         isReadingWithGesture = false
     }
 
-    private var topHeaderBackdrop: some View {
-        // 羽化段拉长到 46pt，并用多段渐出代替两段直落，边缘才不会出现一条硬线。
-        // 这个 overlay 被外层 .padding(.top, -topInset) 一起上移了 topInset，
-        // 所以本地坐标要补回一份，屏幕上才会在标题栏底下实心、再往后羽化。
-        let solidBottom = max(1, topInset + 54)
-        let feather: CGFloat = 22
-        let totalHeight = solidBottom + feather
-        let solidStop = Double(solidBottom / totalHeight)
-        func stop(_ offset: CGFloat) -> Double {
-            Double(min(totalHeight, solidBottom + feather * offset) / totalHeight)
-        }
-        // 不用 .thinMaterial：那是实时背景模糊，滚动时每帧都要重新采样，长对话一滑就卡。
-        // 单层多段渐变已经够柔和，且是静态图层。
-        return LinearGradient(
-                stops: [
-                    .init(color: ClaudePalette.canvas, location: 0),
-                    .init(color: ClaudePalette.canvas, location: solidStop),
-                    .init(color: ClaudePalette.canvas.opacity(0.72), location: stop(0.45)),
-                    .init(color: ClaudePalette.canvas.opacity(0.32), location: stop(0.8)),
-                    .init(color: ClaudePalette.canvas.opacity(0), location: 1)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        .frame(height: totalHeight)
-        // 再往上顶一段，盖住状态栏后面的滚动内容。
-        .offset(y: -topInset)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
+
 
     var body: some View {
         chatWithPreviews
@@ -301,7 +274,7 @@ struct CodeSessionView: View {
                 }
             }
             .presentationDetents(ClaudeResponseDetailsKind.thinking.detents)
-            .presentationDragIndicator(.visible)
+            .presentationDragIndicator(.hidden)
             .presentationCornerRadius(38)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -332,7 +305,7 @@ struct CodeSessionView: View {
             ) { createdSessionID = $0 }
             .presentationDetents([.large])
             .presentationCornerRadius(32)
-            .presentationDragIndicator(.visible)
+            .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(isPresented: $showsDiff) {
@@ -433,7 +406,7 @@ struct CodeSessionView: View {
                         isComposerFocused = false
                         showsNewSession = true
                     } label: {
-                        ClaudeGlyph.compose.image
+                        ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
                             .foregroundStyle(ClaudePalette.composeInk)
                             .offset(x: 1)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -444,7 +417,7 @@ struct CodeSessionView: View {
                     Menu {
                         sessionMenu
                     } label: {
-                        ClaudeGlyph.more.image
+                        ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
                             .foregroundStyle(ClaudePalette.moreInk)
                             .offset(x: 2.0 / 3)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -640,7 +613,7 @@ struct CodeSessionView: View {
             followsLatest = true
             Task { await pinToBottom(proxy) }
         } label: {
-            ClaudeGlyph.down.sized(25).foregroundStyle(ClaudePalette.iconInk)
+            ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
         }
     }
 }

@@ -33,7 +33,7 @@ struct CodeSessionTranscriptContent: View {
     private var groups: [CodeTimelineGroup] { store.timelineGroups }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        LazyVStack(alignment: .leading, spacing: 14) {
             if let err = store.sessionError {
                 Text(err)
                     .font(BoardFont.sans(13))
@@ -212,17 +212,21 @@ struct CodeSessionTranscriptContent: View {
     }
 
     private func responseGroup(_ group: CodeTimelineGroup, running: Bool) -> some View {
-        let tools = group.items.compactMap(\.toolCall)
-        let visibleIDs = CodeTimelineItem.visibleResponseItemIDs(in: group.items, isRunning: running)
-        let hasFoldedProcess = group.items.contains { item in
-            !item.thinking.isEmpty || (
-                item.role == "assistant"
-                    && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && !visibleIDs.contains(item.id)
-            )
-        }
+        let tools = running ? group.items.compactMap(\.toolCall) : group.tools
+        let visibleIDs = running
+            ? CodeTimelineItem.visibleResponseItemIDs(in: group.items, isRunning: true)
+            : group.visibleCompletedIDs
+        let hasFoldedProcess = running
+            ? group.items.contains { item in
+                !item.thinking.isEmpty || (
+                    item.role == "assistant"
+                        && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !visibleIDs.contains(item.id)
+                )
+            }
+            : group.hasFoldedProcessCompleted
         let showsActivity = running || !tools.isEmpty || hasFoldedProcess
-        let elapsed = groupElapsedLabel(for: group.items)
+        let elapsed = running ? groupElapsedLabel(for: group.items) : group.elapsedLabel
         return VStack(alignment: .leading, spacing: 8) {
             if running {
                 ClaudeActivityRow(

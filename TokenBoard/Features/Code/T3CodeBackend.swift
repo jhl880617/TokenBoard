@@ -1295,7 +1295,7 @@ actor T3CodeBackend {
         )
     }
 
-    /// 置顶 / 稍后提醒 / 结算 / 标未读。
+    /// 置顶 / 稍后提醒 / 搞定 / 标未读。
     func organizeThread(id: String, action: String, snoozedUntil: String? = nil) async throws {
         try await ensureConnected()
         var command: [String: CodeJSONValue] = [
@@ -1402,6 +1402,11 @@ actor T3CodeBackend {
     func listModels(force: Bool, engine: String) async throws -> [CodeModelOption] {
         try await ensureConnected()
         return T3Mapping.models(config: config, provider: engine == "all" ? nil : engine)
+    }
+
+    func listFavoriteModels() async throws -> [CodeFavoriteModel] {
+        try await ensureConnected()
+        return T3Mapping.favoriteModels(config: config)
     }
 
     func fetchWorkspaces(browse: String?) async throws -> CodeWorkspacesResponse {

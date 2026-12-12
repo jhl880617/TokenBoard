@@ -970,6 +970,127 @@ enum T3Mapping {
         return result
     }
 
+    /// 解析 T3 服务端配置的收藏模型（兼容 settings.favoriteModels 数组/字典、providers[].favoriteModels 与 model.isFavorite）。
+    static func favoriteModels(config: CodeJSONValue?) -> [CodeFavoriteModel] {
+        guard let config else { return [] }
+        let drivers = providerDrivers(config: config)
+        var modelNamesByProvider: [String: [String: String]] = [:]
+        var providerOrder: [String] = []
+        for item in config.t3Array("providers") {
+            guard let instanceId = item.t3String("instanceId") else { continue }
+            providerOrder.append(instanceId)
+            var names: [String: String] = [:]
+            for model in item.t3Array("models") {
+                if let slug = model.t3String("slug") {
+                    names[slug] = model.t3String("name") ?? slug
+                }
+            }
+            modelNamesByProvider[instanceId] = names
+        }
+
+        var result: [CodeFavoriteModel] = []
+        var seen = Set<String>()
+
+        func appendFavorite(engine rawEngine: String?, model rawModel: String?, explicitName: String? = nil) {
+            let trimmedModel = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmedModel.isEmpty else { return }
+            var engine = rawEngine?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var slug = trimmedModel
+            if engine.isEmpty {
+                if let slash = trimmedModel.firstIndex(of: "/") {
+                    let candidate = String(trimmedModel[..<slash])
+                    let rest = String(trimmedModel[trimmedModel.index(after: slash)...])
+                    if modelNamesByProvider[candidate] != nil || !rest.isEmpty {
+                        engine = candidate
+                        slug = rest
+                    }
+                } else if let colon = trimmedModel.firstIndex(of: ":") {
+                    let candidate = String(trimmedModel[..<colon])
+                    let rest = String(trimmedModel[trimmedModel.index(after: colon)...])
+                    if modelNamesByProvider[candidate] != nil {
+                        engine = candidate
+                        slug = rest
+                    }
+                }
+            } else if slug.hasPrefix("\(engine)/") {
+                slug = String(slug.dropFirst(engine.count + 1))
+            }
+            if engine.isEmpty {
+                if let matchedProvider = providerOrder.first(where: { modelNamesByProvider[$0]?[slug] != nil }) {
+                    engine = matchedProvider
+                }
+            }
+            guard !engine.isEmpty, !slug.isEmpty else { return }
+            let key = "\(engine)/\(slug)"
+            guard seen.insert(key).inserted else { return }
+            let resolvedName = explicitName ?? modelNamesByProvider[engine]?[slug]
+            result.append(
+                CodeFavoriteModel(
+                    engine: engine,
+                    modelId: slug,
+                    name: resolvedName,
+                    driver: drivers[engine],
+                    isFromServer: true
+                )
+            )
+        }
+
+        func parseFavoriteNode(_ node: CodeJSONValue, defaultEngine: String? = nil) {
+            switch node {
+            case .string(let raw):
+                appendFavorite(engine: defaultEngine, model: raw)
+            case .array(let list):
+                for entry in list {
+                    parseFavoriteNode(entry, defaultEngine: defaultEngine)
+                }
+            case .object(let dict):
+                let objEngine = node.t3String("instanceId")
+                    ?? node.t3String("providerInstanceId")
+                    ?? node.t3String("provider")
+                    ?? node.t3String("engine")
+                    ?? defaultEngine
+                let objModel = node.t3String("model")
+                    ?? node.t3String("slug")
+                    ?? node.t3String("modelId")
+                    ?? node.t3String("modelSlug")
+                if let objModel {
+                    appendFavorite(engine: objEngine, model: objModel, explicitName: node.t3String("name"))
+                } else {
+                    for (key, value) in dict.sorted(by: { $0.key < $1.key }) {
+                        parseFavoriteNode(value, defaultEngine: key)
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        let settings = config.field("settings")
+        if let favs = settings?.field("favoriteModels") ?? config.field("favoriteModels") {
+            parseFavoriteNode(favs)
+        }
+        if let providerSettings = settings?.field("providers")?.objectValue {
+            for (instanceId, value) in providerSettings.sorted(by: { $0.key < $1.key }) {
+                if let favs = value.field("favoriteModels") {
+                    parseFavoriteNode(favs, defaultEngine: instanceId)
+                }
+            }
+        }
+        for item in config.t3Array("providers") {
+            guard let instanceId = item.t3String("instanceId") else { continue }
+            if let favs = item.field("favoriteModels") {
+                parseFavoriteNode(favs, defaultEngine: instanceId)
+            }
+            for model in item.t3Array("models") {
+                if model.t3Bool("isFavorite") == true || model.t3Bool("favorite") == true,
+                   let slug = model.t3String("slug") {
+                    appendFavorite(engine: instanceId, model: slug, explicitName: model.t3String("name"))
+                }
+            }
+        }
+        return result
+    }
+
     static func commands(config: CodeJSONValue?, provider: String?) -> [CodeSlashCommand] {
         guard let config else { return [] }
         var result: [CodeSlashCommand] = []

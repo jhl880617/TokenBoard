@@ -445,6 +445,7 @@ struct ClaudeChatCachePayload: Codable, Sendable {
     var projects: [ClaudeChatProject]?
     var resumeSessionId: String?
     var pendingFirstSessionIds: Set<String>?
+    var personalProfile: ClaudePersonalProfile?
 
     init(
         sessions: [ClaudeChatSession] = [],
@@ -454,7 +455,8 @@ struct ClaudeChatCachePayload: Codable, Sendable {
         projects: [ClaudeChatProject]? = nil,
         sessionListSyncedAt: Date? = nil,
         resumeSessionId: String? = nil,
-        pendingFirstSessionIds: Set<String>? = nil
+        pendingFirstSessionIds: Set<String>? = nil,
+        personalProfile: ClaudePersonalProfile? = nil
     ) {
         self.sessions = sessions
         self.messagesBySession = messagesBySession
@@ -464,6 +466,7 @@ struct ClaudeChatCachePayload: Codable, Sendable {
         self.sessionListSyncedAt = sessionListSyncedAt
         self.resumeSessionId = resumeSessionId
         self.pendingFirstSessionIds = pendingFirstSessionIds
+        self.personalProfile = personalProfile
     }
 }
 

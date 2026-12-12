@@ -209,7 +209,7 @@ struct ClaudeReplicaRootView: View {
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(44)
-                .presentationDragIndicator(.visible)
+                .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
         .alert("重命名", item: $store.sessionToRename) { session in
@@ -445,7 +445,8 @@ struct ClaudeReplicaRootView: View {
         if case .project(_, fromList: true) = store.mode { return false }
         let isRootTab: Bool = switch page {
         case .chat: store.returnPage == nil
-        case .projects, .recent, .usage, .code: true
+        case .projects, .usage, .code: true
+        case .recent: false
         case .project(_, let fromList): !fromList
         case .codeSession: false
         }
@@ -577,8 +578,7 @@ struct ClaudeReplicaRootView: View {
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            ClaudeGlyph.plus.sized(18)
-                                .font(.system(size: 18))
+                            ClaudeGlyph.plus.sized(ClaudeGlyph.Size.control)
                                 .foregroundStyle(ClaudePalette.ink)
                                 .frame(width: 22)
                             Text("新建项目")
@@ -621,8 +621,7 @@ struct ClaudeReplicaRootView: View {
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            ClaudeGlyph.plus.sized(18)
-                                .font(.system(size: 18))
+                            ClaudeGlyph.plus.sized(ClaudeGlyph.Size.control)
                                 .foregroundStyle(ClaudePalette.ink)
                                 .frame(width: 22)
                             Text("新建对话")
@@ -673,6 +672,7 @@ struct ClaudeReplicaRootView: View {
     private var returnDestination: ClaudeReplicaMode? {
         switch store.mode {
         case .chat: store.returnPage
+        case .recent: .chat
         case .project(_, fromList: true): .projects
         case .codeSession: .code
         default: nil
@@ -760,11 +760,14 @@ struct ClaudeReplicaRootView: View {
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .mask {
-                        paneShape
-                            .padding(.top, -geo.safeAreaInsets.top)
-                            .padding(.bottom, -geo.safeAreaInsets.bottom)
+                        RoundedRectangle(
+                            cornerRadius: progress > 0.001 ? ClaudePalette.paneCornerRadius : 0,
+                            style: .continuous
+                        )
+                        .padding(.top, -geo.safeAreaInsets.top)
+                        .padding(.bottom, -geo.safeAreaInsets.bottom)
                     }
-                    .shadow(color: .black.opacity(0.05 * progress), radius: 10, x: -4)
+                    .shadow(color: .black.opacity(0.05 * progress), radius: progress > 0.001 ? 10 : 0, x: -4)
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
                             dockQuickMenuOverlay(for: menuTab, viewportWidth: viewportWidth)
@@ -995,15 +998,19 @@ private struct ClaudeReturnTransform: ViewModifier {
             }
         }
         if movesWithReturn {
+            let activeShadow = isFront && (motion.offset > 0.5 || sidebarProgress > 0.001)
             shadedContent
                 .mask {
-                    RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
-                        .padding(.top, -topInset)
-                        .padding(.bottom, -bottomInset)
+                    RoundedRectangle(
+                        cornerRadius: activeShadow ? ClaudePalette.paneCornerRadius : 0,
+                        style: .continuous
+                    )
+                    .padding(.top, -topInset)
+                    .padding(.bottom, -bottomInset)
                 }
                 .shadow(
-                    color: .black.opacity(isFront ? max(0.05 * sidebarProgress, 0.24 * min(1, motion.offset / 22)) : 0),
-                    radius: 10,
+                    color: .black.opacity(activeShadow ? max(0.05 * sidebarProgress, 0.24 * min(1, motion.offset / 22)) : 0),
+                    radius: activeShadow ? 10 : 0,
                     x: -4
                 )
                 .offset(x: isFront ? motion.offset : 0)
@@ -1030,6 +1037,7 @@ private struct ClaudeReturnAccessory: View {
             filter: $filter,
             isSelecting: $isSelecting
         )
+        .offset(x: isConversation ? 0 : motion.offset)
         .allowsHitTesting(!isTransitioning && motion.offset == 0)
     }
 }
@@ -1052,7 +1060,7 @@ private struct ClaudeRecentConversationAccessory: View, Animatable {
                 ClaudeHaptics.impact()
                 store.startNewChat(incognito: false)
             } label: {
-                ClaudeGlyph.compose.image
+                ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
                     .foregroundStyle(ClaudePalette.composeInk)
                     .offset(x: 1)
                     .frame(width: 46, height: 44)
@@ -1083,7 +1091,7 @@ private struct ClaudeRecentConversationAccessory: View, Animatable {
                     }
                 }
             } label: {
-                ClaudeGlyph.more.image
+                ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
                     .foregroundStyle(ClaudePalette.moreInk)
                     .offset(x: (2.0 / 3) * progress)
                     .frame(width: 44 + 2 * progress, height: 44)

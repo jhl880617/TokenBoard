@@ -129,6 +129,7 @@ struct UsageView: View {
                     UsageUpdatedFooter(store: store)
                 }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(
                 title: fixedProvider == nil && fixedBalance == nil ? "详细用量" : scopeName,

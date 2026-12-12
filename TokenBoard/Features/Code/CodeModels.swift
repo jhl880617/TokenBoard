@@ -464,7 +464,7 @@ extension CodeTimelineItem {
 /// 预计算的时间线分组：把工具调用、折叠过程与总耗时在数据变化时一次算好，避免滑动/打字期间重复计算。
 struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
     let id: String
-    let items: [CodeTimelineItem]
+    var items: [CodeTimelineItem]
     let isResponse: Bool
     let tools: [CodeToolCall]
     let visibleCompletedIDs: Set<String>
@@ -714,6 +714,23 @@ enum CodeThinkingLevel: String, CaseIterable, Identifiable, Sendable {
             return "xhigh"
         }
         return fallback.rawValue
+    }
+}
+
+/// T3 或本地收藏的模型条目，对应「CLI + 模型」。
+struct CodeFavoriteModel: Codable, Identifiable, Hashable, Sendable {
+    let engine: String
+    let modelId: String
+    var name: String? = nil
+    var driver: String? = nil
+    var isFromServer: Bool = false
+
+    var id: String { "\(engine)/\(modelId)" }
+    var fullId: String { "\(engine)/\(modelId)" }
+
+    var displayName: String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false ? trimmed! : modelId)
     }
 }
 
@@ -1178,6 +1195,11 @@ enum CodeDemoFixtures {
             supportsImages: true,
             thinkingLevelMap: ["off": "none", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"]
         ),
+    ]
+
+    static let demoFavoriteModels: [CodeFavoriteModel] = [
+        CodeFavoriteModel(engine: "antigravity", modelId: "claude-opus-5-5", name: "Opus 5.5", driver: "antigravity", isFromServer: true),
+        CodeFavoriteModel(engine: "codex", modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex", driver: "codex", isFromServer: true),
     ]
 
     static let demoDiff = CodeDiffResponse(

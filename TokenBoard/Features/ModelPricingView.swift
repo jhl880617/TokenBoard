@@ -7,11 +7,9 @@ struct ModelPricingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
-    @State private var payload: ModelPricesPayload?
+    @State private var payload: ModelPricesPayload? = ModelPricingClient.loadCachedSync()
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var searchQuery = ""
-    @State private var showOfficialSection = true
     @State private var isSyncingRemote = false
     @State private var editorTarget: PriceEditorDraft?
 
@@ -76,18 +74,7 @@ struct ModelPricingView: View {
         return merged
     }
 
-    /// 价格库 = 内置官方价格 + 线上同步价格（litellm/openrouter），去重后展示。
-    private var filteredLibrary: [ModelPriceEntry] {
-        let base = libraryEntries.sorted {
-            if $0.provider != $1.provider { return $0.provider < $1.provider }
-            return $0.model < $1.model
-        }
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.model.lowercased().contains(q) || $0.provider.lowercased().contains(q)
-        }
-    }
+
 
     /// 只列真正读到过使用记录的 CLI 来源（后端 `providers`），没装/没数据的不出现。
     private var providerOptions: [String] {
@@ -176,16 +163,10 @@ struct ModelPricingView: View {
                             .padding(.bottom, 16)
                     }
 
-                    if isLoading && payload == nil {
-                        VStack(spacing: 14) {
-                            ProgressView()
-                            Text("正在读取模型价格表…")
-                                .font(BoardFont.sans(13))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 200)
-                    } else if let payload {
-                        summaryBanner(fxUsdCny: payload.fxUsdCny)
+                    if payload == nil && dashboardStore.snapshot?.isDemo == true {
+                        demoUnavailableCard
+                    } else {
+                        summaryBanner(fxUsdCny: payload?.fxUsdCny)
                             .padding(.bottom, 12)
 
                         if !unpricedList.isEmpty {
@@ -195,39 +176,16 @@ struct ModelPricingView: View {
 
                         ClaudeSectionHeader(title: "自定义价格", leading: 4, top: 22, bottom: 8)
                         customCard
-
-                        officialHeaderRow
-                        if showOfficialSection {
-                            libraryCard
-                        }
-                    } else if dashboardStore.snapshot?.isDemo == true {
-                        demoUnavailableCard
                     }
-                    UsageUpdatedFooter(
-                        updatedAt: payload?.remoteSyncedAt.flatMap {
-                            Self.isoFractionalFormatter.date(from: $0) ?? Self.isoFormatter.date(from: $0)
-                        },
-                        isRefreshing: isLoading || isSyncingRemote
-                    )
-                    .padding(.top, 18)
-                    .id("pricing.footer")
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
                 .padding(.bottom, 36)
             }
-            .task(id: payload?.remoteSyncedAt) {
-                #if DEBUG
-                guard ProcessInfo.processInfo.arguments.contains("--claude-pricing-bottom") else { return }
-                try? await Task.sleep(for: .milliseconds(300))
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) { scrollProxy.scrollTo("pricing.footer", anchor: .bottom) }
-                #endif
-            }
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 // 底部 dock 叠在页面之上，导航栈级别的安全区传不进这层 ScrollView，
-                // 推入的价格页只能自己让出高度，否则最后一屏（「更新于」）会被盖住。
+                // 推入的价格页只能自己让出高度，否则底部内容会被盖住。
                 if bottomBarHeight > 0 {
                     Color.clear.frame(height: bottomBarHeight)
                 }
@@ -235,37 +193,22 @@ struct ModelPricingView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(title: "模型价格", leading: .back { dismiss() }) {
-                HStack(spacing: 8) {
-                    ClaudeCircleIconButton(accessibilityLabel: "同步官方价格") {
-                        ClaudeHaptics.impact()
-                        Task { await syncRemotePrices() }
-                    } label: {
-                        if isSyncingRemote {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            ClaudeGlyph.regenerate.sized(17)
-                                .foregroundStyle(ClaudePalette.iconInk)
-                        }
-                    }
-                    .disabled(isSyncingRemote)
-
-                    ClaudeCircleIconButton(accessibilityLabel: "新增自定义价格") {
-                        ClaudeHaptics.impact()
-                        editorTarget = PriceEditorDraft(
-                            provider: "antigravity",
-                            model: "",
-                            currency: "USD",
-                            input: "",
-                            output: "",
-                            cacheRead: "",
-                            cacheWrite: "",
-                            isNew: true,
-                            canDelete: false
-                        )
-                    } label: {
-                        ClaudeGlyph.plus.sized(20)
-                            .foregroundStyle(ClaudePalette.iconInk)
-                    }
+                ClaudeCircleIconButton(accessibilityLabel: "新增自定义价格") {
+                    ClaudeHaptics.impact()
+                    editorTarget = PriceEditorDraft(
+                        provider: "antigravity",
+                        model: "",
+                        currency: "USD",
+                        input: "",
+                        output: "",
+                        cacheRead: "",
+                        cacheWrite: "",
+                        isNew: true,
+                        canDelete: false
+                    )
+                } label: {
+                    ClaudeGlyph.plus.sized(20)
+                        .foregroundStyle(ClaudePalette.iconInk)
                 }
             }
         }
@@ -292,26 +235,20 @@ struct ModelPricingView: View {
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(36)
-            .presentationDragIndicator(.visible)
+            .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
     }
 
-    private func summaryBanner(fxUsdCny: Double) -> some View {
+    private func summaryBanner(fxUsdCny: Double?) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("计价单位：每百万 Token（1M）")
                     .font(BoardFont.sans(13, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
-                if let count = payload?.remoteModelCount, count > 0 {
-                    Text("价格库 \(count) 个模型（\(payload?.remoteSource ?? "线上")），查不到才需手填")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                } else {
-                    Text("自定义规则覆盖内置官方价格，保存后自动重算账单")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                }
+                Text("自定义规则覆盖默认单价，保存后自动重算账单")
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.tertiaryInk)
                 if let note = fxAutoUpdateNote {
                     Text(note)
                         .font(BoardFont.sans(11))
@@ -319,12 +256,14 @@ struct ModelPricingView: View {
                 }
             }
             Spacer(minLength: 8)
-            Text(String(format: "1 USD = ¥%.2f", fxUsdCny))
-                .font(BoardFont.mono(12, weight: .medium))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(ClaudePalette.warmSand, in: Capsule())
+            if let fxUsdCny {
+                Text(String(format: "1 USD = ¥%.2f", fxUsdCny))
+                    .font(BoardFont.mono(12, weight: .medium))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(ClaudePalette.warmSand, in: Capsule())
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
@@ -388,7 +327,7 @@ struct ModelPricingView: View {
         VStack(spacing: 0) {
             if customList.isEmpty {
                 HStack(spacing: 10) {
-                    Text("暂无自定义价格，点击右上角「+」或点选下方官方模型即可覆盖。")
+                    Text("暂无自定义价格，点击右上角「+」即可新增覆盖规则。")
                         .font(BoardFont.sans(13))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                     Spacer()
@@ -399,77 +338,6 @@ struct ModelPricingView: View {
                 ForEach(Array(customList.enumerated()), id: \.element.id) { index, entry in
                     priceRow(entry: entry, isCustom: true)
                     if index + 1 < customList.count {
-                        ClaudeDivider(leading: 18, trailing: 18)
-                    }
-                }
-            }
-        }
-        .claudeCard()
-    }
-
-    private var officialHeaderRow: some View {        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                ClaudeHaptics.impact()
-                withAnimation(.snappy(duration: 0.22)) {
-                    showOfficialSection.toggle()
-                }
-            } label: {
-                HStack {
-                    ClaudeSectionHeader(title: "模型价格库（\(filteredLibrary.count)）", leading: 4, top: 22, bottom: 0)
-                    Spacer()
-                    ClaudeGlyph.down.sized(13)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                        .rotationEffect(.degrees(showOfficialSection ? 0 : -90))
-                        .padding(.top, 22)
-                        .padding(.trailing, 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showOfficialSection {
-                HStack(spacing: 8) {
-                    ClaudeGlyph.search.sized(15)
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                    TextField("搜索模型名或来源（如 opus、grok）", text: $searchQuery)
-                        .font(BoardFont.sans(14))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    if !searchQuery.isEmpty {
-                        Button {
-                            searchQuery = ""
-                        } label: {
-                            ClaudeGlyph.cancelCircle.sized(15)
-                                .font(.system(size: 15))
-                                .foregroundStyle(ClaudePalette.tertiaryInk)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .background(ClaudePalette.surface, in: Capsule())
-                .overlay { Capsule().strokeBorder(ClaudePalette.border, lineWidth: 1) }
-                .padding(.bottom, 8)
-            }
-        }
-    }
-
-    private var libraryCard: some View {
-        LazyVStack(spacing: 0) {
-            if filteredLibrary.isEmpty {
-                Text("未找到匹配的模型价格")
-                    .font(BoardFont.sans(13))
-                    .foregroundStyle(ClaudePalette.tertiaryInk)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
-            } else {
-                ForEach(Array(filteredLibrary.enumerated()), id: \.element.id) { index, entry in
-                    priceRow(entry: entry, isCustom: false)
-                    if index + 1 < filteredLibrary.count {
                         ClaudeDivider(leading: 18, trailing: 18)
                     }
                 }
@@ -790,7 +658,6 @@ private struct ModelPriceEditorSheet: View {
                                         .foregroundStyle(ClaudePalette.ink)
                                     Spacer(minLength: 8)
                                     ClaudeGlyph.upDown.sized(13)
-                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(ClaudePalette.tertiaryInk)
                                 }
                                 .padding(.horizontal, 15)
@@ -929,6 +796,7 @@ private struct ModelPriceEditorSheet: View {
             }
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(36)
+            .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
     }
@@ -1066,7 +934,6 @@ private struct ModelLibraryPickerSheet: View {
                             query = ""
                         } label: {
                             ClaudeGlyph.cancelCircle.sized(15)
-                                .font(.system(size: 15))
                                 .foregroundStyle(ClaudePalette.tertiaryInk)
                         }
                         .buttonStyle(.plain)

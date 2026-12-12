@@ -29,7 +29,19 @@ struct ClaudePersonalProfilePage: View {
         return store.personalProfile
     }
 
-    private var dirty: Bool { !loading && loadError == nil && draft.cleaned != baselineProfile }
+    private var normalizedBaselineName: String {
+        let cleaned = baselineProfile.cleaned
+        return cleaned.nickname.isEmpty ? cleaned.fullName : cleaned.nickname
+    }
+
+    private var dirty: Bool {
+        guard !loading && loadError == nil else { return false }
+        let current = draft.cleaned
+        let baseline = baselineProfile.cleaned
+        return current.nickname != normalizedBaselineName
+            || current.instructions != baseline.instructions
+            || current.avatar != baseline.avatar
+    }
     private var canSave: Bool { dirty && !saving && !loadingPhoto }
     private var blocksBackNavigation: Bool { dirty || saving || loadingPhoto }
 
@@ -97,9 +109,11 @@ struct ClaudePersonalProfilePage: View {
                 if !Task.isCancelled { actionError = "无法读取照片。\(error.localizedDescription)" }
             }
         }
-        .confirmationDialog("舍弃未保存的修改？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+        .alert("舍弃未保存的修改？", isPresented: $confirmDiscard) {
+            Button("取消", role: .cancel) {}
             Button("舍弃修改", role: .destructive, action: onClose)
-            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text("你所做的修改尚未保存。")
         }
         .confirmationDialog("个人头像", isPresented: $showsPhotoMenu, titleVisibility: .visible) {
             Button("从照片库选择") { showsPhotoPicker = true }
@@ -144,8 +158,6 @@ struct ClaudePersonalProfilePage: View {
             .padding(.top, 10)
 
             VStack(spacing: 0) {
-                nameField("全名", value: $draft.fullName, contentType: .name)
-                ClaudeDivider()
                 nameField("昵称", value: $draft.nickname, contentType: .nickname)
             }
             .padding(.horizontal, 20)
@@ -222,7 +234,12 @@ struct ClaudePersonalProfilePage: View {
         #endif
         do {
             try await store.loadProfile()
-            draft = store.personalProfile
+            var loaded = store.personalProfile
+            if loaded.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !loaded.fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                loaded.nickname = loaded.fullName
+            }
+            draft = loaded
             loadError = nil
         } catch {
             loadError = error.localizedDescription
@@ -231,10 +248,11 @@ struct ClaudePersonalProfilePage: View {
 
     private func save() async {
         guard canSave else { return }
-        let profile = draft.cleaned
-        guard profile.fullName.unicodeScalars.count <= 120, profile.nickname.unicodeScalars.count <= 80,
+        var profile = draft.cleaned
+        profile.fullName = profile.nickname
+        guard profile.nickname.unicodeScalars.count <= 80,
               profile.instructions.unicodeScalars.count <= 8000 else {
-            actionError = "全名限 120 字，昵称限 80 字，指令限 8000 字。"
+            actionError = "昵称限 80 字，指令限 8000 字。"
             return
         }
         saving = true

@@ -195,6 +195,8 @@ enum ClaudeGlyph: String {
     case flash = "Flash"
     case flashOff = "FlashOff"
     case keypad = "Keypad"
+    case star = "Star"
+    case starFilled = "StarFilled"
 
     /// 全 App 统一图标尺寸：一处定义，避免各页 11/12/13/15/16/16.5/17/18/19/20 乱飞。
     enum Size {
@@ -218,8 +220,8 @@ enum ClaudeGlyph: String {
         guard let source = UIImage(named: "ClaudeIcon\(name)"), source.size.width > 0, source.size.height > 0 else {
             return nil
         }
-        let canvas = CGSize(width: 22, height: 22)
-        let scale = 20 / max(source.size.width, source.size.height)
+        let canvas = CGSize(width: 18, height: 18)
+        let scale = 18 / max(source.size.width, source.size.height)
         let width = source.size.width * scale
         let height = source.size.height * scale
         let rect = CGRect(x: (canvas.width - width) / 2, y: (canvas.height - height) / 2, width: width, height: height)
@@ -321,7 +323,7 @@ struct ClaudeToolbarBackButton: View {
 
     var body: some View {
         Button(action: action) {
-            ClaudeGlyph.back.sized(25)
+            ClaudeGlyph.back.sized(ClaudeGlyph.Size.control)
                 .foregroundStyle(ClaudePalette.iconInk)
         }
         .disabled(disabled)
@@ -409,6 +411,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
                     Text(title(option))
                         .font(BoardFont.sans(compact ? 12.5 : 14, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                        .transaction { $0.animation = nil }
                         .frame(maxWidth: compact ? nil : .infinity)
                         .padding(.horizontal, compact ? 10 : 12)
                         .frame(height: compact ? 28 : 34)
@@ -569,7 +572,7 @@ struct ClaudeSearchBar: View {
                 ClaudeCircleIconButton(accessibilityLabel: closeAccessibilityLabel) {
                     onDismiss()
                 } label: {
-                    ClaudeGlyph.close.image.foregroundStyle(ClaudePalette.iconInk)
+                    ClaudeGlyph.close.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
                 }
             }
         }
@@ -602,7 +605,7 @@ struct ClaudeToolbarCloseButton: View {
 
     var body: some View {
         Button(action: action) {
-            ClaudeGlyph.close.image
+            ClaudeGlyph.close.sized(ClaudeGlyph.Size.control)
                 .foregroundStyle(ClaudePalette.iconInk)
         }
         .accessibilityLabel(accessibilityLabel)
@@ -649,19 +652,18 @@ struct ClaudeToolbarSaveButton: View {
             Group {
                 if saving {
                     ProgressView()
+                        .controlSize(.small)
                         .tint(ClaudePalette.canvas)
                 } else {
-                    ClaudeGlyph.check.sized(17)
-                        .foregroundStyle(active ? ClaudePalette.canvas : ClaudePalette.disabledSaveCheck)
+                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(active ? ClaudePalette.canvas : ClaudePalette.mutedInk)
                 }
             }
             .frame(width: 44, height: 44)
-            .background(active ? ClaudePalette.ink : ClaudePalette.disabledSaveFill, in: Circle())
-            .overlay {
-                Circle()
-                    .strokeBorder(Color.white.opacity(active ? 0.16 : 0.30), lineWidth: 0.6)
-            }
-            .shadow(color: .black.opacity(active ? 0.14 : 0.08), radius: 4, y: 1)
+            .glassEffect(
+                active ? .regular.tint(ClaudePalette.ink).interactive() : .regular,
+                in: .circle
+            )
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -722,7 +724,7 @@ struct ClaudeNewButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10.5) {
-                ClaudePlusIcon(color: .white, size: 14)
+                ClaudePlusIcon(color: .white, size: ClaudeGlyph.Size.text)
                 Text(title).font(BoardFont.sans(15))
             }
             .foregroundStyle(.white)
@@ -735,21 +737,33 @@ struct ClaudeNewButton: View {
     }
 }
 
+private enum ClaudeAvatarImageCache {
+    static let cache = NSCache<NSString, UIImage>()
+
+    static func image(for data: Data) -> UIImage? {
+        let key = "\(data.count)_\(data.hashValue)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let decoded = UIImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
+
 struct ClaudeProfileAvatar: View {
     var size: CGFloat
     var profile: ClaudePersonalProfile
 
     var body: some View {
         Group {
-            if let data = profile.avatar, let image = UIImage(data: data) {
+            if let data = profile.avatar, let image = ClaudeAvatarImageCache.image(for: data) {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 ZStack {
                     Circle().fill(ClaudePalette.border)
                     if profile.initials.isEmpty {
-                        ClaudeGlyph.profile.sized(size * 0.43)
+                        ClaudeGlyph.profile.sized(size * 0.62)
                     } else {
-                        Text(profile.initials).font(BoardFont.sans(size * 0.33, weight: .semibold))
+                        Text(profile.initials).font(BoardFont.sans(size * 0.36, weight: .semibold))
                     }
                 }
                 .foregroundStyle(ClaudePalette.ink)
@@ -763,7 +777,7 @@ struct ClaudeProfileAvatar: View {
 
 struct ClaudePlusIcon: View {
     var color: Color = ClaudePalette.iconInk
-    var size: CGFloat = 14
+    var size: CGFloat = ClaudeGlyph.Size.control
 
     var body: some View {
         ClaudeGlyph.plus.image
@@ -787,17 +801,33 @@ struct ClaudeGhostIcon: View {
     var body: some View {
         switch style {
         case .outline:
-            ClaudeGlyph.incognito.image.foregroundStyle(ClaudePalette.iconInk)
+            ClaudeGlyph.incognito.sized(ClaudeGlyph.Size.control)
+                .foregroundStyle(ClaudePalette.iconInk)
         case .activeDisc:
-            ClaudeGlyph.incognito.image
+            ClaudeGlyph.incognito.sized(18)
                 .foregroundStyle(.white)
                 .frame(width: 36, height: 36)
                 .background(ClaudePalette.discDark, in: Circle())
         case .solidHero:
-            ClaudeGlyph.incognitoHero.image
+            ClaudeGlyph.incognitoHero.sized(28)
                 .foregroundStyle(ClaudePalette.heroDark)
                 .frame(width: 34, height: 34)
         }
+    }
+}
+
+/// 统一的顶部防透底渐变遮罩（纯色画布覆盖状态栏 + 顶栏，下方 22pt 多段柔和羽化，无实时毛玻璃滚动掉帧）。
+/// 需挂在 `.padding(.top, -topInset)` 之后的 `.overlay(alignment: .top)` 上。
+struct ClaudeTopHeaderBackdrop: View {
+    let topInset: CGFloat
+
+    var body: some View {
+        let totalHeight = max(1, topInset + 76)
+        ClaudeProgressiveHeaderBlur()
+            .frame(height: totalHeight)
+            .offset(y: -topInset)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -845,17 +875,20 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
 
     let leading: LeadingAction
     let alignsTitleLeading: Bool
+    let showsBlurBackdrop: Bool
     @ViewBuilder var center: () -> Center
     @ViewBuilder var trailing: () -> Trailing
 
     init(
         leading: LeadingAction,
         alignsTitleLeading: Bool = false,
+        showsBlurBackdrop: Bool = false,
         @ViewBuilder center: @escaping () -> Center,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.leading = leading
         self.alignsTitleLeading = alignsTitleLeading
+        self.showsBlurBackdrop = showsBlurBackdrop
         self.center = center
         self.trailing = trailing
     }
@@ -883,6 +916,13 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         .padding(.horizontal, 20)
         .padding(.top, -2)
         .padding(.bottom, 8)
+        .background {
+            if showsBlurBackdrop {
+                ClaudeProgressiveHeaderBlur()
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     @ViewBuilder
@@ -910,6 +950,7 @@ extension ClaudeFloatingHeaderBar where Center == AnyView {
     init(title: String? = nil, leading: LeadingAction, @ViewBuilder trailing: @escaping () -> Trailing) {
         self.init(
             leading: leading,
+            showsBlurBackdrop: title != nil,
             center: {
                 AnyView(Group {
                     if let title {

@@ -10,6 +10,16 @@ enum BoardFont {
     private static let wghtAxis = NSNumber(value: 0x77676874)
     private static let baseFontCache = NSCache<NSString, UIFont>()
     private static let scaledFontCache = NSCache<NSString, UIFont>()
+    private static let monoFontCache = NSCache<NSString, UIFont>()
+    private static let mixedSansCache: NSCache<NSString, MixedSansBox> = {
+        let cache = NSCache<NSString, MixedSansBox>()
+        cache.countLimit = 400
+        return cache
+    }()
+    private final class MixedSansBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
 
     static func register() {
         for name in ["Lora", "Figtree"] {
@@ -77,8 +87,15 @@ enum BoardFont {
     }
 
     static func mono(_ size: CGFloat, weight: UIFont.Weight = .regular) -> Font {
+        let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
+        let key = "\(weight.rawValue):\(size):\(category)" as NSString
+        if let cached = monoFontCache.object(forKey: key) {
+            return Font(cached)
+        }
         let base = UIFont.monospacedSystemFont(ofSize: size, weight: weight)
-        return Font(UIFontMetrics.default.scaledFont(for: base))
+        let scaled = UIFontMetrics.default.scaledFont(for: base)
+        monoFontCache.setObject(scaled, forKey: key)
+        return Font(scaled)
     }
 
     private static func chineseFontName(_ weight: UIFont.Weight) -> String {
@@ -88,9 +105,15 @@ enum BoardFont {
     }
 
     static func mixedSans(_ text: String, size: CGFloat, weight: UIFont.Weight = .regular) -> AttributedString {
+        let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
+        let cacheKey: NSString? = text.count <= 160 ? "\(size):\(weight.rawValue):\(category):\(text)" as NSString : nil
+        if let cacheKey, let cached = mixedSansCache.object(forKey: cacheKey) {
+            return cached.value
+        }
         var result = isolatingFallbacks(text)
         let scaled = UIFontMetrics.default.scaledValue(for: size)
         guard let chinese = UIFont(name: chineseFontName(weight), size: scaled) else { return result }
+        let chineseFont = Font(chinese)
         var index = result.startIndex
         var start: AttributedString.Index?
         for character in text {
@@ -103,12 +126,13 @@ enum BoardFont {
             if isChinese {
                 if start == nil { start = index }
             } else if let run = start {
-                result[run..<index].font = Font(chinese)
+                result[run..<index].font = chineseFont
                 start = nil
             }
             index = result.index(afterCharacter: index)
         }
-        if let start { result[start..<index].font = Font(chinese) }
+        if let start { result[start..<index].font = chineseFont }
+        if let cacheKey { mixedSansCache.setObject(MixedSansBox(result), forKey: cacheKey) }
         return result
     }
 
@@ -131,6 +155,12 @@ enum BoardFont {
 
     private static func covered(_ character: Character) -> Bool {
         if character.isASCII { return true }
+        if character.unicodeScalars.count == 1, let v = character.unicodeScalars.first?.value {
+            // PingFangSC-Regular covers standard CJK & fullwidth punctuation without CoreText lookup.
+            if (0x3000...0x303F).contains(v) || (0x4E00...0x9FFF).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                return true
+            }
+        }
         var units = Array(String(character).utf16)
         var glyphs = [CGGlyph](repeating: 0, count: units.count)
         return coverageFonts.contains { CTFontGetGlyphsForCharacters($0, &units, &glyphs, units.count) }

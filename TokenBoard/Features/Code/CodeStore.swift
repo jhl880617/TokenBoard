@@ -17,8 +17,10 @@ final class CodeStore {
     var scheduledTasks: [CodeScheduledTask] = []
     var archivedSessions: [CodeSessionSummary] = []
     var activeSession: CodeSessionSummary?
+    @ObservationIgnored private var suppressTimelineGroupRebuild = false
     var timeline: [CodeTimelineItem] = [] {
         didSet {
+            guard !suppressTimelineGroupRebuild else { return }
             timelineGroups = CodeTimelineGroup.build(from: timeline)
         }
     }
@@ -27,6 +29,9 @@ final class CodeStore {
     var queuedRuns: [CodeQueuedRun] = []
     var availableCommands: [CodeSlashCommand] = []
     var availableModels: [CodeModelOption] = []
+    var serverFavoriteModels: [CodeFavoriteModel] = []
+    var localFavoriteModels: [CodeFavoriteModel] = []
+    private var hiddenServerFavoriteIDs: Set<String> = []
     var availableRuntimeModes: [String] = []
     var availableInteractionModes: [String] = []
     var gitSummary: CodeGitSummary?
@@ -47,6 +52,8 @@ final class CodeStore {
 
     private(set) var draftPreviews: [String: String] = [:]
     private static let draftsKey = "code.sessionDrafts.v1"
+    private static let localFavoritesKey = "code.localFavoriteModels.v1"
+    private static let hiddenServerFavoritesKey = "code.hiddenServerFavoriteIDs.v1"
 
     var workspaces: CodeWorkspacesResponse?
     var isWorkspacesLoading = false
@@ -77,6 +84,7 @@ final class CodeStore {
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored private var resourcesTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSuccessfulRefreshAt: Date?
     @ObservationIgnored private var streamingAssistantID: String?
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var hasPendingShellSync = false
@@ -94,6 +102,13 @@ final class CodeStore {
     init() {
         liveDrafts = UserDefaults.standard.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
         draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
+        if let data = UserDefaults.standard.data(forKey: Self.localFavoritesKey),
+           let saved = try? JSONDecoder().decode([CodeFavoriteModel].self, from: data) {
+            localFavoriteModels = saved
+        }
+        if let hidden = UserDefaults.standard.stringArray(forKey: Self.hiddenServerFavoritesKey) {
+            hiddenServerFavoriteIDs = Set(hidden)
+        }
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-code-empty-demo") {
@@ -101,6 +116,7 @@ final class CodeStore {
         } else if args.contains("--claude-code-demo") || args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo") {
             isDebugDemoMode = true
             hostStatus = CodeDemoFixtures.demoHostStatus
+            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
             activeRouteLabel = "Tailscale"
             sessions = CodeDemoFixtures.demoSessions
             projects = CodeDemoFixtures.demoProjects
@@ -128,6 +144,8 @@ final class CodeStore {
             projects = snapshot.projects
             archivedSessions = snapshot.archivedSessions
             scheduledTasks = snapshot.scheduledTasks
+            if let cachedStatus = snapshot.hostStatus { hostStatus = cachedStatus }
+            if let cachedModels = snapshot.availableModels, !cachedModels.isEmpty { availableModels = cachedModels }
         }
     }
 
@@ -324,7 +342,6 @@ final class CodeStore {
         case .connecting:
             statusError = nil
         case .reconnecting:
-            hostStatus = nil
             activeRouteLabel = "重连中"
         case .failed(let message):
             hostStatus = nil
@@ -351,7 +368,10 @@ final class CodeStore {
         hasPendingShellSync = false
         guard let snapshot = await T3CodeBackend.shared.currentCachedShellSnapshot() else { return }
         let previousCount = sessions.count
-        let nextSessions = snapshot.list.sessions.sorted { $0.updatedAt > $1.updatedAt }
+        let nextSessions = snapshot.list.sessions.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
+        }
         let sessionsChanged = sessions != nextSessions
         let projectsChanged = snapshot.list.projects.map { $0 != projects } ?? false
 
@@ -378,6 +398,9 @@ final class CodeStore {
         startShellObservation()
         let autoCheck = UserDefaults.standard.object(forKey: ClaudeFeaturePreference.codeAutoHealthKey) as? Bool ?? true
         guard autoCheck else { return }
+        if !sessions.isEmpty, let last = lastSuccessfulRefreshAt, Date().timeIntervalSince(last) < 10 {
+            return
+        }
         await refreshAll(silent: true)
     }
 
@@ -420,7 +443,12 @@ final class CodeStore {
             let unavailable = Set(list.unavailableEngines ?? [])
             let receivedIDs = Set(list.sessions.map(\.id))
             let retained = sessions.filter { unavailable.contains($0.engine) && !receivedIDs.contains($0.id) }
-            sessions = (list.sessions + retained).sorted { $0.updatedAt > $1.updatedAt }
+            let next = (list.sessions + retained).sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id < $1.id
+            }
+            if sessions != next { sessions = next }
+            lastSuccessfulRefreshAt = Date()
             if let projects = list.projects { self.projects = projects }
         } catch is CancellationError {
             return
@@ -504,24 +532,106 @@ final class CodeStore {
 
     private var modelsEngine: String?
 
+    var favoriteModels: [CodeFavoriteModel] {
+        var result: [CodeFavoriteModel] = []
+        var seen = Set<String>()
+        for item in serverFavoriteModels where !hiddenServerFavoriteIDs.contains(item.id) {
+            if seen.insert(item.id).inserted { result.append(item) }
+        }
+        for item in localFavoriteModels {
+            if seen.insert(item.id).inserted { result.append(item) }
+        }
+        return result
+    }
+
+    func loadFavoriteModels() async {
+        #if DEBUG
+        if isDebugDemoMode {
+            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
+            return
+        }
+        #endif
+        guard isConfigured else { return }
+        if let remote = try? await T3CodeBackend.shared.listFavoriteModels() {
+            serverFavoriteModels = remote
+        }
+    }
+
+    private func resolvedFavoriteKey(engine: String?, modelID: String?) -> String? {
+        guard let raw = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let slash = raw.firstIndex(of: "/") {
+            let prefix = String(raw[..<slash])
+            let rest = String(raw[raw.index(after: slash)...])
+            if !prefix.isEmpty, !rest.isEmpty { return "\(prefix)/\(rest)" }
+        }
+        let resolvedEngine = engine ?? activeSession?.engine ?? ""
+        guard !resolvedEngine.isEmpty else { return nil }
+        return "\(resolvedEngine)/\(raw)"
+    }
+
+    func isFavoriteModel(engine: String?, modelID: String?) -> Bool {
+        guard let key = resolvedFavoriteKey(engine: engine, modelID: modelID) else { return false }
+        return favoriteModels.contains { $0.id == key }
+    }
+
+    func toggleFavoriteModel(engine: String?, model: CodeModelOption) {
+        let resolvedEngine = model.provider ?? engine ?? activeSession?.engine ?? ""
+        guard !resolvedEngine.isEmpty else { return }
+        let key = "\(resolvedEngine)/\(model.id)"
+        let isServer = serverFavoriteModels.contains { $0.id == key }
+
+        if isFavoriteModel(engine: resolvedEngine, modelID: model.fullId) {
+            localFavoriteModels.removeAll { $0.id == key }
+            if isServer { hiddenServerFavoriteIDs.insert(key) }
+        } else {
+            hiddenServerFavoriteIDs.remove(key)
+            if !isServer && !localFavoriteModels.contains(where: { $0.id == key }) {
+                let driver = hostStatus?.engines.first(where: { $0.engine == resolvedEngine })?.driver
+                localFavoriteModels.append(
+                    CodeFavoriteModel(
+                        engine: resolvedEngine,
+                        modelId: model.id,
+                        name: model.displayName,
+                        driver: driver,
+                        isFromServer: false
+                    )
+                )
+            }
+        }
+        if let data = try? JSONEncoder().encode(localFavoriteModels) {
+            UserDefaults.standard.set(data, forKey: Self.localFavoritesKey)
+        }
+        UserDefaults.standard.set(Array(hiddenServerFavoriteIDs), forKey: Self.hiddenServerFavoritesKey)
+    }
+
     func loadModels(force: Bool = false, engine explicitEngine: String? = nil) async {
         let engine = explicitEngine ?? activeSession?.engine ?? "all"
         #if DEBUG
         if isDebugDemoMode {
             availableModels = Self.debugModels
+            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
             return
         }
         #endif
-        if !force && modelsEngine == engine && !availableModels.isEmpty { return }
         guard isConfigured else { return }
-        if modelsEngine == engine && isModelsLoading { return }
+        async let favoritesTask: Void = loadFavoriteModels()
+        if !force && modelsEngine == engine && !availableModels.isEmpty {
+            await favoritesTask
+            return
+        }
+        if modelsEngine == engine && isModelsLoading {
+            await favoritesTask
+            return
+        }
         modelsEngine = engine
         availableModels = []
         isModelsLoading = true
         defer { if modelsEngine == engine { isModelsLoading = false } }
         if let models = try? await T3CodeBackend.shared.listModels(force: force, engine: engine), modelsEngine == engine {
             availableModels = models
+            persistIndexSnapshot()
         }
+        await favoritesTask
     }
 
     func cachedPreview(for id: String) -> [CodeTimelineItem] {
@@ -572,6 +682,8 @@ final class CodeStore {
             projects: projects,
             archivedSessions: archivedSessions,
             scheduledTasks: scheduledTasks,
+            hostStatus: hostStatus,
+            availableModels: availableModels.isEmpty ? nil : availableModels,
             savedAt: Date()
         )
         Task.detached(priority: .utility) {
@@ -1230,14 +1342,32 @@ final class CodeStore {
         }
         guard !stale.isEmpty else { return }
         workingTreeStatsTask?.cancel()
+        let batch = Array(stale.prefix(8))
         workingTreeStatsTask = Task { [weak self] in
-            for cwd in stale.prefix(8) {
-                guard let self, !Task.isCancelled else { return }
-                if let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd) {
-                    self.workingTreeStats[cwd] = CodeTreeStats(added: stats.added, removed: stats.removed)
-                    self.workingTreeStatsRefreshAt[cwd] = Date()
+            var fetched: [String: CodeTreeStats] = [:]
+            await withTaskGroup(of: (String, CodeTreeStats?).self) { group in
+                for cwd in batch {
+                    group.addTask {
+                        let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd)
+                        return (cwd, stats.map { CodeTreeStats(added: $0.added, removed: $0.removed) })
+                    }
+                }
+                for await (cwd, stats) in group {
+                    if let stats { fetched[cwd] = stats }
                 }
             }
+            guard let self, !Task.isCancelled, !fetched.isEmpty else { return }
+            let now = Date()
+            var next = self.workingTreeStats
+            var changed = false
+            for (cwd, stats) in fetched {
+                self.workingTreeStatsRefreshAt[cwd] = now
+                if next[cwd] != stats {
+                    next[cwd] = stats
+                    changed = true
+                }
+            }
+            if changed { self.workingTreeStats = next }
         }
     }
 
@@ -1645,7 +1775,7 @@ final class CodeStore {
             guard !delta.isEmpty else { return }
             ensureAssistantItem(id: mid, timestamp: evt.timestamp)
             if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                timeline[idx].thinking += delta
+                updateStreamingItem(at: idx) { $0.thinking += delta }
             }
         case "text_delta":
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
@@ -1653,7 +1783,7 @@ final class CodeStore {
             guard !delta.isEmpty else { return }
             ensureAssistantItem(id: mid, timestamp: evt.timestamp)
             if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                timeline[idx].text += delta
+                updateStreamingItem(at: idx) { $0.text += delta }
             }
         case "assistant_done":
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
@@ -1796,6 +1926,19 @@ final class CodeStore {
             }
         default:
             break
+        }
+    }
+
+    private func updateStreamingItem(at idx: Int, mutate: (inout CodeTimelineItem) -> Void) {
+        let itemID = timeline[idx].id
+        if let gIdx = timelineGroups.indices.last,
+           let iIdx = timelineGroups[gIdx].items.lastIndex(where: { $0.id == itemID }) {
+            suppressTimelineGroupRebuild = true
+            mutate(&timeline[idx])
+            suppressTimelineGroupRebuild = false
+            timelineGroups[gIdx].items[iIdx] = timeline[idx]
+        } else {
+            mutate(&timeline[idx])
         }
     }
 

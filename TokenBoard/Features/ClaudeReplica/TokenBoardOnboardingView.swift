@@ -92,7 +92,7 @@ struct TokenBoardOnboardingView: View {
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
-                .presentationDragIndicator(.visible)
+                .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
         .task {
