@@ -58,29 +58,22 @@ struct ClaudePersonalProfilePage: View {
         .scrollDismissesKeyboard(.interactively)
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: !blocksBackNavigation))
-        .navigationTitle("个人资料")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(
-                    accessibilityLabel: "返回设置",
-                    disabled: saving || loadingPhoto
-                ) {
-                    if dirty { confirmDiscard = true }
-                    else { onClose() }
-                }
+        .appTitledHeader(
+            "个人资料",
+            onLeading: {
+                if dirty { confirmDiscard = true }
+                else { onClose() }
+            },
+            leadingLabel: "返回设置",
+            leadingGlyph: .back
+        ) {
+            AppHeaderSaveButton(
+                label: "保存个人资料",
+                canSave: canSave && !saving && !loadingPhoto,
+                saving: saving
+            ) {
+                Task { await save() }
             }
-            ToolbarItem(placement: .confirmationAction) {
-                ClaudeToolbarSaveButton(
-                    accessibilityLabel: "保存个人资料",
-                    canSave: canSave,
-                    saving: saving
-                ) {
-                    Task { await save() }
-                }
-            }
-            .sharedBackgroundVisibility(.hidden)
         }
         .interactiveDismissDisabled(blocksBackNavigation)
         .task { await load() }

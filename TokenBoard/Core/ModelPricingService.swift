@@ -54,9 +54,9 @@ enum ModelPricingError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "尚未配置 Mac 网关地址，请在「设置 → 连接器」完成配对。"
+            return "尚未配置 Mac 网关地址，请在「设置 → 连接」完成配对。"
         case .missingToken:
-            return "缺少访问令牌，请在「设置 → 连接器」中填写 Bearer Token。"
+            return "缺少访问令牌，请在「设置 → 连接」中填写 Bearer Token。"
         case .httpStatus(let code, let detail):
             return detail.isEmpty ? "请求失败（HTTP \(code)）" : detail
         case .invalidResponse:

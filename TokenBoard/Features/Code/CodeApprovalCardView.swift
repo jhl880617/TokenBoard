@@ -39,8 +39,8 @@ struct CodeApprovalCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 13.5))
+                Image(systemName: "hand.raised")
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(BoardTheme.accent)
                 Text(request.title.isEmpty ? "需要确认操作" : request.title)
                     .font(BoardFont.sans(14.5, weight: .semibold))

@@ -130,8 +130,10 @@ struct ClaudeComposerView: View {
             HStack(spacing: 6) {
                 Text(modelLabel)
                     .foregroundStyle(ClaudePalette.ink)
-                Text(thinkingLabel)
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+                if !thinkingLabel.isEmpty {
+                    Text(thinkingLabel)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
             }
             .font(BoardFont.sans(14))
             .lineLimit(1)
@@ -141,8 +143,8 @@ struct ClaudeComposerView: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(modelLabel)，思考强度\(thinkingLabel)")
-        .accessibilityHint("切换思考强度")
+        .accessibilityLabel(thinkingLabel.isEmpty ? modelLabel : "\(modelLabel)，思考强度\(thinkingLabel)")
+        .accessibilityHint(thinkingLabel.isEmpty ? "切换模型" : "切换模型与思考强度")
     }
 
     // MARK: - Buttons
@@ -176,12 +178,13 @@ struct ClaudeComposerView: View {
         } label: {
             ZStack {
                 Circle().fill(ClaudePalette.composerPlusFill)
-                ClaudePlusIcon()
+                ClaudePlusIcon(color: ClaudePalette.iconInk)
             }
             .frame(width: controlSize, height: controlSize)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .tint(ClaudePalette.iconInk)
         .accessibilityLabel("更多输入操作")
         .disabled(inputDisabled)
     }
@@ -217,8 +220,10 @@ struct ClaudeComposerView: View {
         }
         .contextMenu {
             if isStreaming, !showsStop, canSend, let onQueueSend {
-                Button("排队发送", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                Button {
                     onQueueSend()
+                } label: {
+                    Label("排队发送", image: "CodeMenuQueue")
                 }
             }
         }
@@ -226,17 +231,18 @@ struct ClaudeComposerView: View {
 
     private func sendBadge(stopping: Bool) -> some View {
         ZStack {
-            // T3 停止态是危险色红底白方块；运行中可发送时用「插话」箭头。
-            Circle().fill(stopping ? ClaudePalette.destructive :
-                canSend ? BoardTheme.accent : ClaudePalette.disabledSendFill)
+            // 发送、引导与停止统一主色，细线矢量图标风格一致。
+            Circle().fill((stopping || canSend) ? BoardTheme.accent : ClaudePalette.disabledSendFill)
             if stopping {
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(Color.white)
                     .frame(width: 11, height: 11)
+            } else if steering {
+                ClaudeGlyph.steer.sized(20)
+                    .foregroundStyle(Color.white)
             } else {
-                Color.white
-                    .mask(steering ? AnyView(Image(systemName: "arrow.turn.left.up").font(.system(size: 16, weight: .semibold))) : AnyView(ClaudeGlyph.up.sized(20)))
-                    .frame(width: 20, height: 20)
+                ClaudeGlyph.up.sized(20)
+                    .foregroundStyle(Color.white)
             }
         }
         .compositingGroup()

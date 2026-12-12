@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// 共享的链接/JSON 配对导入弹窗（供 Code 空状态与「设置 → 连接器」复用）。
+/// 共享的链接/JSON 配对导入弹窗（供 Code 空状态与「设置 → 连接」复用）。
 struct CodeLinkPairingSheet: View {
     let onPaired: (ConnectionPairingPayload) -> Void
 
@@ -48,7 +48,7 @@ struct CodeLinkPairingSheet: View {
                             errorMessage = nil
                         }
                     } label: {
-                        Label("读取剪贴板", systemImage: "doc.on.clipboard")
+                        Label("读取剪贴板", image: "ClaudeIconClipboard")
                             .font(BoardFont.sans(14.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
                             .frame(maxWidth: .infinity, minHeight: 46)
@@ -80,15 +80,7 @@ struct CodeLinkPairingSheet: View {
             }
             .padding(20)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("链接配对")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "取消配对") {
-                        dismiss()
-                    }
-                }
-            }
+            .appTitledHeader("链接配对", leadingLabel: "取消配对") { EmptyView() }
         }
     }
 
@@ -211,7 +203,7 @@ struct CodeQRScannerSheet: View {
                         onSwitchToLink()
                     }
                 } label: {
-                    Label("改用链接配对", systemImage: "link")
+                    Label("改用链接配对", image: "ClaudeIconLink")
                         .font(BoardFont.sans(14.5, weight: .medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -232,7 +224,7 @@ struct CodeQRScannerSheet: View {
                     ClaudeHaptics.impact()
                     dismiss()
                 } label: {
-                    Image(systemName: "xmark")
+                    ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
@@ -269,8 +261,7 @@ struct CodeQRScannerSheet: View {
 
     private func fallbackView(title: String, subtitle: String, showsSettingsButton: Bool = false) -> some View {
         VStack(spacing: 16) {
-            Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 46, weight: .regular))
+            Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 48, height: 48)
                 .foregroundStyle(BoardTheme.accent)
 
             Text(title)
@@ -292,7 +283,7 @@ struct CodeQRScannerSheet: View {
                         onSwitchToLink()
                     }
                 } label: {
-                    Label("改用链接配对", systemImage: "link")
+                    Label("改用链接配对", image: "ClaudeIconLink")
                         .font(BoardFont.sans(15, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 220, height: 46)
@@ -351,8 +342,7 @@ struct GenericQRScannerSheet: View {
 
             if !hasCamera {
                 VStack(spacing: 12) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 42))
+                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 44, height: 44)
                         .foregroundStyle(.white.opacity(0.6))
                     Text("当前设备无可用相机")
                         .font(BoardFont.sans(17, weight: .semibold))
@@ -392,7 +382,7 @@ struct GenericQRScannerSheet: View {
                         ClaudeHaptics.impact()
                         dismiss()
                     } label: {
-                        Image(systemName: "xmark")
+                        ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
@@ -570,8 +560,7 @@ struct CodePairingActions: View {
                 onScan()
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 17, weight: .semibold))
+                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 18, height: 18)
                     Text(scanTitle)
                         .font(BoardFont.sans(16, weight: .semibold))
                 }
@@ -586,7 +575,7 @@ struct CodePairingActions: View {
                 onPaste()
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "link")
+                    ClaudeGlyph.link.sized(ClaudeGlyph.Size.text)
                         .font(.system(size: 16, weight: .medium))
                     Text(linkTitle)
                         .font(BoardFont.sans(16, weight: .medium))

@@ -58,8 +58,8 @@ struct CodeQuestionCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Image(systemName: "questionmark.bubble.fill")
-                    .font(.system(size: 13.5))
+                Image(systemName: "questionmark.bubble")
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(BoardTheme.accent)
                 Text(questions.count > 1 ? "智能体有 \(questions.count) 个问题" : "智能体在问你")
                     .font(BoardFont.sans(14.5, weight: .semibold))

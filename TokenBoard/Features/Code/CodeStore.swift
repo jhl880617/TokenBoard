@@ -5,6 +5,8 @@ import SwiftUI
 @Observable
 @MainActor
 final class CodeStore {
+    /// 连接相位（绿点/红点/重连中的唯一依据）。
+    var linkPhase: CodeLinkPhase = .offline
     var hostStatus: CodeHostStatus?
     var activeRouteLabel: String = "未连接"
     var isRefreshing = false
@@ -15,7 +17,12 @@ final class CodeStore {
     var scheduledTasks: [CodeScheduledTask] = []
     var archivedSessions: [CodeSessionSummary] = []
     var activeSession: CodeSessionSummary?
-    var timeline: [CodeTimelineItem] = []
+    var timeline: [CodeTimelineItem] = [] {
+        didSet {
+            timelineGroups = CodeTimelineGroup.build(from: timeline)
+        }
+    }
+    private(set) var timelineGroups: [CodeTimelineGroup] = []
     var pendingApprovals: [CodeApprovalRequest] = []
     var queuedRuns: [CodeQueuedRun] = []
     var availableCommands: [CodeSlashCommand] = []
@@ -23,14 +30,23 @@ final class CodeStore {
     var availableRuntimeModes: [String] = []
     var availableInteractionModes: [String] = []
     var gitSummary: CodeGitSummary?
+    /// 列表行里的 +N −M：按 cwd（worktree）缓存，多个会话共用同一个工作区。
+    private(set) var workingTreeStats: [String: CodeTreeStats] = [:]
+    @ObservationIgnored private var workingTreeStatsTask: Task<Void, Never>?
+    @ObservationIgnored private var workingTreeStatsRefreshAt: [String: Date] = [:]
 
     var latestSeq: Int = 0
+    var hasMoreHistory = false
+    var isLoadingOlderHistory = false
     var isSessionLoading = false
     var isSubmittingApproval = false
     var isDiffLoading = false
     var currentDiff: CodeDiffResponse?
     var diffError: String?
     var sessionError: String?
+
+    private(set) var draftPreviews: [String: String] = [:]
+    private static let draftsKey = "code.sessionDrafts.v1"
 
     var workspaces: CodeWorkspacesResponse?
     var isWorkspacesLoading = false
@@ -54,19 +70,30 @@ final class CodeStore {
     #endif
 
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var shellObserverTask: Task<Void, Never>?
+    @ObservationIgnored private var linkObserverTask: Task<Void, Never>?
+    @ObservationIgnored private var shellSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var preloadTask: Task<Void, Never>?
+    @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored private var resourcesTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var streamingAssistantID: String?
     @ObservationIgnored private var isForeground = true
+    @ObservationIgnored private var hasPendingShellSync = false
     @ObservationIgnored private var sessionLoadGeneration: Int = 0
 
+    @ObservationIgnored private var liveDrafts: [String: String] = [:]
     @ObservationIgnored private var preparedSessionID: String?
     @ObservationIgnored private var cachedTimelines: [String: [CodeTimelineItem]] = [:]
+    @ObservationIgnored private var cachedHasMoreHistory: [String: Bool] = [:]
+    @ObservationIgnored private var cachedTimelineOrder: [String] = []
     @ObservationIgnored private var workspaceLoadGeneration = 0
     @ObservationIgnored private var defaultWorkspaces: (fetchTime: Date, value: CodeWorkspacesResponse)?
     @ObservationIgnored private var attachmentCache: [String: Data] = [:]
 
     init() {
+        liveDrafts = UserDefaults.standard.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
+        draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-code-empty-demo") {
@@ -92,6 +119,16 @@ final class CodeStore {
             }
         }
         #endif
+        var isDemo = false
+        #if DEBUG
+        isDemo = isDebugDemoMode || isDebugEmptyDemo
+        #endif
+        if !isDemo && T3Settings.isConfigured, let snapshot = CodeDiskCache.loadIndexSync() {
+            sessions = snapshot.sessions
+            projects = snapshot.projects
+            archivedSessions = snapshot.archivedSessions
+            scheduledTasks = snapshot.scheduledTasks
+        }
     }
 
     var isConfigured: Bool {
@@ -107,6 +144,7 @@ final class CodeStore {
         #if DEBUG
         isDebugEmptyDemo = false
         #endif
+        cancelPreload()
         configurationVersion += 1
         refreshGeneration += 1
         refreshTask?.cancel()
@@ -116,6 +154,8 @@ final class CodeStore {
         workspaceLoadGeneration += 1
         isWorkspacesLoading = false
         cachedTimelines.removeAll()
+        cachedHasMoreHistory.removeAll()
+        cachedTimelineOrder.removeAll()
     }
 
     func notifyConfigurationChanged() {
@@ -130,26 +170,212 @@ final class CodeStore {
         activeSession?.title ?? "Code 会话"
     }
 
+    private static func makeDraftPreview(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let singleLine = trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return singleLine.isEmpty ? nil : singleLine
+    }
+
+    func draft(for sessionID: String) -> String {
+        liveDrafts[sessionID] ?? ""
+    }
+
+    func draftPreview(for sessionID: String) -> String? {
+        draftPreviews[sessionID]
+    }
+
+    /// 输入过程中只更新非观测内存并防抖落盘，绝不触发 SwiftUI 列表或时间线整页重绘。
+    func setDraft(_ text: String, for sessionID: String) {
+        if text.isEmpty {
+            guard liveDrafts.removeValue(forKey: sessionID) != nil else { return }
+        } else {
+            guard liveDrafts[sessionID] != text else { return }
+            liveDrafts[sessionID] = text
+        }
+        draftSaveTask?.cancel()
+        let snapshot = liveDrafts
+        draftSaveTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            UserDefaults.standard.set(snapshot, forKey: Self.draftsKey)
+        }
+    }
+
+    func commitDraft(for sessionID: String) {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        let preview = liveDrafts[sessionID].flatMap(Self.makeDraftPreview)
+        if preview == nil {
+            liveDrafts.removeValue(forKey: sessionID)
+        }
+        if draftPreviews[sessionID] != preview {
+            if let preview {
+                draftPreviews[sessionID] = preview
+            } else {
+                draftPreviews.removeValue(forKey: sessionID)
+            }
+        }
+        UserDefaults.standard.set(liveDrafts, forKey: Self.draftsKey)
+    }
+
+    func clearDraft(for sessionID: String) {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        let removedLive = liveDrafts.removeValue(forKey: sessionID) != nil
+        let removedPreview = draftPreviews.removeValue(forKey: sessionID) != nil
+        if removedLive || removedPreview {
+            UserDefaults.standard.set(liveDrafts, forKey: Self.draftsKey)
+        }
+    }
+
+    func pruneWhitespaceDraft(for sessionID: String) {
+        commitDraft(for: sessionID)
+    }
+
+    func flushAllDrafts() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        if let sid = activeSession?.id {
+            let preview = liveDrafts[sid].flatMap(Self.makeDraftPreview)
+            if preview == nil {
+                liveDrafts.removeValue(forKey: sid)
+                draftPreviews.removeValue(forKey: sid)
+            } else if draftPreviews[sid] != preview {
+                draftPreviews[sid] = preview
+            }
+        }
+        UserDefaults.standard.set(liveDrafts, forKey: Self.draftsKey)
+    }
+
     func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
             isForeground = true
-            if let sid = activeSession?.id {
-                if streamTask == nil && !isSessionLoading {
-                    Task { await openSession(sid) }
+            startShellObservation()
+            Task {
+                await T3CodeBackend.shared.verifyConnectionOnForeground()
+                if let sid = activeSession?.id {
+                    if streamTask == nil && !isSessionLoading {
+                        await openSession(sid)
+                    }
+                } else {
+                    await refreshAllIfAuto()
                 }
-            } else {
-                Task { await refreshAllIfAuto() }
             }
         case .inactive, .background:
             isForeground = false
+            flushAllDrafts()
             stopEventStream()
+            stopShellObservation()
+            cancelPreload()
         @unknown default:
             break
         }
     }
 
+    func startShellObservation() {
+        guard isConfigured, isForeground, shellObserverTask == nil else { return }
+        // 冷启动先显示「正在连接」，不要先闪一下离线红点；演示数据不连网，保持离线文案。
+        var isDemo = false
+        #if DEBUG
+        isDemo = isDebugDemoMode || isDebugEmptyDemo
+        #endif
+        if linkPhase == .offline, !isDemo { linkPhase = .connecting }
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        shellObserverTask = Task { [weak self] in
+            let stream = T3CodeBackend.shared.observeShellUpdates()
+            for await _ in stream {
+                guard let self, !Task.isCancelled else { break }
+                self.scheduleShellSync()
+            }
+        }
+        if linkObserverTask == nil {
+            linkObserverTask = Task { [weak self] in
+                for await phase in T3CodeBackend.shared.observeLinkPhase() {
+                    guard let self, !Task.isCancelled else { break }
+                    self.applyLinkPhase(phase)
+                }
+            }
+        }
+    }
+
+    private func stopShellObservation() {
+        shellObserverTask?.cancel()
+        shellObserverTask = nil
+        shellSyncTask?.cancel()
+        shellSyncTask = nil
+        linkObserverTask?.cancel()
+        linkObserverTask = nil
+    }
+
+    /// 状态点只信相位：掉线/重连时立刻清掉缓存的「主机在线」，不再绿着骗人。
+    private func applyLinkPhase(_ phase: CodeLinkPhase) {
+        linkPhase = phase
+        switch phase {
+        case .connected:
+            statusError = nil
+        case .connecting:
+            statusError = nil
+        case .reconnecting:
+            hostStatus = nil
+            activeRouteLabel = "重连中"
+        case .failed(let message):
+            hostStatus = nil
+            activeRouteLabel = "未连接"
+            statusError = message
+        case .offline:
+            hostStatus = nil
+            activeRouteLabel = "未连接"
+        }
+    }
+
+    private func scheduleShellSync() {
+        hasPendingShellSync = true
+        shellSyncTask?.cancel()
+        let delayMs = activeSession == nil ? 500 : 2500
+        shellSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled else { return }
+            await self.syncFromShellCache()
+        }
+    }
+
+    private func syncFromShellCache() async {
+        hasPendingShellSync = false
+        guard let snapshot = await T3CodeBackend.shared.currentCachedShellSnapshot() else { return }
+        let previousCount = sessions.count
+        let nextSessions = snapshot.list.sessions.sorted { $0.updatedAt > $1.updatedAt }
+        let sessionsChanged = sessions != nextSessions
+        let projectsChanged = snapshot.list.projects.map { $0 != projects } ?? false
+
+        if hostStatus != snapshot.status { hostStatus = snapshot.status }
+        if activeRouteLabel != snapshot.route { activeRouteLabel = snapshot.route }
+        if sessionsChanged { sessions = nextSessions }
+        if let nextProjects = snapshot.list.projects, nextProjects != projects {
+            projects = nextProjects
+        }
+        if statusError != nil { statusError = nil }
+
+        let activeIDs = Set(nextSessions.map(\.id))
+        if archivedSessions.contains(where: { activeIDs.contains($0.id) }) {
+            archivedSessions.removeAll { activeIDs.contains($0.id) }
+        }
+        if nextSessions.count < previousCount {
+            await loadArchivedSessions()
+        } else if sessionsChanged || projectsChanged {
+            persistIndexSnapshot()
+        }
+    }
+
     func refreshAllIfAuto() async {
+        startShellObservation()
         let autoCheck = UserDefaults.standard.object(forKey: ClaudeFeaturePreference.codeAutoHealthKey) as? Bool ?? true
         guard autoCheck else { return }
         await refreshAll(silent: true)
@@ -162,10 +388,12 @@ final class CodeStore {
         if isDebugDemoMode { return }
         #endif
         guard isConfigured else {
+            stopShellObservation()
             hostStatus = nil
             statusError = "尚未连接 T3"
             return
         }
+        startShellObservation()
         if !silent { isRefreshing = true }
         if let refreshTask {
             await refreshTask.value
@@ -184,6 +412,7 @@ final class CodeStore {
 
     private func fetchIndex(generation: Int, force: Bool) async {
         async let statusFailure = updateHostStatus(generation: generation)
+        async let archivedFetch: [CodeSessionSummary]? = try? await T3CodeBackend.shared.archivedSessions()
         var listFailure: String?
         do {
             let list = try await T3CodeBackend.shared.listSessions(engine: "all", force: force)
@@ -198,9 +427,20 @@ final class CodeStore {
         } catch {
             listFailure = error.localizedDescription
         }
+        if let archived = await archivedFetch, !Task.isCancelled, refreshGeneration == generation {
+            self.archivedSessions = archived
+        }
         let hostFailure = await statusFailure
         guard !Task.isCancelled, refreshGeneration == generation else { return }
         statusError = listFailure ?? hostFailure
+        if let failure = listFailure ?? hostFailure, !linkPhase.isBusy {
+            // 状态接口都打不通了，就别再挂着「已连接」的绿点（重连中不改相位，免得抢掉转圈）。
+            applyLinkPhase(.failed(failure))
+        }
+        if listFailure == nil {
+            persistIndexSnapshot()
+            schedulePreload()
+        }
     }
 
     private func updateHostStatus(generation: Int) async -> String? {
@@ -292,6 +532,142 @@ final class CodeStore {
         return []
     }
 
+    func loadPreview(for id: String) async -> [CodeTimelineItem] {
+        let cached = cachedPreview(for: id)
+        if !cached.isEmpty { return cached }
+        if let disk = await CodeDiskCache.shared.loadSession(id: id), !disk.timeline.isEmpty {
+            storeInRAMCache(id: id, items: disk.timeline, hasMore: disk.hasMoreHistory)
+            return Array(disk.timeline.suffix(12))
+        }
+        guard isConfigured else { return [] }
+        let items = (try? await T3CodeBackend.shared.fetchPreviewTimeline(id: id)) ?? []
+        if !items.isEmpty {
+            storeInRAMCache(id: id, items: items, hasMore: false)
+            let known = sessions.first { $0.id == id } ?? archivedSessions.first { $0.id == id }
+            persistSessionRecord(id: id, session: known, timeline: items, hasMore: false)
+        }
+        return Array(items.suffix(12))
+    }
+
+    private func storeInRAMCache(id: String, items: [CodeTimelineItem], hasMore: Bool) {
+        guard !items.isEmpty else { return }
+        cachedTimelines[id] = items.count > 500 ? Array(items.suffix(500)) : items
+        cachedHasMoreHistory[id] = hasMore
+        cachedTimelineOrder.removeAll { $0 == id }
+        cachedTimelineOrder.append(id)
+        while cachedTimelineOrder.count > 30 {
+            let evicted = cachedTimelineOrder.removeFirst()
+            cachedTimelines[evicted] = nil
+            cachedHasMoreHistory[evicted] = nil
+        }
+    }
+
+    private func persistIndexSnapshot() {
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured else { return }
+        let snapshot = CodeCachedIndexSnapshot(
+            sessions: sessions,
+            projects: projects,
+            archivedSessions: archivedSessions,
+            scheduledTasks: scheduledTasks,
+            savedAt: Date()
+        )
+        Task.detached(priority: .utility) {
+            await CodeDiskCache.shared.saveIndex(snapshot)
+        }
+    }
+
+    private func persistSessionRecord(
+        id: String,
+        session: CodeSessionSummary?,
+        timeline: [CodeTimelineItem],
+        hasMore: Bool
+    ) {
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured, !timeline.isEmpty else { return }
+        let record = CodeCachedSessionRecord(
+            sessionId: id,
+            updatedAt: session?.updatedAt ?? "",
+            session: session,
+            timeline: timeline,
+            hasMoreHistory: hasMore,
+            savedAt: Date()
+        )
+        Task.detached(priority: .utility) {
+            await CodeDiskCache.shared.saveSession(record)
+        }
+    }
+
+    private func cancelPreload() {
+        preloadTask?.cancel()
+        preloadTask = nil
+    }
+
+    private func schedulePreload() {
+        guard isForeground, activeSession == nil, isConfigured else { return }
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        cancelPreload()
+        let candidates = prioritizedPreloadCandidates()
+        guard !candidates.isEmpty else { return }
+
+        preloadTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            for session in candidates {
+                guard let self,
+                      !Task.isCancelled,
+                      self.isForeground,
+                      self.activeSession == nil,
+                      self.isConfigured else { return }
+
+                let freshOnDisk = await CodeDiskCache.shared.isSessionFresh(
+                    id: session.id,
+                    updatedAt: session.updatedAt
+                )
+                if freshOnDisk {
+                    if self.cachedTimelines[session.id] == nil,
+                       let disk = await CodeDiskCache.shared.loadSession(id: session.id),
+                       !Task.isCancelled,
+                       self.activeSession == nil,
+                       !disk.timeline.isEmpty {
+                        self.storeInRAMCache(id: session.id, items: disk.timeline, hasMore: disk.hasMoreHistory)
+                    }
+                    continue
+                }
+
+                guard let items = try? await T3CodeBackend.shared.fetchPreviewTimeline(id: session.id),
+                      !Task.isCancelled,
+                      self.isForeground,
+                      self.activeSession == nil else {
+                    continue
+                }
+                if !items.isEmpty {
+                    self.storeInRAMCache(id: session.id, items: items, hasMore: false)
+                    self.persistSessionRecord(id: session.id, session: session, timeline: items, hasMore: false)
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    private func prioritizedPreloadCandidates() -> [CodeSessionSummary] {
+        var result: [CodeSessionSummary] = []
+        var seen = Set<String>()
+        for session in sessions where session.archived != true && (session.pinnedAt != nil || session.running || session.awaitingApproval) {
+            if seen.insert(session.id).inserted { result.append(session) }
+        }
+        for session in sessions where session.archived != true {
+            if seen.insert(session.id).inserted { result.append(session) }
+            if result.count >= 12 { break }
+        }
+        return Array(result.prefix(12))
+    }
+
     func renameSession(id: String, title input: String) async throws {
         let title = String(input.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
         guard !title.isEmpty else { return }
@@ -304,6 +680,7 @@ final class CodeStore {
         #endif
         if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].title = title }
         if activeSession?.id == id { activeSession?.title = title }
+        persistIndexSnapshot()
     }
 
     func organizeSession(id: String, action: String, snoozedUntil: Date? = nil) async throws {
@@ -342,10 +719,42 @@ final class CodeStore {
         #endif
         if action == "trash" {
             sessions.removeAll { $0.id == id }
+            archivedSessions.removeAll { $0.id == id }
             cachedTimelines[id] = nil
-        } else if let i = sessions.firstIndex(where: { $0.id == id }) {
-            sessions[i].archived = action == "archive"
+            cachedHasMoreHistory[id] = nil
+            cachedTimelineOrder.removeAll { $0 == id }
+            clearDraft(for: id)
+            Task.detached(priority: .utility) {
+                await CodeDiskCache.shared.removeSession(id: id)
+            }
+        } else if action == "archive" {
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                var item = sessions[i]
+                item.archived = true
+                sessions[i] = item
+                if !archivedSessions.contains(where: { $0.id == id }) {
+                    archivedSessions.insert(item, at: 0)
+                }
+            }
+            #if DEBUG
+            if !isDebugDemoMode {
+                await loadArchivedSessions()
+            }
+            #else
+            await loadArchivedSessions()
+            #endif
+        } else if action == "restore" || action == "unarchive" {
+            archivedSessions.removeAll { $0.id == id }
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].archived = false
+            }
+            #if DEBUG
+            if !isDebugDemoMode {
+                await refreshAll(silent: true)
+            }
+            #endif
         }
+        persistIndexSnapshot()
     }
 
     func openSession(_ id: String) async {
@@ -362,6 +771,7 @@ final class CodeStore {
         }
         #endif
 
+        cancelPreload()
         sessionLoadGeneration += 1
         let gen = sessionLoadGeneration
         stopEventStream()
@@ -376,28 +786,60 @@ final class CodeStore {
         }
         preparedSessionID = nil
         if activeSession?.id != id {
-            timeline = cachedTimelines[id] ?? []
+            let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
+            if let ram = cachedTimelines[id], !ram.isEmpty {
+                timeline = ram
+                hasMoreHistory = cachedHasMoreHistory[id] ?? false
+                isSessionLoading = false
+            } else {
+                timeline = []
+                hasMoreHistory = false
+                isSessionLoading = true
+            }
+            isLoadingOlderHistory = false
             pendingApprovals = []
             queuedRuns = []
             currentDiff = nil
             availableCommands = []
             availableRuntimeModes = []
             availableInteractionModes = []
-            if modelsEngine != sessions.first(where: { $0.id == id })?.engine {
+            if modelsEngine != knownSession?.engine {
                 modelsEngine = nil
                 availableModels = []
                 isModelsLoading = false
             }
             streamingAssistantID = nil
-            activeSession = sessions.first(where: { $0.id == id })
+            activeSession = knownSession
+
+            if timeline.isEmpty, let disk = await CodeDiskCache.shared.loadSession(id: id) {
+                guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
+                if !disk.timeline.isEmpty {
+                    timeline = disk.timeline
+                    hasMoreHistory = disk.hasMoreHistory
+                    storeInRAMCache(id: id, items: disk.timeline, hasMore: disk.hasMoreHistory)
+                    if activeSession == nil { activeSession = disk.session }
+                    isSessionLoading = false
+                }
+            }
+        } else if timeline.isEmpty {
+            isSessionLoading = true
         }
-        isSessionLoading = true
         do {
             let (detail, route) = try await T3CodeBackend.shared.getSessionDetail(id: id, withResources: false)
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
             activeRouteLabel = route
             applyDetail(detail)
+            storeInRAMCache(id: id, items: detail.timeline, hasMore: detail.hasMoreHistory ?? false)
+            persistSessionRecord(
+                id: id,
+                session: detail.session,
+                timeline: detail.timeline,
+                hasMore: detail.hasMoreHistory ?? false
+            )
             activeSession?.unread = false
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].unread = false
+            }
             Task { try? await T3CodeBackend.shared.visitThread(id: id) }
             isSessionLoading = false
             startEventStream(for: id)
@@ -405,7 +847,11 @@ final class CodeStore {
         } catch {
             guard sessionLoadGeneration == gen else { return }
             isSessionLoading = false
-            if !Task.isCancelled { sessionError = error.localizedDescription }
+            if !Task.isCancelled {
+                sessionError = timeline.isEmpty
+                    ? error.localizedDescription
+                    : "当前离线，正在展示本地缓存"
+            }
         }
     }
 
@@ -428,14 +874,17 @@ final class CodeStore {
     }
 
     func leaveSession() {
-        if let id = activeSession?.id, !timeline.isEmpty {
-            if cachedTimelines.count >= 4, cachedTimelines[id] == nil, let oldest = cachedTimelines.keys.first {
-                cachedTimelines[oldest] = nil
+        if let id = activeSession?.id {
+            commitDraft(for: id)
+            if !timeline.isEmpty {
+                storeInRAMCache(id: id, items: timeline, hasMore: hasMoreHistory)
+                persistSessionRecord(id: id, session: activeSession, timeline: timeline, hasMore: hasMoreHistory)
             }
-            cachedTimelines[id] = Array(timeline.suffix(80))
         }
         sessionLoadGeneration += 1
         isSessionLoading = false
+        hasMoreHistory = false
+        isLoadingOlderHistory = false
         stopEventStream()
         resourcesTask?.cancel()
         resourcesTask = nil
@@ -447,6 +896,32 @@ final class CodeStore {
         currentDiff = nil
         sessionError = nil
         streamingAssistantID = nil
+        if hasPendingShellSync {
+            Task { await self.syncFromShellCache() }
+        }
+        schedulePreload()
+    }
+
+    func loadOlderHistory() async {
+        guard let sid = activeSession?.id, hasMoreHistory, !isLoadingOlderHistory else { return }
+        #if DEBUG
+        if isDebugDemoMode {
+            hasMoreHistory = false
+            return
+        }
+        #endif
+        isLoadingOlderHistory = true
+        defer { isLoadingOlderHistory = false }
+        do {
+            let page = try await T3CodeBackend.shared.loadOlderHistory(sessionId: sid)
+            guard activeSession?.id == sid else { return }
+            timeline = page.items
+            hasMoreHistory = page.hasMore
+            storeInRAMCache(id: sid, items: page.items, hasMore: page.hasMore)
+            persistSessionRecord(id: sid, session: activeSession, timeline: page.items, hasMore: page.hasMore)
+        } catch {
+            if activeSession?.id == sid { sessionError = error.localizedDescription }
+        }
     }
 
     func createSession(
@@ -591,6 +1066,21 @@ final class CodeStore {
         }
     }
 
+    func forceStopActiveTurn() async {
+        guard let sid = activeSession?.id else { return }
+        #if DEBUG
+        if isDebugDemoMode {
+            activeSession?.running = false
+            return
+        }
+        #endif
+        do {
+            try await T3CodeBackend.shared.forceStop(sessionId: sid)
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
     func resolveApproval(
         _ req: CodeApprovalRequest,
         confirmed: Bool? = nil,
@@ -641,10 +1131,11 @@ final class CodeStore {
 
     func updateConfig(model: String? = nil, thinkingLevel: String? = nil, title: String? = nil) async {
         guard let sid = activeSession?.id else { return }
+        let normalizedThinking: String? = thinkingLevel.flatMap { $0.isEmpty ? nil : $0 }
         #if DEBUG
         if isDebugDemoMode {
             if let model { activeSession?.model = model }
-            if let thinkingLevel { activeSession?.thinkingLevel = thinkingLevel }
+            if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
             if let title { activeSession?.title = title }
             return
         }
@@ -658,11 +1149,11 @@ final class CodeStore {
             )
             guard activeSession?.id == sid else { return }
             if let model { activeSession?.model = model }
-            if let thinkingLevel { activeSession?.thinkingLevel = thinkingLevel }
+            if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
             if let title { activeSession?.title = title }
             if let i = sessions.firstIndex(where: { $0.id == sid }) {
                 if let model { sessions[i].model = model }
-                if let thinkingLevel { sessions[i].thinkingLevel = thinkingLevel }
+                if thinkingLevel != nil { sessions[i].thinkingLevel = normalizedThinking }
                 if let title { sessions[i].title = title }
             }
         } catch {
@@ -718,18 +1209,46 @@ final class CodeStore {
     func loadArchivedSessions() async {
         do {
             archivedSessions = try await T3CodeBackend.shared.archivedSessions()
+            persistIndexSnapshot()
         } catch {
-            sessionError = error.localizedDescription
+            if archivedSessions.isEmpty {
+                sessionError = error.localizedDescription
+            }
         }
     }
 
     // MARK: - 定时任务
 
+    /// 列表行的 +N −M：只对当前可见的会话按 cwd 取一次，6 秒内不重复请求。
+    func refreshWorkingTreeStats(for sessions: [CodeSessionSummary]) {
+        guard T3Settings.isConfigured else { return }
+        let now = Date()
+        let cwds = Set(sessions.map(\.cwd).filter { !$0.isEmpty })
+        let stale = cwds.filter { cwd in
+            guard let at = workingTreeStatsRefreshAt[cwd] else { return true }
+            return now.timeIntervalSince(at) > 6
+        }
+        guard !stale.isEmpty else { return }
+        workingTreeStatsTask?.cancel()
+        workingTreeStatsTask = Task { [weak self] in
+            for cwd in stale.prefix(8) {
+                guard let self, !Task.isCancelled else { return }
+                if let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd) {
+                    self.workingTreeStats[cwd] = CodeTreeStats(added: stats.added, removed: stats.removed)
+                    self.workingTreeStatsRefreshAt[cwd] = Date()
+                }
+            }
+        }
+    }
+
     func loadScheduledTasks() async {
         do {
             scheduledTasks = try await T3CodeBackend.shared.scheduledTasks()
+            persistIndexSnapshot()
         } catch {
-            sessionError = error.localizedDescription
+            if scheduledTasks.isEmpty {
+                sessionError = error.localizedDescription
+            }
         }
     }
 
@@ -810,11 +1329,18 @@ final class CodeStore {
         }
     }
 
-    /// 附件字节（图片预览用），同一个附件只下一回。
+    /// 附件字节（图片预览用），优先内存和磁盘缓存，同一个附件只下一回。
     func attachmentData(id: String) async -> Data? {
         if let cached = attachmentCache[id] { return cached }
+        if let disk = await CodeDiskCache.shared.loadAttachment(id: id) {
+            attachmentCache[id] = disk
+            return disk
+        }
         guard let data = try? await T3CodeBackend.shared.attachmentData(attachmentId: id) else { return nil }
         attachmentCache[id] = data
+        Task.detached(priority: .utility) {
+            await CodeDiskCache.shared.saveAttachment(id: id, data: data)
+        }
         return data
     }
 
@@ -976,7 +1502,10 @@ final class CodeStore {
 
     private func applyDetail(_ detail: CodeSessionDetailResponse) {
         activeSession = detail.session
-        timeline = detail.timeline
+        if timeline != detail.timeline {
+            timeline = detail.timeline
+        }
+        hasMoreHistory = detail.hasMoreHistory ?? false
         pendingApprovals = detail.pendingApprovals
         if !detail.commands.isEmpty { availableCommands = detail.commands }
         if !detail.models.isEmpty {
@@ -1048,9 +1577,15 @@ final class CodeStore {
         case "status_changed":
             if let running = payload["running"]?.boolValue {
                 activeSession?.running = running
+                if let sid = activeSession?.id, let i = sessions.firstIndex(where: { $0.id == sid }) {
+                    sessions[i].running = running
+                }
             }
             if let awaiting = payload["awaitingApproval"]?.boolValue {
                 activeSession?.awaitingApproval = awaiting
+                if let sid = activeSession?.id, let i = sessions.firstIndex(where: { $0.id == sid }) {
+                    sessions[i].awaitingApproval = awaiting
+                }
             }
             if let ctx = payload["contextTokens"]?.intValue {
                 activeSession?.contextTokens = ctx
@@ -1176,16 +1711,31 @@ final class CodeStore {
                 )
             }
         case "timeline_item":
-            guard let item = payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
+            guard var item = payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
+            let ordinal = payload["ordinal"]?.intValue ?? item.ordinal
+            item.ordinal = ordinal
             let duplicate = item.role == "user" && item.runId != nil
                 ? timeline.lastIndex { $0.role == "user" && $0.runId == item.runId && $0.text == item.text }
                 : nil
             if let idx = duplicate ?? timeline.lastIndex(where: { $0.id == item.id }) {
-                timeline[idx] = item
+                let previousOrdinal = timeline[idx].ordinal
+                if let ord = ordinal, ord != previousOrdinal {
+                    timeline.remove(at: idx)
+                    if let insertIdx = timeline.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
+                        timeline.insert(item, at: insertIdx)
+                    } else {
+                        timeline.append(item)
+                    }
+                } else {
+                    timeline[idx] = item
+                }
+            } else if let ord = ordinal,
+                      let insertIdx = timeline.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
+                timeline.insert(item, at: insertIdx)
             } else {
                 timeline.append(item)
             }
-            if item.role == "assistant", !item.text.isEmpty {
+            if item.isPrimaryAssistantText {
                 activeSession?.preview = String(item.text.prefix(100))
             }
         case "approval_request":
@@ -1205,13 +1755,20 @@ final class CodeStore {
             activeSession?.awaitingApproval = !pendingApprovals.isEmpty
         case "config_changed":
             if let title = payload["title"]?.stringValue { activeSession?.title = title }
-            if let model = payload["model"]?.stringValue { activeSession?.model = model }
-            if let thinking = payload["thinkingLevel"]?.stringValue { activeSession?.thinkingLevel = thinking }
+            if let modelVal = payload["model"] {
+                activeSession?.model = modelVal.isNull ? nil : modelVal.stringValue
+            }
+            if let thinkingVal = payload["thinkingLevel"] {
+                activeSession?.thinkingLevel = thinkingVal.isNull ? nil : thinkingVal.stringValue
+            }
         case "timeline_sync":
             if let sess = payload["session"]?.decode(as: CodeSessionSummary.self) {
                 activeSession = sess
             }
-            if let items = payload["timeline"]?.decode(as: [CodeTimelineItem].self) {
+            if let hasMore = payload["hasMoreHistory"]?.boolValue {
+                hasMoreHistory = hasMore
+            }
+            if let items = payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
                 timeline = items
             }
             if let approvals = payload["approvals"]?.decode(as: [CodeApprovalRequest].self) {

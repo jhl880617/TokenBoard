@@ -61,12 +61,7 @@ enum T3Mapping {
 
     static func date(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let value = fractional.date(from: raw) { return value }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
+        return ClaudeDateParser.parse(raw)
     }
 
     static func durationMs(start: String?, end: String?) -> Double? {
@@ -99,26 +94,102 @@ enum T3Mapping {
         }
     }
 
+    private static let automationPrefixRegex = try? NSRegularExpression(
+        pattern: #"^\[Triggered by schedule task:\s*([^\r\n\]]+)\]\r?\n\r?\n"#
+    )
+    private static let automationIdRegex = try? NSRegularExpression(
+        pattern: #"^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$"#
+    )
+
+    private static func parseAutomationUserMessage(
+        id: String,
+        text: String,
+        scheduledTaskId: String?,
+        createdBy: String?
+    ) -> (text: String, isAutomation: Bool, scheduledTaskId: String?, title: String?) {
+        var cleanText = text
+        var capturedTitle: String? = nil
+        var matchedPrefix = false
+
+        if let regex = automationPrefixRegex {
+            let nsText = text as NSString
+            let range = NSRange(location: 0, length: nsText.length)
+            if let match = regex.firstMatch(in: text, range: range) {
+                matchedPrefix = true
+                if match.numberOfRanges > 1 {
+                    let titleRange = match.range(at: 1)
+                    if titleRange.location != NSNotFound {
+                        let rawTitle = nsText.substring(with: titleRange)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rawTitle.isEmpty { capturedTitle = rawTitle }
+                    }
+                }
+                cleanText = nsText.substring(from: match.range.upperBound)
+            }
+        }
+
+        var idTaskId: String? = nil
+        if let regex = automationIdRegex {
+            let nsId = id as NSString
+            let range = NSRange(location: 0, length: nsId.length)
+            if let match = regex.firstMatch(in: id, range: range), match.numberOfRanges > 1 {
+                let taskRange = match.range(at: 1)
+                if taskRange.location != NSNotFound {
+                    let candidate = nsId.substring(with: taskRange)
+                    if !candidate.isEmpty { idTaskId = candidate }
+                }
+            }
+        }
+
+        let explicitTaskId = scheduledTaskId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyExplicitTaskId = (explicitTaskId?.isEmpty == false) ? explicitTaskId : nil
+        let isAutomation = nonEmptyExplicitTaskId != nil
+            || matchedPrefix
+            || idTaskId != nil
+        return (
+            text: isAutomation ? cleanText : text,
+            isAutomation: isAutomation,
+            scheduledTaskId: nonEmptyExplicitTaskId ?? idTaskId,
+            title: capturedTitle
+        )
+    }
+
     static func messageEntry(_ message: CodeJSONValue, engine: String) -> TimelineEntry? {
         guard let id = message.t3String("id"), let role = message.t3String("role") else { return nil }
         guard role == "user" || role == "assistant" else { return nil }
         let attachments = message.t3Array("attachments").compactMap(attachment)
+        let rawText = message.t3String("text") ?? ""
+        let parsed = role == "user"
+            ? parseAutomationUserMessage(
+                id: id,
+                text: rawText,
+                scheduledTaskId: message.t3String("scheduledTaskId"),
+                createdBy: message.t3String("createdBy")
+            )
+            : (text: rawText, isAutomation: false, scheduledTaskId: nil, title: nil)
+        let source: String = if role == "user" {
+            parsed.isAutomation ? "automation" : sourceLabel(message.t3String("creationSource"))
+        } else {
+            engine
+        }
         return TimelineEntry(
             item: CodeTimelineItem(
                 id: id,
                 role: role,
-                text: message.t3String("text") ?? "",
+                text: parsed.text,
                 thinking: "",
                 model: nil,
                 durationMs: nil,
                 tokensBefore: nil,
-                sourceClient: role == "user"
-                    ? sourceLabel(message.t3String("creationSource"))
-                    : engine,
+                sourceClient: source,
                 timestamp: message.t3String("createdAt") ?? message.t3String("updatedAt") ?? "",
                 toolCall: nil,
                 attachments: attachments.isEmpty ? nil : attachments,
-                runId: message.t3String("runId")
+                runId: message.t3String("runId"),
+                scheduledTaskId: parsed.scheduledTaskId,
+                automationTitle: parsed.title,
+                isAutomation: parsed.isAutomation ? true : nil,
+                ordinal: message.t3Int("ordinal")
             ),
             ordinal: message.t3Int("ordinal") ?? Int.max
         )
@@ -208,7 +279,13 @@ enum T3Mapping {
             attachments: [CodeTimelineAttachment]? = nil,
             source: String? = nil,
             model modelValue: String? = nil,
-            durationMs durationValue: Double? = nil
+            durationMs durationValue: Double? = nil,
+            itemKind: String? = nil,
+            phase: String? = nil,
+            delivery: String? = nil,
+            scheduledTaskId: String? = nil,
+            automationTitle: String? = nil,
+            isAutomation: Bool? = nil
         ) -> TimelineEntry {
             TimelineEntry(
                 item: CodeTimelineItem(
@@ -223,7 +300,14 @@ enum T3Mapping {
                     timestamp: timestamp,
                     toolCall: toolCall,
                     attachments: attachments,
-                    runId: item.t3String("runId")
+                    runId: item.t3String("runId"),
+                    itemKind: itemKind,
+                    phase: phase,
+                    delivery: delivery,
+                    scheduledTaskId: scheduledTaskId,
+                    automationTitle: automationTitle,
+                    isAutomation: isAutomation,
+                    ordinal: item.t3Int("ordinal")
                 ),
                 ordinal: ordinal
             )
@@ -258,11 +342,20 @@ enum T3Mapping {
         switch type {
         case "user_message":
             let attachments = item.t3Array("attachments").compactMap(attachment)
+            let parsed = parseAutomationUserMessage(
+                id: id,
+                text: item.t3String("text") ?? "",
+                scheduledTaskId: item.t3String("scheduledTaskId"),
+                createdBy: item.t3String("createdBy")
+            )
             return make(
                 role: "user",
-                text: item.t3String("text") ?? "",
+                text: parsed.text,
                 attachments: attachments.isEmpty ? nil : attachments,
-                source: sourceLabel(item.t3String("creationSource"))
+                source: parsed.isAutomation ? "automation" : sourceLabel(item.t3String("creationSource")),
+                scheduledTaskId: parsed.scheduledTaskId,
+                automationTitle: parsed.title,
+                isAutomation: parsed.isAutomation ? true : nil
             )
 
         case "assistant_message":
@@ -270,17 +363,25 @@ enum T3Mapping {
             if text.isEmpty, item.t3Bool("textOmitted") == true { text = "（内容已省略）" }
             let streaming = item.t3Bool("streaming") ?? false
             if text.isEmpty, status == "completed", !streaming { return nil }
-            return make(role: "assistant", text: text, model: model, durationMs: duration)
+            return make(
+                role: "assistant",
+                text: text,
+                model: model,
+                durationMs: duration,
+                itemKind: "assistant_message",
+                phase: item.t3String("phase"),
+                delivery: item.t3String("delivery")
+            )
 
         case "reasoning":
             let text = item.t3String("text") ?? ""
             guard !text.isEmpty else { return nil }
-            return make(role: "assistant", thinking: text, model: model, durationMs: duration)
+            return make(role: "assistant", thinking: text, model: model, durationMs: duration, itemKind: "reasoning")
 
         case "proposed_plan":
             let markdown = item.t3String("markdown") ?? ""
             guard !markdown.isEmpty else { return nil }
-            return make(role: "assistant", text: markdown, model: model, durationMs: duration)
+            return make(role: "assistant", text: markdown, model: model, durationMs: duration, itemKind: "proposed_plan")
 
         case "todo_list":
             let steps = item.t3Array("steps").compactMap { step -> String? in
@@ -293,7 +394,7 @@ enum T3Mapping {
                 text = explanation + (text.isEmpty ? "" : "\n\n" + text)
             }
             guard !text.isEmpty else { return nil }
-            return make(role: "assistant", text: text, model: model, durationMs: duration)
+            return make(role: "assistant", thinking: text, model: model, durationMs: duration, itemKind: "todo_list")
 
         case "command_execution":
             let command = item.t3String("input") ?? ""
@@ -427,6 +528,17 @@ enum T3Mapping {
         return map
     }
 
+    static func providerDrivers(config: CodeJSONValue?) -> [String: String] {
+        guard let config else { return [:] }
+        var map: [String: String] = [:]
+        for provider in config.t3Array("providers") {
+            guard let id = provider.t3String("instanceId"),
+                  let driver = provider.t3String("driver"), !driver.isEmpty else { continue }
+            map[id] = driver
+        }
+        return map
+    }
+
     static func modelFullId(selection: CodeJSONValue?) -> String? {
         guard let selection, let model = selection.t3String("model") else { return nil }
         guard let instance = selection.t3String("instanceId"), !instance.isEmpty else { return model }
@@ -435,9 +547,13 @@ enum T3Mapping {
 
     static func thinkingLevel(selection: CodeJSONValue?, reasoningOptionId: String?) -> String? {
         guard let selection, let options = selection.field("options")?.arrayValue else { return nil }
-        let wanted = reasoningOptionId ?? "thinking"
         for option in options {
-            guard option.t3String("id") == wanted else { continue }
+            let optionId = option.t3String("id") ?? ""
+            if let wanted = reasoningOptionId {
+                guard optionId == wanted else { continue }
+            } else {
+                guard ["thinking", "reasoning", "effort", "reasoning_effort"].contains(optionId) else { continue }
+            }
             if let text = option.t3String("value") { return canonicalThinkingLevel(text) }
             if let flag = option.t3Bool("value") { return flag ? "max" : "off" }
         }
@@ -473,6 +589,8 @@ enum T3Mapping {
         row: CodeJSONValue,
         project: CodeJSONValue?,
         providerLabel: String?,
+        providerDriver: String? = nil,
+        reasoningOptionId: String? = nil,
         archived: Bool
     ) -> CodeSessionSummary? {
         guard let id = row.t3String("id") else { return nil }
@@ -494,7 +612,7 @@ enum T3Mapping {
             updatedAt: row.t3String("updatedAt") ?? "",
             messageCount: row.t3Int("visibleItemCount") ?? row.t3Int("itemCount") ?? 0,
             model: modelFullId(selection: selection),
-            thinkingLevel: thinkingLevel(selection: selection, reasoningOptionId: nil),
+            thinkingLevel: thinkingLevel(selection: selection, reasoningOptionId: reasoningOptionId),
             running: isRunning(row: row),
             awaitingApproval: pending,
             activeClients: 1,
@@ -510,6 +628,7 @@ enum T3Mapping {
             readOnly: false
         )
         summary.engineLabel = providerLabel ?? instanceId
+        summary.engineDriver = providerDriver
         summary.pinnedAt = row.t3String("pinnedAt")
         summary.pinOrderKey = row.t3String("pinOrderKey")
         summary.snoozedUntil = row.t3String("snoozedUntil")
@@ -619,10 +738,7 @@ enum T3Mapping {
     }
 
     private static func timestamp(_ raw: String) -> TimeInterval {
-        if let date = ISO8601DateFormatter().date(from: raw) { return date.timeIntervalSince1970 }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: raw)?.timeIntervalSince1970 ?? 0
+        ClaudeDateParser.parse(raw)?.timeIntervalSince1970 ?? 0
     }
 
     /// 与 T3 的 isListedThreadLineage 一致：子代理、旁聊、工作流步骤线程不单独列（分叉 fork 要列）。
@@ -638,24 +754,29 @@ enum T3Mapping {
         guard let shell else { return [] }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
+        let drivers = providerDrivers(config: config)
         var result: [CodeSessionSummary] = []
         for row in shell.t3Array("threads") {
             // 子代理线程挂在父线程下，T3 的主列表不单独列它们（本机 133 条里有 96 条是这种）。
             guard !isHiddenLineage(row) else { continue }
+            let instanceId = row.t3String("providerInstanceId") ?? ""
             guard let summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],
-                providerLabel: labels[row.t3String("providerInstanceId") ?? ""],
+                providerLabel: labels[instanceId],
+                providerDriver: drivers[instanceId],
                 archived: false
             ) else { continue }
             result.append(summary)
         }
         for row in shell.t3Array("archivedThreads") {
             guard !isHiddenLineage(row) else { continue }
+            let instanceId = row.t3String("providerInstanceId") ?? ""
             guard let summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],
-                providerLabel: labels[row.t3String("providerInstanceId") ?? ""],
+                providerLabel: labels[instanceId],
+                providerDriver: drivers[instanceId],
                 archived: true
             ) else { continue }
             result.append(summary)
@@ -830,16 +951,18 @@ enum T3Mapping {
             for model in item.t3Array("models") {
                 guard let slug = model.t3String("slug") else { continue }
                 let descriptor = reasoningDescriptor(model: model)
+                let tmap = descriptor.map(thinkingMap)
+                let hasReasoning = !(tmap?.isEmpty ?? true)
                 result.append(
                     CodeModelOption(
                         provider: instanceId,
                         id: slug,
                         name: model.t3String("name"),
-                        reasoning: descriptor != nil,
+                        reasoning: hasReasoning,
                         contextWindow: nil,
                         maxTokens: nil,
                         supportsImages: nil,
-                        thinkingLevelMap: descriptor.map(thinkingMap)
+                        thinkingLevelMap: hasReasoning ? tmap : nil
                     )
                 )
             }
@@ -884,7 +1007,8 @@ enum T3Mapping {
                 ready: enabled && status == "ready",
                 version: item.t3String("version"),
                 binaryPath: nil,
-                note: note
+                note: note,
+                driver: item.t3String("driver")
             )
         }
     }

@@ -5,14 +5,16 @@ import UIKit
 struct ClaudeMarkdownView: View, Equatable {
     let text: String
     var bodySize: CGFloat = ClaudeChatTypography.bodySize
+    /// 会话项目根目录：相对路径（`TokenBoard/App/App.swift:12`）靠它解析成绝对路径。
+    var fileRoot: String? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.text == rhs.text && lhs.bodySize == rhs.bodySize
+        lhs.text == rhs.text && lhs.bodySize == rhs.bodySize && lhs.fileRoot == rhs.fileRoot
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            ForEach(Array(ClaudeMarkdownParser.parseCached(text).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(ClaudeMarkdownParser.parseCached(ClaudePathLinker.link(text, root: fileRoot)).enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }
@@ -102,8 +104,25 @@ struct ClaudeMarkdownView: View, Equatable {
     }
 }
 
+private final class ClaudeCachedAttributedText: NSObject {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+}
+
 private enum ClaudeInlineMarkdown {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, ClaudeCachedAttributedText> = {
+        let cache = NSCache<NSString, ClaudeCachedAttributedText>()
+        cache.countLimit = 512
+        return cache
+    }()
+
     static func text(_ s: String, baseSize: CGFloat = ClaudeChatTypography.bodySize, defaultWeight: UIFont.Weight = .regular) -> Text {
+        let key: NSString? = s.utf16.count <= 4000
+            ? "\(Int((baseSize * 10).rounded()))|\(defaultWeight.rawValue)|\(s)" as NSString
+            : nil
+        if let key, let cached = cache.object(forKey: key) {
+            return Text(cached.value)
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
@@ -117,6 +136,9 @@ private enum ClaudeInlineMarkdown {
                 } else {
                     attr[run.range].font = BoardFont.font(baseSize, weight: defaultWeight)
                 }
+            }
+            if let key {
+                cache.setObject(ClaudeCachedAttributedText(attr), forKey: key)
             }
             return Text(attr)
         }

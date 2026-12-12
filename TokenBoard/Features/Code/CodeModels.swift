@@ -108,8 +108,73 @@ struct CodeEngineStatus: Codable, Identifiable, Hashable, Sendable {
     let version: String?
     let binaryPath: String?
     let note: String
+    var driver: String? = nil
 
     var id: String { engine }
+}
+
+enum CodeHarnessIconAsset {
+    /// 按 driver（优先）或实例 ID 匹配 T3 支持的全部单色 CLI 图标资源。
+    static func assetName(engine: String, driver: String? = nil) -> String? {
+        for raw in [driver, engine].compactMap({ $0 }) {
+            if let matched = match(raw) { return matched }
+        }
+        return nil
+    }
+
+    static func displayName(engine: String, driver: String? = nil) -> String {
+        for raw in [driver, engine].compactMap({ $0 }) {
+            let key = normalized(raw)
+            if key == "codex" || key.hasPrefix("codex") { return "Codex" }
+            if key.contains("claude") { return "Claude" }
+            if key.contains("antigravity") || key == "agy" || key.hasPrefix("agy-") { return "Antigravity" }
+            if key == "cursor" || key.contains("grok-build") || key.contains("grokbuild") { return "Grok Build" }
+            if key.contains("grok") { return "Grok" }
+            if key.contains("opencode") { return "OpenCode" }
+            if key.contains("kiro") { return "Kiro" }
+            if key.contains("muse") { return "Muse Code" }
+            if key == "fx" || key.hasPrefix("fx-") || key.hasPrefix("fx_") { return "fx" }
+            if key == "pi" || key.hasPrefix("pi-") || key.hasPrefix("pi_") || key.hasSuffix("-pi") { return "Pi" }
+            if key.contains("acp") { return "ACP" }
+        }
+        return engine.uppercased()
+    }
+
+    private static func normalized(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func match(_ raw: String) -> String? {
+        let key = normalized(raw)
+        guard !key.isEmpty else { return nil }
+        switch key {
+        case "codex": return "CodeHarnessCodex"
+        case "claudeagent", "claude", "claude-code", "claude_code": return "CodeHarnessClaude"
+        case "antigravity", "agy": return "CodeHarnessAntigravity"
+        case "pi": return "CodeHarnessPi"
+        case "cursor", "grok-build", "grokbuild": return "CodeHarnessCursor"
+        case "grok": return "CodeHarnessGrok"
+        case "opencode", "opencode-v2": return "CodeHarnessOpenCode"
+        case "kiro", "kiro-cli": return "CodeHarnessKiro"
+        case "muse": return "CodeHarnessMuse"
+        case "fx": return "CodeHarnessFx"
+        case "acpregistry", "acp": return "CodeHarnessACP"
+        default: break
+        }
+        // 多实例或带后缀的自定义 instanceId（如 codex-work、claude-personal）
+        if key.contains("codex") { return "CodeHarnessCodex" }
+        if key.contains("claude") { return "CodeHarnessClaude" }
+        if key.contains("antigravity") || key.hasPrefix("agy-") || key.hasPrefix("agy_") { return "CodeHarnessAntigravity" }
+        if key.contains("grok-build") || key.contains("grokbuild") || key.contains("cursor") { return "CodeHarnessCursor" }
+        if key.contains("grok") { return "CodeHarnessGrok" }
+        if key.contains("opencode") { return "CodeHarnessOpenCode" }
+        if key.contains("kiro") { return "CodeHarnessKiro" }
+        if key.contains("muse") { return "CodeHarnessMuse" }
+        if key.hasPrefix("fx-") || key.hasPrefix("fx_") { return "CodeHarnessFx" }
+        if key.hasPrefix("pi-") || key.hasPrefix("pi_") || key.hasSuffix("-pi") { return "CodeHarnessPi" }
+        if key.contains("acp") { return "CodeHarnessACP" }
+        return nil
+    }
 }
 
 struct CodeTailscaleInfo: Codable, Hashable, Sendable {
@@ -185,6 +250,7 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var archived: Bool? = nil
     var readOnly: Bool? = nil
     var engineLabel: String? = nil
+    var engineDriver: String? = nil
     var pinnedAt: String? = nil
     var snoozedUntil: String? = nil
     var settled: Bool? = nil
@@ -202,13 +268,7 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
 
     var engineDisplayName: String {
         if let engineLabel, !engineLabel.isEmpty { return engineLabel }
-        return switch engine {
-        case "pi": "Pi"
-        case "codex": "Codex"
-        case "antigravity": "AGY"
-        case "grok": "Grok"
-        default: engine.uppercased()
-        }
+        return CodeHarnessIconAsset.displayName(engine: engine, driver: engineDriver)
     }
 
     var shortModelLabel: String {
@@ -295,6 +355,196 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var attachments: [CodeTimelineAttachment]? = nil
     /// 所属 run，用于把同一条消息的重复投递合并成一个气泡。
     var runId: String? = nil
+    var itemKind: String? = nil
+    var phase: String? = nil
+    var delivery: String? = nil
+    var scheduledTaskId: String? = nil
+    var automationTitle: String? = nil
+    var isAutomation: Bool? = nil
+    var ordinal: Int? = nil
+}
+
+extension CodeTimelineItem {
+    var isTodoListItem: Bool { itemKind == "todo_list" }
+    var isCommentaryItem: Bool { phase == "commentary" }
+    var isFinalAnswerItem: Bool { phase == "final_answer" }
+    var isAutomationMessage: Bool { isAutomation == true || scheduledTaskId != nil }
+
+    /// 是否适合作为对话流主文案或会话摘要（排除 todo_list 与 commentary 过程播报）。
+    var isPrimaryAssistantText: Bool {
+        role == "assistant"
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isTodoListItem
+            && !isCommentaryItem
+    }
+
+    /// 计算一轮回复中应在主对话流展示的助手消息 ID；其余中间播报与任务清单折叠进思考过程。
+    static func visibleResponseItemIDs(in items: [CodeTimelineItem], isRunning: Bool) -> Set<String> {
+        let candidates: [(offset: Int, item: CodeTimelineItem)] = items.enumerated().compactMap { offset, item in
+            guard item.role == "assistant",
+                  !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !item.isTodoListItem else {
+                return nil
+            }
+            return (offset, item)
+        }
+        guard !candidates.isEmpty else { return [] }
+
+        var visible = Set<String>()
+        for (_, item) in candidates where item.isFinalAnswerItem || item.itemKind == "proposed_plan" {
+            visible.insert(item.id)
+        }
+
+        var segmentKeys: [String] = []
+        var segments: [String: [(offset: Int, item: CodeTimelineItem)]] = [:]
+        for entry in candidates {
+            let key = entry.item.runId ?? "__default__"
+            if segments[key] == nil {
+                segmentKeys.append(key)
+                segments[key] = []
+            }
+            segments[key]?.append(entry)
+        }
+
+        for key in segmentKeys {
+            guard let segment = segments[key],
+                  !segment.contains(where: { visible.contains($0.item.id) }) else {
+                continue
+            }
+            let nonCommentary = segment.filter { !$0.item.isCommentaryItem }
+            guard let chosen = nonCommentary.last(where: { $0.item.delivery != "async" }) ?? nonCommentary.last else {
+                continue
+            }
+            if isRunning {
+                let hasSubsequentTool = items[(chosen.offset + 1)...].contains {
+                    $0.toolCall != nil || $0.role == "tool"
+                }
+                if hasSubsequentTool {
+                    continue
+                }
+            }
+            visible.insert(chosen.item.id)
+        }
+
+        if !isRunning, visible.isEmpty, let lastCandidate = candidates.last {
+            visible.insert(lastCandidate.item.id)
+        }
+        return visible
+    }
+
+    /// 过滤长按预览条目，仅保留用户消息与最终助手答复。
+    static func visiblePreviewMessages(in items: [CodeTimelineItem]) -> [CodeTimelineItem] {
+        var result: [CodeTimelineItem] = []
+        var pendingRun: [CodeTimelineItem] = []
+
+        func flushRun() {
+            guard !pendingRun.isEmpty else { return }
+            let visibleIDs = visibleResponseItemIDs(in: pendingRun, isRunning: false)
+            for item in pendingRun where visibleIDs.contains(item.id) {
+                result.append(item)
+            }
+            pendingRun.removeAll(keepingCapacity: true)
+        }
+
+        for item in items {
+            if item.role == "assistant" || item.role == "tool" {
+                pendingRun.append(item)
+            } else {
+                flushRun()
+                if item.role == "user", !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.append(item)
+                }
+            }
+        }
+        flushRun()
+        return result
+    }
+}
+
+/// 预计算的时间线分组：把工具调用、折叠过程与总耗时在数据变化时一次算好，避免滑动/打字期间重复计算。
+struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    let items: [CodeTimelineItem]
+    let isResponse: Bool
+    let tools: [CodeToolCall]
+    let visibleCompletedIDs: Set<String>
+    let hasFoldedProcessCompleted: Bool
+    let elapsedLabel: String?
+
+    static func build(from timeline: [CodeTimelineItem]) -> [CodeTimelineGroup] {
+        var rawGroups: [[CodeTimelineItem]] = []
+        for item in timeline {
+            let isResp = item.role == "assistant" || item.role == "tool"
+            if isResp, let last = rawGroups.last?.first, (last.role == "assistant" || last.role == "tool") {
+                rawGroups[rawGroups.count - 1].append(item)
+            } else {
+                rawGroups.append([item])
+            }
+        }
+        return rawGroups.compactMap { items in
+            guard let first = items.first else { return nil }
+            let isResponse = first.role == "assistant" || first.role == "tool"
+            guard isResponse else {
+                return CodeTimelineGroup(
+                    id: first.id,
+                    items: items,
+                    isResponse: false,
+                    tools: [],
+                    visibleCompletedIDs: [],
+                    hasFoldedProcessCompleted: false,
+                    elapsedLabel: nil
+                )
+            }
+            let tools = items.compactMap(\.toolCall)
+            let visibleIDs = CodeTimelineItem.visibleResponseItemIDs(in: items, isRunning: false)
+            let hasFolded = items.contains { item in
+                !item.thinking.isEmpty || (
+                    item.role == "assistant"
+                        && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !visibleIDs.contains(item.id)
+                )
+            }
+            return CodeTimelineGroup(
+                id: first.id,
+                items: items,
+                isResponse: true,
+                tools: tools,
+                visibleCompletedIDs: visibleIDs,
+                hasFoldedProcessCompleted: hasFolded,
+                elapsedLabel: computeElapsedLabel(for: items)
+            )
+        }
+    }
+
+    static func computeElapsedLabel(for items: [CodeTimelineItem]) -> String? {
+        var earliest: Date?
+        var latest: Date?
+        var fallbackSumMs: Double = 0
+        for item in items {
+            if let dur = item.durationMs, dur.isFinite, dur > 0 {
+                fallbackSumMs += dur
+            }
+            guard !item.timestamp.isEmpty, let start = ClaudeDateParser.parse(item.timestamp) else { continue }
+            if earliest == nil || start < earliest! { earliest = start }
+            let end = start.addingTimeInterval(max(0, (item.durationMs ?? 0) / 1000))
+            if latest == nil || end > latest! { latest = end }
+        }
+        let spanSeconds: Double? = if let earliest, let latest, latest > earliest {
+            latest.timeIntervalSince(earliest)
+        } else if fallbackSumMs > 0 {
+            fallbackSumMs / 1000
+        } else {
+            nil
+        }
+        guard let spanSeconds, spanSeconds.isFinite, spanSeconds > 0 else { return nil }
+        if spanSeconds >= 60 {
+            let totalSeconds = Int(spanSeconds.rounded())
+            let mins = totalSeconds / 60
+            let secs = totalSeconds % 60
+            return secs > 0 ? "\(mins) 分 \(secs) 秒" : "\(mins) 分钟"
+        }
+        return "\(spanSeconds.formatted(.number.precision(.fractionLength(0...1)))) 秒"
+    }
 }
 
 struct CodeApprovalRequest: Codable, Identifiable, Hashable, Sendable {
@@ -417,53 +667,53 @@ enum CodeThinkingLevel: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    static func fromServer(_ raw: String?) -> CodeThinkingLevel {
+    static func optionalFromServer(_ raw: String?) -> CodeThinkingLevel? {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "off", "none": return .off
+        case "off", "none", "disabled", "false": return .off
         case "minimal", "low": return .low
-        case "medium": return .medium
+        case "medium", "default": return .medium
         case "high": return .high
-        case "xhigh", "max": return .max
-        default: return .low
+        case "xhigh", "extra_high", "very_high", "max", "ultrathink", "true": return .max
+        default: return nil
         }
+    }
+
+    static func fromServer(_ raw: String?) -> CodeThinkingLevel {
+        optionalFromServer(raw) ?? .low
     }
 
     static func supportedCases(for model: CodeModelOption?) -> [CodeThinkingLevel] {
-        guard let tmap = model?.thinkingLevelMap, !tmap.isEmpty else {
-            return Self.allCases
-        }
-        let filtered = Self.allCases.filter { level in
-            if level == .max {
-                let supportsMax = (tmap["max"] ?? nil) != nil
-                let supportsXHigh = (tmap["xhigh"] ?? nil) != nil
-                if tmap.keys.contains("max") || tmap.keys.contains("xhigh") {
-                    return supportsMax || supportsXHigh
+        guard let model, model.reasoning != false else { return [] }
+        if let tmap = model.thinkingLevelMap, !tmap.isEmpty {
+            return Self.allCases.filter { level in
+                if level == .max {
+                    return (tmap["max"] ?? nil) != nil || (tmap["xhigh"] ?? nil) != nil
                 }
-                return true
+                return (tmap[level.rawValue] ?? nil) != nil
             }
-            if let entry = tmap[level.rawValue] {
-                return entry != nil
-            }
-            return true
         }
-        return filtered.isEmpty ? [.low, .high] : filtered
+        return model.reasoning == true ? Self.allCases : []
     }
 
-    func resolvedForModel(_ model: CodeModelOption?) -> String {
+    func resolvedForModel(_ model: CodeModelOption?) -> String? {
+        let supported = Self.supportedCases(for: model)
+        guard !supported.isEmpty else { return nil }
         guard let tmap = model?.thinkingLevelMap, !tmap.isEmpty else {
             return rawValue
         }
         if self == .max, (tmap["max"] ?? nil) == nil, (tmap["xhigh"] ?? nil) != nil {
             return "xhigh"
         }
-        if let entry = tmap[rawValue] {
-            if entry != nil {
-                return rawValue
-            }
-            if self == .max, (tmap["high"] ?? nil) != nil { return "high" }
-            if self == .medium, (tmap["low"] ?? nil) != nil { return "low" }
+        if (tmap[rawValue] ?? nil) != nil {
+            return rawValue
         }
-        return rawValue
+        if self == .max, (tmap["high"] ?? nil) != nil { return "high" }
+        if self == .medium, (tmap["low"] ?? nil) != nil { return "low" }
+        guard let fallback = supported.first else { return nil }
+        if fallback == .max, (tmap["max"] ?? nil) == nil, (tmap["xhigh"] ?? nil) != nil {
+            return "xhigh"
+        }
+        return fallback.rawValue
     }
 }
 
@@ -495,6 +745,12 @@ struct CodeGitSummary: Codable, Hashable, Sendable {
     let changedFiles: Int?
 }
 
+/// 工作区改动量（列表行用）。
+struct CodeTreeStats: Hashable, Sendable {
+    let added: Int
+    let removed: Int
+}
+
 struct CodeDiffResponse: Codable, Hashable, Sendable {
     let isGitRepo: Bool
     let branch: String?
@@ -513,6 +769,8 @@ struct CodeSessionDetailResponse: Codable, Sendable {
     let models: [CodeModelOption]
     let latestSeq: Int
     let git: CodeGitSummary?
+    var hasMoreHistory: Bool? = nil
+    var historyCursor: String? = nil
 }
 
 struct CodeSessionsListResponse: Codable, Sendable {

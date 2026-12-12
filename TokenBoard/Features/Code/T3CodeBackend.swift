@@ -11,7 +11,7 @@ enum T3CodeError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "尚未连接 T3，请前往「设置 → 连接器」完成配对。"
+            return "尚未连接 T3，请前往「设置 → 连接」完成配对。"
         case .missingToken:
             return "缺少 T3 访问令牌，请重新配对。"
         case .httpStatus(let code, let detail):
@@ -34,6 +34,24 @@ struct T3RouteState: Sendable, Equatable, Identifiable {
     var failure: String?
 
     var id: String { route.url }
+}
+
+/// 连接相位：界面只认这个，不再靠缓存快照猜「已连接」。
+enum CodeLinkPhase: Sendable, Equatable {
+    case offline
+    case connecting
+    case connected
+    case reconnecting(attempt: Int)
+    case failed(String)
+
+    var isConnected: Bool { self == .connected }
+
+    var isBusy: Bool {
+        switch self {
+        case .connecting, .reconnecting: return true
+        default: return false
+        }
+    }
 }
 
 struct T3ConnectionSnapshot: Sendable, Equatable {
@@ -79,8 +97,11 @@ actor T3CodeBackend {
         var runtimeRequests: [String: CodeJSONValue] = [:]
         var approvals: [String: T3Mapping.ApprovalContext] = [:]
         var consumers: [UUID: AsyncThrowingStream<CodeSSEEvent, Error>.Continuation] = [:]
-        var sequence = 0
+        var serverSequence = 0
+        var emitSequence = 0
         var hasSnapshot = false
+        var historyCursor: String? = nil
+        var hasMoreHistory = false
         var status = StatusSnapshot()
         var queueSignature = ""
     }
@@ -103,12 +124,157 @@ actor T3CodeBackend {
     private var config: CodeJSONValue?
     private var threadStreams: [String: ThreadStream] = [:]
     private var approvalContexts: [String: T3Mapping.ApprovalContext] = [:]
+    private var shellConsumers: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var routeFailures: [String: String] = [:]
     private var lastConnectError: String?
+    private var linkPhase: CodeLinkPhase = .offline
+    private var linkConsumers: [UUID: AsyncStream<CodeLinkPhase>.Continuation] = [:]
+    private var reconnectTask: Task<Void, Never>?
 
     private var routeLabel: String {
         guard let activeBaseURL else { return "未连接" }
         return ConnectionSettings.routeLabel(for: activeBaseURL.absoluteString)
+    }
+
+    /// 实时订阅主机/会话列表变更事件（供 Code 列表页自动刷新运行状态、审批与新会话）。
+    nonisolated func observeShellUpdates() -> AsyncStream<Void> {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let token = UUID()
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeShellObserver(token: token) }
+        }
+        Task { await self.addShellObserver(token: token, continuation: continuation) }
+        return stream
+    }
+
+    private func addShellObserver(token: UUID, continuation: AsyncStream<Void>.Continuation) {
+        shellConsumers[token] = continuation
+    }
+
+    private func removeShellObserver(token: UUID) {
+        shellConsumers.removeValue(forKey: token)
+    }
+
+    private func notifyShellObservers() {
+        for continuation in shellConsumers.values {
+            continuation.yield(())
+        }
+    }
+
+    /// 前台唤醒时轻探 WebSocket 活性；若已半开假死则主动断开以便立刻重连。
+    func verifyConnectionOnForeground() async {
+        guard let current = client else { return }
+        let alive = await current.probeConnection(timeoutSeconds: 2.5)
+        if !alive {
+            await teardown()
+            notifyShellObservers()
+            startReconnectLoop()
+        }
+    }
+
+    /// 直接读取当前内存中的最新宿主状态、会话与项目快照（无需额外网络往返）。
+    func currentCachedShellSnapshot() -> (
+        status: CodeHostStatus,
+        route: String,
+        list: CodeSessionsListResponse
+    )? {
+        guard client != nil, hasShellSnapshot else { return nil }
+        let threads = Array(rows.values) + Array(archivedRows.values)
+        let status = T3Mapping.hostStatus(
+            config: config,
+            label: T3Settings.label.isEmpty ? nil : T3Settings.label,
+            threads: threads,
+            ok: true
+        )
+        let sessions = T3Mapping.sessions(shell: shellValue(), config: config)
+            .sorted { lhs, rhs in
+                let left = lhs.pinnedAt != nil
+                let right = rhs.pinnedAt != nil
+                if left != right { return left }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        let projects = T3Mapping.projects(shell: shellValue(), sessions: sessions)
+        return (
+            status,
+            routeLabel,
+            CodeSessionsListResponse(sessions: sessions, unavailableEngines: nil, projects: projects)
+        )
+    }
+
+    // MARK: - 连接相位
+
+    nonisolated func observeLinkPhase() -> AsyncStream<CodeLinkPhase> {
+        let (stream, continuation) = AsyncStream<CodeLinkPhase>.makeStream()
+        let token = UUID()
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeLinkObserver(token: token) }
+        }
+        Task { await self.addLinkObserver(token: token, continuation: continuation) }
+        return stream
+    }
+
+    func currentLinkPhase() -> CodeLinkPhase { linkPhase }
+
+    private func addLinkObserver(token: UUID, continuation: AsyncStream<CodeLinkPhase>.Continuation) {
+        linkConsumers[token] = continuation
+        continuation.yield(linkPhase)
+    }
+
+    private func removeLinkObserver(token: UUID) {
+        linkConsumers.removeValue(forKey: token)
+    }
+
+    private func setPhase(_ next: CodeLinkPhase) {
+        guard linkPhase != next else { return }
+        linkPhase = next
+        for continuation in linkConsumers.values { continuation.yield(next) }
+    }
+
+    /// socket 断了：立刻把状态推到「重连中」，并自己按线路顺序重连，不再等用户点重试。
+    private func handleUnexpectedDrop() {
+        guard client != nil else { return }
+        client = nil
+        activeBaseURL = nil
+        hasShellSnapshot = false
+        rows.removeAll()
+        archivedRows.removeAll()
+        projectsById.removeAll()
+        notifyShellObservers()
+        startReconnectLoop()
+    }
+
+    private func startReconnectLoop() {
+        guard reconnectTask == nil else { return }
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectLoop()
+        }
+    }
+
+    private func runReconnectLoop() async {
+        let delays: [Double] = [2, 3, 5, 8, 13, 21, 30]
+        var attempt = 0
+        while !Task.isCancelled {
+            attempt += 1
+            setPhase(.reconnecting(attempt: attempt))
+            do {
+                try await ensureConnected()
+                lastConnectError = nil
+                setPhase(.connected)
+                notifyShellObservers()
+                reconnectTask = nil
+                return
+            } catch {
+                lastConnectError = mapped(error).localizedDescription
+            }
+            let delay = delays[min(attempt - 1, delays.count - 1)]
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+        reconnectTask = nil
+    }
+
+    private func cancelReconnectLoop() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
     }
 
     // MARK: - 连接
@@ -132,8 +298,10 @@ actor T3CodeBackend {
         let token: String
         do { token = try T3Settings.token() } catch { throw T3CodeError.missingToken }
 
+        setPhase(.connecting)
         var lastError: Error = T3CodeError.notConfigured
-        for candidate in candidates {
+        // 先并发探一遍所有线路的 .well-known，谁先答就先连谁：不必等死线路超时。
+        for candidate in await rankedCandidates(candidates) {
             guard let url = URL(string: candidate) else { continue }
             let newClient = T3Client(
                 credentials: T3Credentials(baseURL: url, accessToken: token),
@@ -141,15 +309,22 @@ actor T3CodeBackend {
             )
             do {
                 try await newClient.connect()
+                await newClient.onUnexpectedDrop { [weak self] in
+                    Task { await self?.handleUnexpectedDrop() }
+                }
                 client = newClient
                 activeBaseURL = url
                 startShellSubscription()
                 startConfigSubscription()
-                try await waitForShell()
-                try? await waitForConfig()
                 persistRoutes()
                 routeFailures[candidate] = nil
                 lastConnectError = nil
+                T3Settings.lastGoodURL = candidate
+                cancelReconnectLoop()
+                // 握手成功就算连上：绿点不必等 shell/config 快照回来（那还要多一轮往返）。
+                setPhase(.connected)
+                try await waitForShell()
+                try? await waitForConfig()
                 return
             } catch {
                 let failure = mapped(error)
@@ -162,6 +337,7 @@ actor T3CodeBackend {
             }
         }
         lastConnectError = lastError.localizedDescription
+        setPhase(.failed(mapped(lastError).localizedDescription))
         throw lastError
     }
 
@@ -169,13 +345,13 @@ actor T3CodeBackend {
 
     func connectionSnapshot() -> T3ConnectionSnapshot {
         T3ConnectionSnapshot(
-            isConnected: client != nil,
+            isConnected: linkPhase.isConnected,
             activeURL: activeBaseURL?.absoluteString,
             lastError: lastConnectError,
             routes: T3Settings.routes.map { route in
                 T3RouteState(
                     route: route,
-                    isActive: client != nil && T3Settings.sameRoute(route.url, activeBaseURL?.absoluteString),
+                    isActive: linkPhase.isConnected && T3Settings.sameRoute(route.url, activeBaseURL?.absoluteString),
                     failure: routeFailures[route.url]
                 )
             }
@@ -193,6 +369,38 @@ actor T3CodeBackend {
             lastConnectError = error.localizedDescription
         }
         return connectionSnapshot()
+    }
+
+    /// 上次连通的线路排最前，其余并发探活，最快的那个先返回；没探到就按原顺序回退。
+    private func rankedCandidates(_ candidates: [String]) async -> [String] {
+        var ordered = candidates
+        if let last = T3Settings.lastGoodURL,
+           let index = ordered.firstIndex(where: { T3Settings.sameRoute($0, last) }) {
+            ordered.insert(ordered.remove(at: index), at: 0)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForResource = 4
+        let probeSession = URLSession(configuration: configuration)
+        defer { probeSession.finishTasksAndInvalidate() }
+
+        var first: String?
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for candidate in ordered {
+                group.addTask {
+                    guard let url = URL(string: candidate) else { return (candidate, false) }
+                    let reachable = (try? await T3Client.fetchDescriptor(baseURL: url, session: probeSession)) != nil
+                    return (candidate, reachable)
+                }
+            }
+            for await (candidate, reachable) in group where reachable {
+                first = candidate
+                group.cancelAll()
+                break
+            }
+        }
+        guard let first else { return ordered }
+        return [first] + ordered.filter { $0 != first }
     }
 
     private func waitForShell(timeout: Double = 20) async throws {
@@ -229,6 +437,7 @@ actor T3CodeBackend {
     }
 
     private func teardown() async {
+        cancelReconnectLoop()
         let current = client
         client = nil
         activeBaseURL = nil
@@ -320,6 +529,7 @@ actor T3CodeBackend {
             for project in snapshot.t3Array("projects") {
                 if let id = project.t3String("id") { projectsById[id] = project }
             }
+            notifyShellObservers()
         case "thread.updated":
             guard let row = value.field("thread"), let id = row.t3String("id") else { return }
             if value.t3String("location") == "archive" {
@@ -330,16 +540,20 @@ actor T3CodeBackend {
                 rows[id] = row
             }
             emitRowUpdate(row)
+            notifyShellObservers()
         case "thread.removed":
             guard let id = value.t3String("threadId") else { return }
             rows.removeValue(forKey: id)
             archivedRows.removeValue(forKey: id)
+            notifyShellObservers()
         case "project.updated":
             guard let project = value.field("project"), let id = project.t3String("id") else { return }
             projectsById[id] = project
+            notifyShellObservers()
         case "project.removed":
             guard let id = value.t3String("projectId") else { return }
             projectsById.removeValue(forKey: id)
+            notifyShellObservers()
         case "snapshot-required":
             startShellSubscription()
         default:
@@ -471,7 +685,7 @@ actor T3CodeBackend {
         state.items[id] = item
         guard isNew else { return }
         let ordinal = item.t3Int("ordinal") ?? Int.max
-        if let index = state.order.firstIndex(where: { (state.items[$0]?.t3Int("ordinal") ?? 0) > ordinal }) {
+        if let index = state.order.firstIndex(where: { (state.items[$0]?.t3Int("ordinal") ?? Int.max) > ordinal }) {
             state.order.insert(id, at: index)
         } else {
             state.order.append(id)
@@ -484,12 +698,19 @@ actor T3CodeBackend {
 
         switch value.t3String("kind") {
         case "snapshot":
+            let snapshotWrapper = value.field("snapshot")
             let projection = value.field("projection")
-                ?? value.field("snapshot")?.field("projection")
+                ?? snapshotWrapper?.field("projection")
                 ?? value
             state.projection = projection
             state.hasSnapshot = true
-            state.sequence = max(state.sequence, value.t3Int("snapshotSequence") ?? 0)
+            state.serverSequence = max(state.serverSequence, value.t3Int("snapshotSequence") ?? 0)
+            let cursor = value.t3String("historyCursor") ?? snapshotWrapper?.t3String("historyCursor")
+            let hasMore = value.t3Bool("hasMoreHistory")
+                ?? snapshotWrapper?.t3Bool("hasMoreHistory")
+                ?? (cursor != nil)
+            state.historyCursor = cursor
+            state.hasMoreHistory = hasMore
             state.items.removeAll()
             state.order.removeAll()
             state.messages.removeAll()
@@ -513,7 +734,7 @@ actor T3CodeBackend {
             pending.append(("timeline_sync", timelineSyncPayload(threadId: threadId, state: state)))
 
         case "event":
-            state.sequence = max(state.sequence, value.t3Int("sequence") ?? 0)
+            state.serverSequence = max(state.serverSequence, value.t3Int("sequence") ?? 0)
             let event = value.field("event")
             let payload = event?.field("payload")
             switch event?.t3String("type") {
@@ -653,10 +874,10 @@ actor T3CodeBackend {
 
     private func emit(threadId: String, type: String, data: [String: CodeJSONValue]) {
         guard var state = threadStreams[threadId], !state.consumers.isEmpty else { return }
-        state.sequence += 1
+        state.emitSequence += 1
         threadStreams[threadId] = state
         let event = CodeSSEEvent(
-            seq: state.sequence,
+            seq: state.emitSequence,
             type: type,
             sessionId: threadId,
             sourceClient: "t3",
@@ -730,7 +951,11 @@ actor T3CodeBackend {
         var data: [String: CodeJSONValue] = [
             "timeline": json(timelineItems(threadId: threadId, state: state)),
             "approvals": json(state.approvals.values.map(\.request).sorted { $0.createdAt < $1.createdAt }),
+            "hasMoreHistory": .bool(state.hasMoreHistory),
         ]
+        if let cursor = state.historyCursor {
+            data["historyCursor"] = .string(cursor)
+        }
         if let summary = sessionSummary(threadId: threadId, state: state) {
             data["session"] = json(summary)
         }
@@ -777,6 +1002,7 @@ actor T3CodeBackend {
 
     private func sessionSummary(threadId: String, state: ThreadStream?) -> CodeSessionSummary? {
         let labels = T3Mapping.providerLabels(config: config)
+        let drivers = T3Mapping.providerDrivers(config: config)
         let row: CodeJSONValue
         let archived: Bool
         if let existing = rows[threadId] {
@@ -795,12 +1021,24 @@ actor T3CodeBackend {
             return nil
         }
         let project = projectsById[row.t3String("projectId") ?? ""]
+        let instanceId = row.t3String("providerInstanceId") ?? ""
+        let selection = row.field("modelSelection")
+        let optId = reasoningOptionId(selection: selection)
         guard var summary = T3Mapping.session(
             row: row,
             project: project,
-            providerLabel: labels[row.t3String("providerInstanceId") ?? ""],
+            providerLabel: labels[instanceId],
+            providerDriver: drivers[instanceId],
+            reasoningOptionId: optId,
             archived: archived
         ) else { return nil }
+        if let selection,
+           let inst = selection.t3String("instanceId"),
+           let slug = selection.t3String("model"),
+           modelRecord(instanceId: inst, slug: slug) != nil,
+           optId == nil {
+            summary.thinkingLevel = nil
+        }
         let usage = T3Mapping.contextUsage(projection: state?.projection)
         summary.contextTokens = usage.used
         summary.contextWindow = usage.window
@@ -819,8 +1057,10 @@ actor T3CodeBackend {
             pendingApprovals: approvals,
             commands: T3Mapping.commands(config: config, provider: summary.engine),
             models: T3Mapping.models(config: config, provider: summary.engine),
-            latestSeq: state.sequence,
-            git: nil
+            latestSeq: state.emitSequence,
+            git: nil,
+            hasMoreHistory: state.hasMoreHistory,
+            historyCursor: state.historyCursor
         )
     }
 
@@ -1208,8 +1448,101 @@ actor T3CodeBackend {
     func getSessionDetail(id: String, withResources: Bool) async throws -> (CodeSessionDetailResponse, String) {
         try await ensureConnected()
         try await ensureThread(id)
+        await backfillThinInitialTimeline(threadId: id)
         guard let state = threadStreams[id] else { throw T3CodeError.disconnected }
         return (try buildDetail(threadId: id, state: state), routeLabel)
+    }
+
+    /// 当有界快照里的近期工作步数很多、挤得主对话只有 1~2 条可见气泡时，自动向前多拉几页历史，避免首屏空白滑不动。
+    private func backfillThinInitialTimeline(threadId: String, maxPages: Int = 3) async {
+        for _ in 0..<maxPages {
+            guard let state = threadStreams[threadId], state.hasMoreHistory else { break }
+            let visibleCount = timelineItems(threadId: threadId, state: state).filter {
+                $0.role == "user" || $0.isPrimaryAssistantText || $0.itemKind == "proposed_plan"
+            }.count
+            if visibleCount >= 8 { break }
+            guard let (_, hasMore) = try? await loadOlderHistory(sessionId: threadId), hasMore else { break }
+        }
+    }
+
+    func loadOlderHistory(sessionId: String) async throws -> (items: [CodeTimelineItem], hasMore: Bool) {
+        try await ensureConnected()
+        try await ensureThread(sessionId)
+        guard let baseURL = activeBaseURL,
+              let initialState = threadStreams[sessionId] else {
+            throw T3CodeError.disconnected
+        }
+        guard initialState.hasMoreHistory, let cursor = initialState.historyCursor, !cursor.isEmpty else {
+            return (timelineItems(threadId: sessionId, state: initialState), false)
+        }
+        let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let baseHistoryURL = baseURL.appendingPathComponent("api/orchestration/threads/\(encodedId)/history")
+        guard var components = URLComponents(url: baseHistoryURL, resolvingAgainstBaseURL: false) else {
+            throw T3CodeError.invalidResponse
+        }
+        components.queryItems = [URLQueryItem(name: "cursor", value: cursor)]
+        guard let requestURL = components.url else { throw T3CodeError.invalidResponse }
+
+        var request = URLRequest(url: requestURL)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("2", forHTTPHeaderField: "x-t3-orchestration-protocol")
+        if let token = try? T3Settings.token() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let detail = String(data: data, encoding: .utf8) ?? ""
+            throw T3CodeError.httpStatus(code, detail)
+        }
+        let page = try JSONDecoder().decode(CodeJSONValue.self, from: data)
+        guard var state = threadStreams[sessionId] else { throw T3CodeError.disconnected }
+        let beforeCount = state.items.count
+        for wrapper in page.t3Array("items") {
+            let rawItem = wrapper.field("item") ?? wrapper
+            insert(rawItem, into: &state)
+        }
+        for message in page.t3Array("messages") {
+            if let messageId = message.t3String("id") { state.messages[messageId] = message }
+        }
+        let nextCursor = page.t3String("nextCursor")
+        let hasMore = page.t3Bool("hasMoreHistory") ?? (nextCursor != nil)
+        let cursorStuck = nextCursor == cursor
+        let madeNoProgress = state.items.count == beforeCount && nextCursor == nil
+        state.historyCursor = nextCursor
+        state.hasMoreHistory = hasMore && !cursorStuck && !madeNoProgress
+        threadStreams[sessionId] = state
+        return (timelineItems(threadId: sessionId, state: state), state.hasMoreHistory)
+    }
+
+    /// 长按预览专用：单次 RPC 拉取线程投影，不建立常驻流订阅。
+    func fetchPreviewTimeline(id: String) async throws -> [CodeTimelineItem] {
+        try await ensureConnected()
+        if let existing = threadStreams[id], existing.hasSnapshot {
+            return timelineItems(threadId: id, state: existing)
+        }
+        let response = try await call(
+            "orchestration.getThreadProjection",
+            payload: .object([
+                "threadId": .string(id),
+                "acceptPrunedOffWindowMessages": .bool(true),
+                "omitCheckpointFiles": .bool(true),
+            ])
+        )
+        let projection = response.field("projection") ?? response
+        var state = ThreadStream()
+        state.projection = projection
+        state.hasSnapshot = true
+        for item in projection.t3Array("turnItems") { insert(item, into: &state) }
+        for wrapper in projection.t3Array("visibleTurnItems") {
+            if let item = wrapper.field("item") { insert(item, into: &state) }
+        }
+        for message in projection.t3Array("messages") {
+            if let messageId = message.t3String("id") { state.messages[messageId] = message }
+        }
+        return timelineItems(threadId: id, state: state)
     }
 
     func fetchSessionResources(id: String) async throws -> CodeSessionResourcesResponse {
@@ -1288,6 +1621,14 @@ actor T3CodeBackend {
         approvalContexts.removeValue(forKey: requestId)
     }
 
+    /// 工作区改动量：列表行里的 +N −M 用它，按 cwd 取一次就够（多个会话共用同一 worktree）。
+    func workingTreeStats(cwd: String) async throws -> (added: Int, removed: Int)? {
+        try await ensureConnected()
+        let result = try await call("vcs.refreshStatus", payload: .object(["cwd": .string(cwd)]))
+        guard let tree = result.field("workingTree") else { return nil }
+        return (tree.t3Int("insertions") ?? 0, tree.t3Int("deletions") ?? 0)
+    }
+
     func fetchDiff(sessionId: String, path: String? = nil) async throws -> CodeDiffResponse {
         try await ensureConnected()
         try await ensureThread(sessionId)
@@ -1330,13 +1671,25 @@ actor T3CodeBackend {
     ) async {
         do {
             try await ensureConnected()
+            let hadExistingStream = threadStreams[sessionId]?.hasSnapshot == true
             try await ensureThread(sessionId)
             guard var state = threadStreams[sessionId] else { throw T3CodeError.disconnected }
             state.consumers[token] = continuation
-            let needsCatchUp = state.sequence > afterSeq
-            threadStreams[sessionId] = state
+            let needsCatchUp = !hadExistingStream || afterSeq > 0 || state.emitSequence > afterSeq
             if needsCatchUp {
-                emit(threadId: sessionId, type: "timeline_sync", data: timelineSyncPayload(threadId: sessionId, state: state))
+                state.emitSequence += 1
+                let event = CodeSSEEvent(
+                    seq: state.emitSequence,
+                    type: "timeline_sync",
+                    sessionId: sessionId,
+                    sourceClient: "t3",
+                    timestamp: ISO8601DateFormatter().string(from: Date()),
+                    data: .object(timelineSyncPayload(threadId: sessionId, state: state))
+                )
+                threadStreams[sessionId] = state
+                continuation.yield(event)
+            } else {
+                threadStreams[sessionId] = state
             }
         } catch {
             continuation.finish(throwing: mapped(error))
@@ -1588,6 +1941,18 @@ actor T3CodeBackend {
     }
     #endif
 
+    func forceStop(sessionId: String) async throws {
+        try await ensureConnected()
+        let row = threadRow(sessionId)
+        var payload: [String: CodeJSONValue] = [
+            "threadId": .string(sessionId),
+        ]
+        if let runId = row?.t3String("activeRunId") ?? row?.t3String("latestRunId") {
+            payload["runId"] = .string(runId)
+        }
+        _ = try await call("orchestration.forceStopThread", payload: .object(payload))
+    }
+
     func abort(sessionId: String) async throws {
         try await ensureConnected()
         let row = threadRow(sessionId)
@@ -1666,11 +2031,19 @@ actor T3CodeBackend {
         let row = threadRow(sessionId)
         let current = row?.field("modelSelection")
         let instanceId = current?.t3String("instanceId") ?? row?.t3String("providerInstanceId") ?? "pi"
+        let resolvedThinking: String?
+        if let thinkingLevel {
+            resolvedThinking = thinkingLevel.isEmpty ? nil : thinkingLevel
+        } else {
+            resolvedThinking = T3Mapping.thinkingLevel(
+                selection: current,
+                reasoningOptionId: reasoningOptionId(selection: current)
+            )
+        }
         let selection = modelSelection(
             engine: instanceId,
             model: model ?? current?.t3String("model"),
-            thinkingLevel: thinkingLevel
-                ?? T3Mapping.thinkingLevel(selection: current, reasoningOptionId: reasoningOptionId(selection: current))
+            thinkingLevel: resolvedThinking
         )
         _ = try await call(
             "orchestration.dispatchCommand",

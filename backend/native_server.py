@@ -7,6 +7,7 @@ import binascii
 import hmac
 import json
 import math
+import mimetypes
 import os
 import re
 import secrets
@@ -771,6 +772,103 @@ class SnapshotSource:
         return result
 
 
+_FS_MAX_READ = 24 * 1024 * 1024
+_FS_MAX_TEXT = 2 * 1024 * 1024
+_FS_MAX_ENTRIES = 500
+_FS_BLOCKED = (".ssh", ".aws", ".gnupg", ".netrc", ".config/tokenboard", "Library/Keychains", "Library/Cookies")
+
+
+def _fs_roots():
+    roots = []
+    for raw in (Path.home(), Path("/tmp"), Path("/Volumes")):
+        try:
+            roots.append(raw.resolve())
+        except OSError:
+            continue
+    return roots
+
+
+def _fs_blocked(path):
+    try:
+        rel = path.relative_to(Path.home().resolve()).as_posix()
+    except (ValueError, OSError):
+        return False
+    return any(rel == item or rel.startswith(item + "/") for item in _FS_BLOCKED)
+
+
+def _fs_resolve(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "缺少路径"
+    try:
+        path = Path(os.path.expanduser(raw.strip())).resolve()
+    except (OSError, RuntimeError):
+        return None, "路径无效"
+    if not any(path == root or root in path.parents for root in _fs_roots()):
+        return None, "只允许访问本机家目录、/tmp 与 /Volumes"
+    if _fs_blocked(path):
+        return None, "该目录不允许访问"
+    return path, None
+
+
+def fs_list_payload(raw_path):
+    path, error = _fs_resolve(raw_path)
+    if path is None:
+        return None, error
+    if not path.exists():
+        return None, "路径不存在：" + str(path)
+    if path.is_file():
+        path = path.parent
+    entries = []
+    try:
+        children = sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
+    except OSError as exc:
+        return None, "无法读取目录：" + str(exc)
+    for child in children[:_FS_MAX_ENTRIES]:
+        try:
+            is_dir = child.is_dir()
+            size = 0 if is_dir else child.stat().st_size
+        except OSError:
+            continue
+        entries.append({"name": child.name, "path": str(child), "isDir": is_dir, "size": size})
+    parent = None if path.parent == path else str(path.parent)
+    return {"path": str(path), "parent": parent, "entries": entries}, None
+
+
+def fs_read_payload(raw_path):
+    path, error = _fs_resolve(raw_path)
+    if path is None:
+        return None, error
+    if not path.exists():
+        return None, "路径不存在：" + str(path)
+    if path.is_dir():
+        return fs_list_payload(str(path))
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return None, "无法读取文件：" + str(exc)
+    if size > _FS_MAX_READ:
+        return None, "文件太大（%.1f MB），上限 24 MB" % (size / 1048576.0)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, "无法读取文件：" + str(exc)
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    payload = {"path": str(path), "name": path.name, "size": size, "mime": mime}
+    if mime.startswith("image/") or mime == "application/pdf":
+        payload["kind"] = "image"
+        payload["base64"] = base64.b64encode(data).decode("ascii")
+        return payload, None
+    if mime.startswith("text/") or mime in ("application/json", "application/xml") or path.suffix.lower() in (
+        ".swift", ".py", ".md", ".txt", ".log", ".json", ".yml", ".yaml", ".toml", ".sh", ".ts", ".js",
+        ".tsx", ".jsx", ".html", ".css", ".sql", ".plist", ".entitlements", ".csv", ".ini", ".conf",
+    ):
+        payload["kind"] = "text"
+        payload["text"] = data[:_FS_MAX_TEXT].decode("utf-8", "replace")
+        return payload, None
+    payload["kind"] = "binary"
+    return payload, None
+
+
 def make_handler(source, secret, chat_store=None):
     store_lock = threading.Lock()
     store_holder = [chat_store]
@@ -874,6 +972,8 @@ def make_handler(source, secret, chat_store=None):
                 "/api/v1/chat/models",
                 "/api/v1/chat/profile",
                 "/api/v1/chat/sessions",
+                "/api/v1/fs/list",
+                "/api/v1/fs/read",
             ) and session_id is None and not is_chat_events:
                 return self._send(404, b"{}")
             if not self._authorized():
@@ -886,6 +986,13 @@ def make_handler(source, secret, chat_store=None):
                 if hasattr(source, "prices_payload"):
                     return self._send_json(200, source.prices_payload())
                 return self._send_json(200, {"fxUsdCny": 7.0, "official": [], "custom": [], "unpriced": []})
+            if path in ("/api/v1/fs/list", "/api/v1/fs/read"):
+                qs = parse_qs(parts.query)
+                target = (qs.get("path") or [""])[0]
+                payload, error = fs_list_payload(target) if path.endswith("/list") else fs_read_payload(target)
+                if payload is None:
+                    return self._send_json(404, {"error": error or "路径不可用"})
+                return self._send_json(200, payload)
             if path == "/api/v1/t3/pairing":
                 return self._send_json(200, t3_pairing.pairing_payload())
             if path == "/api/v1/chat/health":

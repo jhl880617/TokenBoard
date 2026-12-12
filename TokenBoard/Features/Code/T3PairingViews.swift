@@ -62,7 +62,7 @@ struct T3PairingSheet: View {
                         ClaudeHaptics.impact()
                         showsScanner = true
                     } label: {
-                        Label("扫码", systemImage: "qrcode.viewfinder")
+                        Label("扫码", image: "CodeMenuQR")
                             .font(BoardFont.sans(14.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
                             .frame(maxWidth: .infinity, minHeight: 46)
@@ -94,15 +94,7 @@ struct T3PairingSheet: View {
             }
             .padding(20)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("连接 T3")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "取消配对") {
-                        dismiss()
-                    }
-                }
-            }
+            .appTitledHeader("连接 T3", leadingLabel: "取消配对") { EmptyView() }
             .fullScreenCover(isPresented: $showsScanner) {
                 GenericQRScannerSheet(
                     title: "对准 T3 的配对二维码",
@@ -331,7 +323,7 @@ struct T3RouteEditorSheet: View {
     }
 }
 
-/// 「设置 → 连接器」里的 T3 连接卡片：机器状态、全部线路、权限。
+/// 「设置 → 连接」里的 T3 连接卡片：机器状态、全部线路、权限。
 struct T3ConnectionCard: View {
     let onChanged: () -> Void
 
@@ -387,7 +379,7 @@ struct T3ConnectionCard: View {
                     routeRow(state)
                     ClaudeDivider(leading: 20, trailing: 20)
                 }
-                actionRow(title: "添加线路", systemImage: "plus.circle") {
+                actionRow(title: "添加线路", image: "ClaudeIconPlus") {
                     draft = .new
                 }
                 ClaudeDivider(leading: 20, trailing: 20)
@@ -395,7 +387,7 @@ struct T3ConnectionCard: View {
             }
 
             ClaudeDivider(leading: 20, trailing: 20)
-            actionRow(title: "扫码配对", systemImage: "qrcode.viewfinder") { showsScanner = true }
+            actionRow(title: "扫码配对", image: "CodeMenuQR") { showsScanner = true }
             ClaudeDivider(leading: 20, trailing: 20)
             actionRow(title: "输入配对码", systemImage: "number") { showsPairing = true }
 
@@ -403,13 +395,13 @@ struct T3ConnectionCard: View {
                 ClaudeDivider(leading: 20, trailing: 20)
                 actionRow(
                     title: isReconnecting ? "正在重连…" : "重新连接",
-                    systemImage: "arrow.clockwise"
+                    image: "ClaudeIconRegenerate"
                 ) {
                     reconnect()
                 }
                 .disabled(isReconnecting)
                 ClaudeDivider(leading: 20, trailing: 20)
-                actionRow(title: "断开连接", systemImage: "xmark.circle", isDestructive: true) {
+                actionRow(title: "断开连接", image: "ClaudeIconClose", isDestructive: true) {
                     T3Settings.clear()
                     snapshot = nil
                     onChanged()
@@ -427,7 +419,11 @@ struct T3ConnectionCard: View {
             }
         }
         .claudeCard()
-        .task { reload() }
+        .task {
+            reload()
+            // 相位一变就刷新，别让「已连接」靠旧快照撑着。
+            for await _ in T3CodeBackend.shared.observeLinkPhase() { reload() }
+        }
         .sheet(isPresented: $showsPairing) {
             T3PairingSheet {
                 reload()
@@ -578,7 +574,7 @@ struct T3ConnectionCard: View {
                     } else {
                         ForEach(scopes, id: \.self) { scope in
                             HStack(spacing: 8) {
-                                Image(systemName: "checkmark")
+                                ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(ClaudePalette.statusGreen)
                                     .frame(width: 14)
@@ -624,14 +620,36 @@ struct T3ConnectionCard: View {
         isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
+        actionRow(title: title, icon: AnyView(
+            Image(systemName: systemImage).font(.system(size: ClaudeGlyph.Size.control, weight: .medium))
+        ), isDestructive: isDestructive, action: action)
+    }
+
+    private func actionRow(
+        title: String,
+        image: String,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        actionRow(title: title, icon: AnyView(
+            Image(image).renderingMode(.template).resizable().scaledToFit()
+                .frame(width: ClaudeGlyph.Size.control, height: ClaudeGlyph.Size.control)
+        ), isDestructive: isDestructive, action: action)
+    }
+
+    private func actionRow(
+        title: String,
+        icon: AnyView,
+        isDestructive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             ClaudeHaptics.impact()
             errorMessage = nil
             action()
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 17, weight: .medium))
+                icon
                     .foregroundStyle(isDestructive ? ClaudePalette.destructive : BoardTheme.accent)
                     .frame(width: 24)
                 Text(title)

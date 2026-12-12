@@ -10,6 +10,14 @@ struct CodeScheduledTasksSheet: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 10) {
+                    if let error = store.sessionError, !error.isEmpty {
+                        Text(error)
+                            .font(BoardFont.sans(13))
+                            .foregroundStyle(ClaudePalette.destructive)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(ClaudePalette.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     ForEach(store.scheduledTasks) { task in
                         card(task)
                     }
@@ -17,7 +25,7 @@ struct CodeScheduledTasksSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
             }
-            .background(ClaudePalette.canvas)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
                 if store.scheduledTasks.isEmpty {
                     Text("Mac 上还没有定时任务")
@@ -25,13 +33,7 @@ struct CodeScheduledTasksSheet: View {
                         .foregroundStyle(ClaudePalette.placeholderInk)
                 }
             }
-            .navigationTitle("定时任务")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭定时任务") { dismiss() }
-                }
-            }
+            .appTitledHeader("定时任务", leadingLabel: "关闭定时任务") { EmptyView() }
         }
         .presentationBackground(ClaudePalette.canvas)
         .task { await store.loadScheduledTasks() }
@@ -88,7 +90,7 @@ struct CodeScheduledTasksSheet: View {
             }
         }
         .padding(14)
-        .background(ClaudePalette.warmSand, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .claudeCard()
     }
 
     private func statusText(_ status: String, error: String?) -> String {

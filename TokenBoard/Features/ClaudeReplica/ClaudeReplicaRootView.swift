@@ -17,6 +17,7 @@ struct ClaudeReplicaRootView: View {
     @Environment(\.claudeSplashVisible) private var splashVisible
     @State private var handledStartupFocus = false
     @State private var isPushing = false
+    @State private var debugPreviewPath: String?
     @State private var returnMotion = ClaudeReturnMotion()
     @State private var isSettlingReturn = false
     @State private var recentFilter: ClaudeSessionFilter = .all
@@ -39,6 +40,11 @@ struct ClaudeReplicaRootView: View {
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
+    @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var dockHiddenTabsRaw = ""
+
+    private var visibleDockTabs: [ClaudeDockTab] {
+        ClaudeDockTab.visibleTabs(orderRaw: dockTabOrderRaw, hiddenRaw: dockHiddenTabsRaw)
+    }
 
 
     private let viewportSpace = "claudeSidebarViewport"
@@ -60,6 +66,12 @@ struct ClaudeReplicaRootView: View {
                     // 侧栏打开时阻止键盘把主内容顶起，避免页面整体上移
                     .ignoresSafeArea(.keyboard, edges: store.isSidebarOpen ? .bottom : [])
             }
+        }
+        .sheet(isPresented: Binding(
+            get: { debugPreviewPath != nil },
+            set: { if !$0 { debugPreviewPath = nil } }
+        )) {
+            MacFilePreviewSheet(path: debugPreviewPath ?? NSHomeDirectory())
         }
         .onChange(of: isTrackingDrag) { _, isTracking in
             // 触摸被系统中断时回到已确认的开合位置。
@@ -97,8 +109,11 @@ struct ClaudeReplicaRootView: View {
                 store.projectEditor = ClaudeProjectEditorRequest(project: nil)
             }
             if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo")
-                || args.contains("--claude-code-live") {
+                || args.contains("--claude-code-live") || args.contains("--claude-code-live-home") {
                 store.mode = .code
+            }
+            if let idx = args.firstIndex(of: "--file-preview"), idx + 1 < args.count {
+                debugPreviewPath = args[idx + 1]
             }
             if let idx = args.firstIndex(of: "--claude-code-open"), idx + 1 < args.count {
                 store.mode = .codeSession(args[idx + 1])
@@ -160,6 +175,13 @@ struct ClaudeReplicaRootView: View {
             }
             #endif
         }
+        #if DEBUG
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--settings-proof") {
+                store.isSettingsPresented = true
+            }
+        }
+        #endif
         .sheet(isPresented: $store.isSettingsPresented, onDismiss: {
             settingsEntry = nil
             connectionStage = .current
@@ -261,6 +283,22 @@ struct ClaudeReplicaRootView: View {
                 codeStore.leaveSession()
             }
         }
+        .onChange(of: dockHiddenTabsRaw) { _, _ in
+            ensureVisibleDockTab()
+        }
+        .onAppear {
+            ensureVisibleDockTab()
+        }
+    }
+
+    private func ensureVisibleDockTab() {
+        let visible = visibleDockTabs
+        guard let currentTab = store.mode.dockTab, !visible.contains(currentTab) else { return }
+        if store.mode.codeSessionID != nil {
+            codeStore.leaveSession()
+        }
+        store.returnPage = nil
+        store.mode = visible.first?.rootMode ?? .chat
     }
 
     private func handleIncomingPairingURL(_ url: URL) {
@@ -371,9 +409,13 @@ struct ClaudeReplicaRootView: View {
                 onDismissLANNotice: { dismissedLANNotice = true }
             )
         case .codeSession(let sid):
-            CodeSessionView(store: codeStore, sessionID: sid, topInset: topInset) {
-                returnByButton(width: width)
-            }
+            CodeSessionView(
+                store: codeStore,
+                sessionID: sid,
+                goBack: { returnByButton(width: width) },
+                onOpenSession: { newID in store.mode = .codeSession(newID) },
+                topInset: topInset
+            )
         case .usage:
             DashboardView(
                 store: dashboardStore, stage: dashboardStore.usesGatewayRepository ? connectionStage : nil,
@@ -412,7 +454,7 @@ struct ClaudeReplicaRootView: View {
 
     private var bottomDockBar: some View {
         HStack(spacing: 0) {
-            ForEach(ClaudeDockTab.ordered(raw: dockTabOrderRaw)) { tab in
+            ForEach(visibleDockTabs) { tab in
                 let isSelected = store.mode.dockTab == tab
                 Button {
                     selectDockTab(tab)
@@ -480,11 +522,21 @@ struct ClaudeReplicaRootView: View {
             withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)) {
                 store.mode = tab.rootMode
             }
+        } else if tab == .chat && (store.activeSessionId != nil || !store.messages.isEmpty) && !store.isStreaming {
+            store.startNewChat(incognito: false)
         }
     }
 
     @ViewBuilder
-    private func dockQuickMenuOverlay(for tab: ClaudeDockTab) -> some View {
+    private func dockQuickMenuOverlay(for tab: ClaudeDockTab, viewportWidth: CGFloat) -> some View {
+        let menuWidth: CGFloat = 248
+        let tabs = visibleDockTabs
+        let tabCount = max(1, tabs.count)
+        let tabIndex = tabs.firstIndex(of: tab) ?? 0
+        let availableWidth = max(1, viewportWidth - 32)
+        let tabCenterX = 16 + availableWidth * (CGFloat(tabIndex) + 0.5) / CGFloat(tabCount)
+        let leadingPadding = min(max(16, tabCenterX - 42), max(16, viewportWidth - menuWidth - 16))
+
         ZStack(alignment: .bottomLeading) {
             Color.black.opacity(0.08)
                 .ignoresSafeArea()
@@ -504,7 +556,7 @@ struct ClaudeReplicaRootView: View {
                             }
                         } label: {
                             HStack(spacing: 12) {
-                                ClaudeGlyph.projects.sized(18)
+                                ClaudeGlyph.projects.sized(17)
                                     .foregroundStyle(project.accentColor)
                                     .frame(width: 22)
                                 Text(project.title)
@@ -548,7 +600,7 @@ struct ClaudeReplicaRootView: View {
                             }
                         } label: {
                             HStack(spacing: 12) {
-                                ClaudeGlyph.chat.sized(18)
+                                ClaudeGlyph.chat.sized(17)
                                     .foregroundStyle(ClaudePalette.secondaryInk)
                                     .frame(width: 22)
                                 Text(store.displayTitle(for: session))
@@ -586,7 +638,7 @@ struct ClaudeReplicaRootView: View {
                 }
             }
             .padding(.vertical, 8)
-            .frame(width: 248)
+            .frame(width: menuWidth)
             .background(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .fill(ClaudePalette.surface)
@@ -596,7 +648,7 @@ struct ClaudeReplicaRootView: View {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .stroke(ClaudePalette.separator, lineWidth: 0.5)
             )
-            .padding(.leading, tab == .projects ? 48 : 16)
+            .padding(.leading, leadingPadding)
             .padding(.bottom, 64)
             .transition(.scale(scale: 0.92, anchor: .bottomLeading).combined(with: .opacity))
         }
@@ -715,7 +767,7 @@ struct ClaudeReplicaRootView: View {
                     .shadow(color: .black.opacity(0.05 * progress), radius: 10, x: -4)
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
-                            dockQuickMenuOverlay(for: menuTab)
+                            dockQuickMenuOverlay(for: menuTab, viewportWidth: viewportWidth)
                         }
                     }
                     .overlay(alignment: .topTrailing) {

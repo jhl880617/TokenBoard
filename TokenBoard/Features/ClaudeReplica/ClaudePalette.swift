@@ -28,8 +28,9 @@ enum ClaudePalette {
 
     // 1:1 像素校准色值
     static let iconInk = adaptive(0x282725, 0xF0EFEB)
-    static let composeInk = adaptive(0x353531, 0xE3E2DD)
-    static let moreInk = adaptive(0x0E0E0E, 0xF4F4F1)
+    // 图标墨色只留一个：以前 composeInk/moreInk 各是一个近黑色，并排放着就看得出一深一浅。
+    static let composeInk = iconInk
+    static let moreInk = iconInk
     static let discDark = Color(red: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x22 / 255.0)         // #242422
     static let heroDark = adaptive(0x1D1D1B, 0xF2F1ED)
     static let composerBorder = adaptive(0xE3E1DA, 0x45433D)
@@ -141,6 +142,7 @@ enum ClaudeGlyph: String {
     case filter = "Filter"
 
     case down = "Down"
+    case steer = "Steer"
     case up = "Up"
     case back = "Back"
     case folder = "Folder"
@@ -150,6 +152,34 @@ enum ClaudeGlyph: String {
     case globe = "Globe"
     case forward = "Forward"
     case trash = "Trash"
+    case file = "File"
+    case terminal = "Terminal"
+    case clipboard = "Clipboard"
+    case history = "History"
+    case warning = "Warning"
+    case rename = "Rename"
+    case shapes = "Shapes"
+    case archive = "Archive"
+    case user = "User"
+    case users = "Users"
+    case note = "Note"
+    case share = "Share"
+    case slides = "Slides"
+    case palette = "Palette"
+
+    /// 全 App 统一图标尺寸：一处定义，避免各页 11/12/13/15/16/16.5/17/18/19/20 乱飞。
+    enum Size {
+        /// 行内小图标（tool 卡片角标、胶囊里的小点）
+        static let inline: CGFloat = 13
+        /// 文本旁图标（按钮文字、菜单前缀）
+        static let text: CGFloat = 15
+        /// 控件图标（顶栏按钮、圆形按钮）
+        static let control: CGFloat = 17
+        /// 强调图标（空态卡、大按钮）
+        static let emphasis: CGFloat = 20
+        /// 大图标（空态、tab、悬浮按钮）
+        static let hero: CGFloat = 25
+    }
 
     func sized(_ size: CGFloat) -> some View {
         image.resizable().scaledToFit().frame(width: size, height: size)
@@ -194,9 +224,16 @@ extension View {
     }
 }
 
-/// 统一的右上角连体液态玻璃双按钮胶囊（100 × 44 pt，对齐对话页基准尺寸）。
-struct ClaudeJoinedCapsule<Leading: View, Trailing: View>: View {
+/// 统一的右上角连体液态玻璃按钮胶囊（双按钮 100 × 44 pt，对齐对话页基准尺寸；三按钮时每格 44 pt）。
+struct ClaudeJoinedCapsule<Leading: View, Middle: View, Trailing: View>: View {
     @ViewBuilder let leading: () -> Leading
+    @ViewBuilder fileprivate let middle: () -> Middle
+
+    init(leading: @escaping () -> Leading, middle: @escaping () -> Middle, trailing: @escaping () -> Trailing) {
+        self.leading = leading
+        self.middle = middle
+        self.trailing = trailing
+    }
     @ViewBuilder let trailing: () -> Trailing
 
     var body: some View {
@@ -204,12 +241,25 @@ struct ClaudeJoinedCapsule<Leading: View, Trailing: View>: View {
             leading()
                 .frame(width: 46, height: 44)
                 .contentShape(Rectangle())
+            if Middle.self != EmptyView.self {
+                middle()
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
             trailing()
                 .frame(width: 46, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .claudeJoinedCapsule()
+    }
+}
+
+extension ClaudeJoinedCapsule where Middle == EmptyView {
+    init(leading: @escaping () -> Leading, trailing: @escaping () -> Trailing) {
+        self.leading = leading
+        self.middle = { EmptyView() }
+        self.trailing = trailing
     }
 }
 
@@ -484,8 +534,7 @@ struct ClaudeSearchBar: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 44)
-            .background(ClaudePalette.searchField, in: Capsule())
-            .overlay { Capsule().strokeBorder(ClaudePalette.searchFieldBorder, lineWidth: 0.5) }
+            .glassEffect(.regular.interactive(), in: .capsule)
 
             if let onDismiss {
                 ClaudeCircleIconButton(accessibilityLabel: closeAccessibilityLabel) {
@@ -546,8 +595,7 @@ struct ClaudeSelectionRow<Accessory: View>: View {
                 accessory()
                 Spacer(minLength: 8)
                 if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 16, weight: .semibold))
+                    ClaudeGlyph.check.sized(13)
                         .foregroundStyle(Color(red: 0.20, green: 0.43, blue: 0.78))
                 }
             }
@@ -574,7 +622,7 @@ struct ClaudeToolbarSaveButton: View {
                     ProgressView()
                         .tint(ClaudePalette.canvas)
                 } else {
-                    ClaudeGlyph.check.sized(18)
+                    ClaudeGlyph.check.sized(17)
                         .foregroundStyle(active ? ClaudePalette.canvas : ClaudePalette.disabledSaveCheck)
                 }
             }
@@ -685,7 +733,7 @@ struct ClaudeProfileAvatar: View {
 }
 
 struct ClaudePlusIcon: View {
-    var color: Color = ClaudePalette.discDark
+    var color: Color = ClaudePalette.iconInk
     var size: CGFloat = 14
 
     var body: some View {
@@ -813,11 +861,11 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         switch leading {
         case .menu(let action):
             ClaudeCircleIconButton(accessibilityLabel: "打开侧栏", action: action) {
-                ClaudeGlyph.menu.sized(18.5).foregroundStyle(ClaudePalette.iconInk)
+                ClaudeGlyph.menu.sized(17).foregroundStyle(ClaudePalette.iconInk)
             }
         case .back(let action):
             ClaudeCircleIconButton(accessibilityLabel: "返回", action: action) {
-                ClaudeGlyph.back.sized(25).foregroundStyle(ClaudePalette.iconInk)
+                ClaudeGlyph.back.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
             }
         }
     }
@@ -866,7 +914,6 @@ enum ClaudeFeaturePreference {
     static let webSearchKey = "claudeFeatureWebSearch"
     static let autoScrollKey = "claudeFeatureAutoScroll"
     static let codeAutoHealthKey = "claudeFeatureCodeAutoHealth"
-    static let codeVerbosePathKey = "claudeFeatureCodeVerbosePath"
     static let toolAccessModeKey = "claudeFeatureToolAccessMode"
     static let codeDeviceNameKey = "claudeConnectorCodeDeviceName"
     static let codeEndpointKey = "claudeConnectorCodeEndpoint"
@@ -905,11 +952,10 @@ struct ClaudeSafariView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
-/// 发送按钮左侧上下文占用指示器（根据可用宽度在完整、中简与百分比间自适应，点击弹出详细用量）。
+/// 发送按钮左侧上下文占用指示器（根据可用宽度在完整、中简与百分比间自适应）。
 struct ClaudeContextUsageLabel: View {
     let tokens: Int?
     let window: Int?
-    @State private var showDetail = false
 
     private var validTokens: Int? {
         guard let tokens, tokens > 0 else { return nil }
@@ -940,42 +986,31 @@ struct ClaudeContextUsageLabel: View {
 
     var body: some View {
         if let tokens = validTokens {
-            Button {
-                ClaudeHaptics.impact()
-                showDetail = true
-            } label: {
-                let tokenText = UsageFormat.tokens(tokens)
-                Group {
-                    if let window = validWindow, let percentText {
-                        let windowText = UsageFormat.tokens(window)
-                        ViewThatFits(in: .horizontal) {
-                            Text("\(tokenText)/\(windowText) (\(percentText))")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Text("\(tokenText) · \(percentText)")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Text(percentText)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    } else {
-                        Text(tokenText)
+            let tokenText = UsageFormat.tokens(tokens)
+            Group {
+                if let window = validWindow, let percentText {
+                    let windowText = UsageFormat.tokens(window)
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(tokenText)/\(windowText) (\(percentText))")
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text("\(tokenText) · \(percentText)")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(percentText)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
+                } else {
+                    Text(tokenText)
+                        .lineLimit(1)
                 }
-                .font(BoardFont.mono(11.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .font(BoardFont.mono(11.5, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.vertical, 6)
             .accessibilityLabel(accessibilityText(tokens: tokens))
-            .popover(isPresented: $showDetail, arrowEdge: .bottom) {
-                popoverBody(tokens: tokens)
-                    .presentationCompactAdaptation(.popover)
-            }
         }
     }
 
@@ -984,26 +1019,5 @@ struct ClaudeContextUsageLabel: View {
             return "上下文已用 \(UsageFormat.tokens(tokens))，上限 \(UsageFormat.tokens(window))，占比 \(percentText)"
         }
         return "上下文已用 \(UsageFormat.tokens(tokens))"
-    }
-
-    private func popoverBody(tokens: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("上下文窗口占用")
-                .font(BoardFont.sans(13, weight: .semibold))
-                .foregroundStyle(ClaudePalette.ink)
-            HStack(spacing: 12) {
-                Text("已用 \(tokens.formatted()) tokens")
-                    .font(BoardFont.mono(12))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                if let window = validWindow, let percentText {
-                    Text("\(UsageFormat.tokens(window)) 上限 · \(percentText)")
-                        .font(BoardFont.mono(12, weight: .medium))
-                        .foregroundStyle(tint)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(ClaudePalette.surface)
     }
 }

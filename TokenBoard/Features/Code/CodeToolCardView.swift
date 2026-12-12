@@ -154,10 +154,9 @@ struct CodeToolCardView: View {
         } label: {
             HStack(spacing: 4) {
                 if copied {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11.5, weight: .medium))
+                    ClaudeGlyph.check.sized(11)
                 } else {
-                    ClaudeGlyph.copy.sized(11.5)
+                    ClaudeGlyph.copy.sized(11)
                 }
                 Text(copied ? "已复制" : label)
                     .font(BoardFont.sans(11.5, weight: .medium))
@@ -175,25 +174,23 @@ struct CodeToolCardView: View {
         if tool.status == "running" {
             ProgressView().controlSize(.mini)
         } else if tool.isError || tool.status == "error" {
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 14))
+            ClaudeGlyph.warning.sized(ClaudeGlyph.Size.text)
                 .foregroundStyle(ClaudePalette.destructive)
         } else {
-            Image(systemName: toolSymbol)
-                .font(.system(size: 13.5, weight: .medium))
+            toolGlyph.sized(ClaudeGlyph.Size.text)
                 .foregroundStyle(accentTint)
         }
     }
 
-    private var toolSymbol: String {
+    private var toolGlyph: ClaudeGlyph {
         switch tool.kind {
-        case "read": "doc.text"
-        case "edit": "pencil.line"
-        case "write": "doc.badge.plus"
-        case "bash": "terminal"
-        case "search": "magnifyingglass"
-        case "mcp": "puzzlepiece.extension"
-        default: "wrench.and.screwdriver"
+        case "read": .file
+        case "edit": .rename
+        case "write": .compose
+        case "bash": .terminal
+        case "search": .search
+        case "mcp": .shapes
+        default: .code
         }
     }
 

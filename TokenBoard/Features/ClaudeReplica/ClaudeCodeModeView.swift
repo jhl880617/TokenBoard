@@ -13,11 +13,9 @@ struct ClaudeCodeModeView: View {
     var onDismissLANNotice: () -> Void = {}
 
     @AppStorage(ClaudeFeaturePreference.codeDeviceNameKey) private var codeDeviceName = "Mac mini"
-    @AppStorage(ClaudeFeaturePreference.codeVerbosePathKey) private var showVerbosePaths = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var showGatewayDetails = false
     @State private var searchQuery = ""
     @Namespace private var searchTransition
     @State private var pendingSearchSession: CodeSessionSummary?
@@ -99,15 +97,26 @@ struct ClaudeCodeModeView: View {
         codeStore.sessions.filter { matches($0, project: projectFilter) }
     }
 
+    private func effectiveListStatus(_ session: CodeSessionSummary) -> String {
+        session.listStatus ?? (session.awaitingApproval ? "approval" : session.running ? "working" : "ready")
+    }
+
+    private func isActiveAttention(_ session: CodeSessionSummary) -> Bool {
+        ["working", "preparing", "approval", "input", "request"].contains(effectiveListStatus(session))
+    }
+
     private var sessionGroups: [SessionGroup] {
         let now = Date()
         var pinned: [CodeSessionSummary] = []
+        var active: [CodeSessionSummary] = []
         var main: [CodeSessionSummary] = []
         var snoozed: [CodeSessionSummary] = []
         var settled: [CodeSessionSummary] = []
         for session in filteredSessions {
             if session.pinnedAt != nil {
                 pinned.append(session)
+            } else if isActiveAttention(session) {
+                active.append(session)
             } else if let until = isoDate(session.snoozedUntil), until > now {
                 snoozed.append(session)
             } else if session.settled == true {
@@ -122,11 +131,21 @@ struct ClaudeCodeModeView: View {
         func bySnooze(_ items: [CodeSessionSummary]) -> [CodeSessionSummary] {
             items.sorted { ($0.snoozedUntil ?? "") < ($1.snoozedUntil ?? "") }
         }
-        // 与 T3 一致：置顶常驻，稍后提醒与已结算默认收起；其余会话不再按项目分组。
+        // 与 T3 一致：置顶常驻，紧接着高亮置顶「进行中」，稍后提醒与已结算默认收起。
         var groups: [SessionGroup] = []
         if !pinned.isEmpty {
-            let ordered = pinned.sorted { ($0.pinOrderKey ?? "~", $0.updatedAt) < ($1.pinOrderKey ?? "~", $1.updatedAt) }
+            let ordered = pinned.sorted { lhs, rhs in
+                switch (lhs.pinOrderKey, rhs.pinOrderKey) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return lhs.updatedAt > rhs.updatedAt
+                }
+            }
             groups.append(SessionGroup(id: "pinned", title: "置顶", sessions: ordered))
+        }
+        if !active.isEmpty {
+            groups.append(SessionGroup(id: "active", title: "进行中", sessions: byUpdated(active)))
         }
         if !main.isEmpty {
             groups.append(SessionGroup(id: "main", title: "", sessions: byUpdated(main)))
@@ -232,14 +251,8 @@ struct ClaudeCodeModeView: View {
         return codeDeviceName.isEmpty ? "Mac mini" : codeDeviceName
     }
 
-    private var hostDotColor: Color {
-        if codeStore.hostStatus?.ok == true {
-            return ClaudePalette.statusGreen
-        }
-        if codeStore.isRefreshing {
-            return ClaudePalette.claudeCoral
-        }
-        return codeStore.isConfigured ? ClaudePalette.destructive : ClaudePalette.placeholderInk
+    private var canRetryConnection: Bool {
+        codeStore.isConfigured && !codeStore.linkPhase.isConnected && !codeStore.isRefreshing
     }
 
     var body: some View {
@@ -309,10 +322,17 @@ struct ClaudeCodeModeView: View {
         }
         .task {
             await codeStore.refreshAllIfAuto()
+            codeStore.refreshWorkingTreeStats(for: codeStore.sessions)
             #if DEBUG
             if CommandLine.arguments.contains("--debug-scheduled") { showsScheduledTasks = true }
             if CommandLine.arguments.contains("--debug-archived") { showsArchived = true }
             #endif
+        }
+        .onChange(of: codeStore.sessions.count) { _, _ in
+            codeStore.refreshWorkingTreeStats(for: codeStore.sessions)
+        }
+        .onChange(of: codeStore.linkPhase) { _, phase in
+            if phase.isConnected { codeStore.refreshWorkingTreeStats(for: codeStore.sessions) }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             header
@@ -409,7 +429,7 @@ struct ClaudeCodeModeView: View {
                             Circle()
                                 .fill(ClaudePalette.composerPlusFill)
                                 .frame(width: 64, height: 64)
-                            ClaudeGlyph.code.sized(28)
+                            ClaudeGlyph.code.sized(25)
                                 .foregroundStyle(BoardTheme.accent)
                         }
                         .accessibilityHidden(true)
@@ -488,7 +508,7 @@ struct ClaudeCodeModeView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(title: "Code", leading: .menu(onOpenSidebar)) {
-                ClaudeCircleIconButton(accessibilityLabel: "打开设置与连接器") {
+                ClaudeCircleIconButton(accessibilityLabel: "打开设置与连接") {
                     ClaudeHaptics.impact()
                     openConnectors()
                 } label: {
@@ -531,8 +551,7 @@ struct ClaudeCodeModeView: View {
             }
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 13, weight: .medium))
+                ClaudeGlyph.terminal.sized(13)
                 Text("tbcode link")
                     .font(.system(size: 14, weight: .medium, design: .monospaced))
                 Spacer(minLength: 0)
@@ -554,16 +573,82 @@ struct ClaudeCodeModeView: View {
 
     private var header: some View {
         ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar)) {
-            ClaudeCircleIconButton(accessibilityLabel: "搜索编程会话") {
-                ClaudeHaptics.impact()
-                isSearching = true
-            } label: {
-                ClaudeGlyph.search.sized(17)
-                    .foregroundStyle(ClaudePalette.iconInk)
+            ClaudeJoinedCapsule {
+                Button {
+                    ClaudeHaptics.impact()
+                    isSearching = true
+                } label: {
+                    ClaudeGlyph.search.sized(17)
+                        .foregroundStyle(ClaudePalette.iconInk)
+                        .offset(x: 1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .claudeZoomSearchSource(
+                    id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
+                )
+                .accessibilityLabel("搜索编程会话")
+            } trailing: {
+                Menu {
+                    headerMenuItems
+                } label: {
+                    ClaudeGlyph.more.image
+                        .foregroundStyle(ClaudePalette.moreInk)
+                        .offset(x: 2.0 / 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .menuOrder(.fixed)
+                .tint(ClaudePalette.ink)
+                .accessibilityLabel("会话管理")
             }
-            .claudeZoomSearchSource(
-                id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
-            )
+        }
+    }
+
+    @ViewBuilder
+    private var headerMenuItems: some View {
+        Button {
+            ClaudeHaptics.impact()
+            showsArchived = true
+        } label: {
+            Label("已归档 \(codeStore.archivedSessions.count)", image: "ClaudeIconArchive")
+        }
+        Button {
+            ClaudeHaptics.impact()
+            showsScheduledTasks = true
+        } label: {
+            Label("定时任务", image: "ClaudeIconHistory")
+        }
+        Button {
+            ClaudeHaptics.impact()
+            showsProjects = true
+        } label: {
+            Label("管理项目", image: "ClaudeIconFolder")
+        }
+        Divider()
+        Button {
+            ClaudeHaptics.impact()
+            showsQRScanner = true
+        } label: {
+            Label("扫码配对 T3", image: "CodeMenuQR")
+        }
+        Button {
+            ClaudeHaptics.impact()
+            showsPairing = true
+        } label: {
+            Label("输入配对码", image: "ClaudeIconLink")
+        }
+        Button {
+            ClaudeHaptics.impact()
+            Task { await codeStore.refreshAll() }
+        } label: {
+            Label("刷新主机与会话", image: "ClaudeIconRegenerate")
+        }
+        Button {
+            ClaudeHaptics.impact()
+            openConnectors()
+        } label: {
+            Label("网络与配对设置", image: "ClaudeIconSliders")
         }
     }
 
@@ -575,171 +660,53 @@ struct ClaudeCodeModeView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 10)
 
-        Button {
-            ClaudeHaptics.impact()
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                showGatewayDetails.toggle()
-            }
-        } label: {
-            HStack(spacing: 12) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundStyle(ClaudePalette.mutedInk)
-                        .frame(width: 24, height: 24)
-                    Circle()
-                        .fill(hostDotColor)
-                        .frame(width: 7.5, height: 7.5)
-                        .offset(x: 2, y: 1)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(deviceDisplayName)
-                        .font(BoardFont.sans(17))
-                        .foregroundStyle(ClaudePalette.ink)
-                    if let status = codeStore.hostStatus {
-                        let readyCount = status.engines.filter(\.ready).count
-                        Text(readyCount > 0 ? "\(readyCount) 个引擎就绪 · 点击展开" : "主机在线 · 点击展开")
-                            .font(BoardFont.sans(12))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .lineLimit(1)
-                    } else if codeStore.isRefreshing {
-                        Text("正在检测主机与链路…")
-                            .font(BoardFont.sans(12))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .lineLimit(1)
-                    } else {
-                        Text(codeStore.isConfigured ? "离线 · 点击排查" : "未连接 T3 · 点击配置")
-                            .font(BoardFont.sans(12))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 6) {
-                    if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
-                        statusPill("\(pending) 待审批", tint: ClaudePalette.claudeCoral)
-                    } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
-                        statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)
-                    }
-                }
-            }
-            .padding(.horizontal, 24)
-            .frame(minHeight: 54)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-
-        if showGatewayDetails {
-            deviceDetailCard
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-        }
-    }
-
-    private var deviceDetailCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let error = codeStore.statusError, !error.isEmpty {
-                Text(error)
-                    .font(BoardFont.sans(12.5))
-                    .foregroundStyle(ClaudePalette.destructive)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                ClaudeDivider(leading: 16, trailing: 16)
+        let row = HStack(spacing: 12) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(ClaudePalette.mutedInk)
+                    .frame(width: 24, height: 24)
+                CodeLinkDot(phase: codeStore.linkPhase)
+                    .offset(x: 2, y: 1)
             }
 
-            if let status = codeStore.hostStatus {
-                let engines = status.engines.filter(\.installed)
-                ForEach(Array(engines.enumerated()), id: \.element.id) { index, engine in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(engine.ready ? ClaudePalette.statusGreen : (engine.installed ? ClaudePalette.claudeCoral : ClaudePalette.placeholderInk))
-                            .frame(width: 7, height: 7)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(engine.label)
-                                    .font(BoardFont.sans(14.5, weight: .medium))
-                                    .foregroundStyle(ClaudePalette.ink)
-                                if let version = engine.version, !version.isEmpty {
-                                    Text("v\(version)")
-                                        .font(BoardFont.mono(11.5))
-                                        .foregroundStyle(ClaudePalette.secondaryInk)
-                                }
-                            }
-                            Text(engine.note)
-                                .font(BoardFont.sans(12))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .lineLimit(2)
-                        }
-                        Spacer(minLength: 6)
-                        Text(engine.ready ? "正常" : "未就绪")
-                            .font(BoardFont.sans(11.5, weight: .medium))
-                            .foregroundStyle(engine.ready ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule().fill(engine.ready ? ClaudePalette.statusGreen.opacity(0.12) : ClaudePalette.composerPlusFill)
-                            )
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-
-                    if index + 1 < engines.count || showVerbosePaths {
-                        ClaudeDivider(leading: 16, trailing: 16)
-                    }
-                }
-
-                if showVerbosePaths {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !T3Settings.baseURLText.isEmpty {
-                            routeInfoRow(label: "T3 地址", value: T3Settings.baseURLText)
-                        }
-                        if let lanIp = status.lanIp, !lanIp.isEmpty {
-                            routeInfoRow(label: "局域网", value: "http://\(lanIp):3773")
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                    ClaudeDivider(leading: 16, trailing: 16)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(deviceDisplayName)
+                    .font(BoardFont.sans(17))
+                    .foregroundStyle(ClaudePalette.ink)
+                CodeLinkStatusText(
+                    phase: codeStore.linkPhase,
+                    hostStatus: codeStore.hostStatus,
+                    isConfigured: codeStore.isConfigured,
+                    hasCachedSessions: !codeStore.sessions.isEmpty
+                )
             }
 
-            HStack(spacing: 0) {
-                Button {
-                    ClaudeHaptics.impact()
-                    Task { await codeStore.refreshAll() }
-                } label: {
-                    Label(codeStore.isRefreshing ? "刷新中…" : "刷新状态", systemImage: "arrow.clockwise")
-                        .font(BoardFont.sans(14, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(codeStore.isRefreshing)
+            Spacer(minLength: 8)
 
-                Rectangle()
-                    .fill(ClaudePalette.separator)
-                    .frame(width: 0.5, height: 22)
-
-                Button {
-                    ClaudeHaptics.impact()
-                    openConnectors()
-                } label: {
-                    Label("连接与配对", systemImage: "link")
-                        .font(BoardFont.sans(14, weight: .medium))
-                        .foregroundStyle(BoardTheme.accent)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
+                    statusPill("\(pending) 待审批", tint: ClaudePalette.claudeCoral)
+                } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
+                    statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)
                 }
-                .buttonStyle(.plain)
             }
         }
-        .claudeCard()
+        .padding(.horizontal, 24)
+        .frame(minHeight: 54)
+        .contentShape(Rectangle())
+
+        if canRetryConnection {
+            Button {
+                ClaudeHaptics.impact()
+                openConnectors()
+            } label: {
+                row
+            }
+            .buttonStyle(.plain)
+        } else {
+            row
+        }
     }
 
     @ViewBuilder
@@ -762,7 +729,7 @@ struct ClaudeCodeModeView: View {
                     ClaudeHaptics.impact()
                     showsProjects = true
                 } label: {
-                    Label("管理项目", systemImage: "folder")
+                    Label("管理项目", image: "ClaudeIconFolder")
                 }
             }
         }
@@ -827,44 +794,6 @@ struct ClaudeCodeModeView: View {
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.placeholderInk)
             }
-            Menu {
-                Button("已归档 \(codeStore.sessions.filter { $0.archived == true }.count)", systemImage: "archivebox") {
-                    ClaudeHaptics.impact()
-                    showsArchived = true
-                }
-                Button("定时任务", systemImage: "clock.arrow.circlepath") {
-                    ClaudeHaptics.impact()
-                    showsScheduledTasks = true
-                }
-                Button("管理项目", systemImage: "folder") {
-                    ClaudeHaptics.impact()
-                    showsProjects = true
-                }
-                Divider()
-                Button("扫码配对 T3", systemImage: "qrcode.viewfinder") {
-                    ClaudeHaptics.impact()
-                    showsQRScanner = true
-                }
-                Button("输入配对码", systemImage: "number") {
-                    ClaudeHaptics.impact()
-                    showsPairing = true
-                }
-                Button("刷新主机与会话", systemImage: "arrow.clockwise") {
-                    ClaudeHaptics.impact()
-                    Task { await codeStore.refreshAll() }
-                }
-                Button("网络与配对设置", systemImage: "network") {
-                    ClaudeHaptics.impact()
-                    openConnectors()
-                }
-            } label: {
-                ClaudeGlyph.more.sized(15)
-                    .foregroundStyle(ClaudePalette.placeholderInk)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .menuOrder(.fixed)
-            .accessibilityLabel("会话管理")
         }
         .padding(.horizontal, 24)
         .padding(.top, 24)
@@ -875,7 +804,7 @@ struct ClaudeCodeModeView: View {
                 .padding(.horizontal, 20)
         } else if filteredSessions.isEmpty {
             emptyStateCard.padding(.horizontal, 20)
-        } else if projectFilter == nil {
+        } else {
             ForEach(sessionGroups) { group in
                 if group.id == "main" {
                     sessionList(group.sessions)
@@ -886,8 +815,6 @@ struct ClaudeCodeModeView: View {
                     }
                 }
             }
-        } else {
-            sessionList(filteredSessions)
         }
     }
 
@@ -950,7 +877,7 @@ struct ClaudeCodeModeView: View {
     }
 
     private func sessionRow(_ session: CodeSessionSummary) -> some View {
-        let items = codeStore.cachedPreview(for: session.id)
+        let previewColorScheme = colorScheme
         return ClaudeContextMenuHost(
             content: Button {
                 ClaudeHaptics.impact()
@@ -961,8 +888,11 @@ struct ClaudeCodeModeView: View {
             .buttonStyle(.plain),
             background: ClaudePalette.canvas,
             preview: {
-                let controller = UIHostingController(rootView: CodeConversationPreview(session: session, items: items))
+                let root = CodeConversationPreview(store: codeStore, session: session)
+                    .environment(\.colorScheme, previewColorScheme)
+                let controller = UIHostingController(rootView: root)
                 controller.view.backgroundColor = .clear
+                controller.overrideUserInterfaceStyle = previewColorScheme == .dark ? .dark : .light
                 controller.preferredContentSize = CGSize(width: 340, height: 432)
                 return controller
             },
@@ -996,19 +926,29 @@ struct ClaudeCodeModeView: View {
         return session.projectName.isEmpty ? "未归属项目" : session.projectName
     }
 
-    /// 分组标题前的状态点，取组内最高优先级状态（红失败/限额、黄待处理、绿未读、蓝运行中）。
+    /// 分组标题前的状态点，取组内最高优先级状态（红失败/限额、主色运行中、珊瑚待处理、绿未读）。
     private func groupDotColor(_ group: SessionGroup) -> Color? {
-        let statuses = group.sessions.map { $0.listStatus ?? "ready" }
+        let statuses = group.sessions.map(effectiveListStatus)
         if statuses.contains(where: { $0 == "failed" || $0 == "limited" }) { return ClaudePalette.destructive }
         if statuses.contains(where: { ["approval", "input", "request"].contains($0) }) { return ClaudePalette.claudeCoral }
-        if group.sessions.contains(where: { $0.unread == true }) { return ClaudePalette.statusGreen }
         if statuses.contains(where: { ["working", "preparing"].contains($0) }) { return BoardTheme.accent }
+        if group.sessions.contains(where: { $0.unread == true }) { return ClaudePalette.statusGreen }
         return nil
     }
 
     private func sessionRowLabel(_ session: CodeSessionSummary) -> some View {
-        HStack(spacing: 12) {
-            CodeHarnessIcon(engine: session.engine)
+        let status = effectiveListStatus(session)
+        let isRunningRow = status == "working" || status == "preparing"
+        let isAttentionRow = ["approval", "input", "request"].contains(status)
+        let highlightRow = isRunningRow || isAttentionRow
+        let rowTint = isAttentionRow ? ClaudePalette.claudeCoral : BoardTheme.accent
+        let draftPreview = codeStore.draftPreview(for: session.id)
+        let treeStats = codeStore.workingTreeStats[session.cwd]
+        let addedLines = treeStats?.added ?? session.gitAdded
+        let removedLines = treeStats?.removed ?? session.gitRemoved
+
+        return HStack(spacing: 12) {
+            CodeHarnessIcon(engine: session.engine, driver: session.engineDriver)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -1027,6 +967,12 @@ struct ClaudeCodeModeView: View {
                     if let error = rowSubtitleError(session) {
                         Text(error)
                             .lineLimit(1)
+                    } else if let draftPreview {
+                        Text("[草稿]")
+                            .font(BoardFont.sans(12, weight: .semibold))
+                            .foregroundStyle(BoardTheme.accent)
+                        Text(draftPreview)
+                            .lineLimit(1)
                     } else {
                         CodeProjectIconView(
                             project: projectFor(session),
@@ -1041,8 +987,8 @@ struct ClaudeCodeModeView: View {
                             Text(branch)
                                 .lineLimit(1)
                         }
-                        if session.gitAdded > 0 { Text("+\(session.gitAdded)").foregroundStyle(ClaudePalette.statusGreen) }
-                        if session.gitRemoved > 0 { Text("−\(session.gitRemoved)").foregroundStyle(ClaudePalette.destructive) }
+                        if addedLines > 0 { Text("+\(addedLines)").foregroundStyle(ClaudePalette.statusGreen) }
+                        if removedLines > 0 { Text("−\(removedLines)").foregroundStyle(ClaudePalette.destructive) }
                     }
                 }
                 .font(BoardFont.sans(12))
@@ -1051,14 +997,16 @@ struct ClaudeCodeModeView: View {
             Spacer(minLength: 4)
             HStack(spacing: 6) {
                 if session.pinnedAt != nil {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 11, weight: .medium))
+                    ClaudeGlyph.pinFilled.sized(11)
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .accessibilityLabel("已置顶")
                 }
                 if session.snoozedUntil != nil {
-                    Image(systemName: "clock")
-                        .font(.system(size: 12, weight: .medium))
+                    Image("ClaudeIconHistory")
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 12, height: 12)
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .accessibilityLabel("已设提醒")
                 }
@@ -1066,14 +1014,26 @@ struct ClaudeCodeModeView: View {
             }
         }
         .padding(.horizontal, 9)
-        .frame(minHeight: 55)
+        .padding(.vertical, highlightRow ? 6 : 0)
+        .frame(minHeight: highlightRow ? 60 : 55)
+        .background {
+            if highlightRow {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(rowTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(rowTint.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
+                    }
+            }
+        }
+        .padding(.vertical, highlightRow ? 2 : 0)
         .contentShape(Rectangle())
     }
 
     /// 行尾状态，文案与优先级照 T3 的 resolveThreadListStatus。
     @ViewBuilder
     private func statusTrailing(_ session: CodeSessionSummary) -> some View {
-        switch session.listStatus ?? (session.awaitingApproval ? "approval" : session.running ? "working" : "ready") {
+        switch effectiveListStatus(session) {
         case "approval":
             statusPill("待审批", tint: ClaudePalette.claudeCoral)
         case "input":
@@ -1081,17 +1041,33 @@ struct ClaudeCodeModeView: View {
         case "request":
             statusPill("待确认", tint: ClaudePalette.claudeCoral)
         case "preparing":
-            Text("准备中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+            HStack(spacing: 5) {
+                CodePulsingDot(color: BoardTheme.accent)
+                Text("准备中")
+                    .font(BoardFont.sans(11.5, weight: .semibold))
+            }
+            .foregroundStyle(BoardTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+            .accessibilityLabel("正在准备")
         case "working":
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini).accessibilityLabel("运行中")
+            HStack(spacing: 5) {
+                CodePulsingDot(color: BoardTheme.accent)
                 if let date = isoDate(session.activityStartedAt) {
                     Text(date, style: .timer)
-                        .font(BoardFont.mono(11))
+                        .font(BoardFont.mono(11.5, weight: .semibold))
                         .monospacedDigit()
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+                } else {
+                    Text("运行中")
+                        .font(BoardFont.sans(11.5, weight: .semibold))
                 }
             }
+            .foregroundStyle(BoardTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+            .accessibilityLabel("运行中")
         case "waiting":
             Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
         case "failed":
@@ -1117,9 +1093,7 @@ struct ClaudeCodeModeView: View {
 
     private func isoDate(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+        return ClaudeDateParser.parse(raw)
     }
 
     private func sessionMenu(_ session: CodeSessionSummary) -> UIMenu {
@@ -1137,12 +1111,12 @@ struct ClaudeCodeModeView: View {
                 renameTitle = sessionTitle(session)
                 sessionToRename = session
             },
-            UIAction(title: pinned ? "取消置顶" : "置顶", image: UIImage(systemName: pinned ? "pin.slash" : "pin")) { _ in
+            UIAction(title: pinned ? "取消置顶" : "置顶", image: ClaudeGlyph.menuImage(pinned ? "PinSlash" : "Pin")) { _ in
                 performSessionAction {
                     try await codeStore.organizeSession(id: session.id, action: pinned ? "unpin" : "pin")
                 }
             },
-            UIMenu(title: "稍后提醒", image: UIImage(systemName: "clock"), children: [
+            UIMenu(title: "稍后提醒", image: ClaudeGlyph.menuImage("History"), children: [
                 UIAction(title: "1 小时后") { _ in snooze(session, until: Date().addingTimeInterval(3600)) },
                 UIAction(title: "今晚 20:00") { _ in snooze(session, until: snoozeDate(dayOffset: 0, hour: 20)) },
                 UIAction(title: "明天上午 9:00") { _ in snooze(session, until: snoozeDate(dayOffset: 1, hour: 9)) },
@@ -1153,10 +1127,10 @@ struct ClaudeCodeModeView: View {
                     }
                 }
             ] : [])),
-            UIAction(title: "标为未读", image: UIImage(systemName: "envelope.badge")) { _ in
+            UIAction(title: "标为未读", image: ClaudeGlyph.menuImage("Notifications")) { _ in
                 performSessionAction { try await codeStore.organizeSession(id: session.id, action: "mark_unread") }
             },
-            UIAction(title: settled ? "取消结算" : "结算", image: UIImage(systemName: "checkmark.circle")) { _ in
+            UIAction(title: settled ? "取消结算" : "结算", image: ClaudeGlyph.menuImage(settled ? "Circle" : "SelectedCircle")) { _ in
                 performSessionAction {
                     try await codeStore.organizeSession(id: session.id, action: settled ? "unsettle" : "settle")
                 }
@@ -1224,7 +1198,7 @@ struct ClaudeCodeModeView: View {
                 ClaudeHaptics.impact()
                 openConnectors()
             } label: {
-                Text("前往连接器配对")
+                Text("前往连接配对")
                     .font(BoardFont.sans(14.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
@@ -1295,20 +1269,6 @@ struct ClaudeCodeModeView: View {
             .background(Capsule().fill(tint.opacity(0.14)))
     }
 
-    private func routeInfoRow(label: String, value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(BoardFont.sans(12, weight: .medium))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-                .frame(width: 56, alignment: .leading)
-            Text(value)
-                .font(BoardFont.mono(11.5))
-                .foregroundStyle(ClaudePalette.ink)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-    }
-
     private func relativeTimeString(from raw: String) -> String {
         guard let date = ClaudeDateParser.parse(raw) else { return "" }
         let interval = max(0, Date().timeIntervalSince(date))
@@ -1317,48 +1277,87 @@ struct ClaudeCodeModeView: View {
         if interval < 86400 { return "\(Int(interval / 3600)) 小时前" }
         let days = Int(interval / 86400)
         if days < 7 { return "\(days) 天前" }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M/d"
-        return formatter.string(from: date)
+        return ClaudeDateParser.formatMonthDay(date)
     }
 }
 
 
 struct CodeHarnessIcon: View {
     let engine: String
+    var driver: String? = nil
     var size: CGFloat = 19
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
-            switch CodeHarness(rawValue: engine) {
-            case .pi: Image("CodeHarnessPi").resizable().scaledToFit()
-            case .codex: Image("CodeHarnessCodex").resizable().scaledToFit()
-            case .antigravity: Image("CodeHarnessAntigravity").resizable().scaledToFit()
-            case .grok:
-                Image("BrandGrok").renderingMode(.template).resizable().scaledToFit()
-                    .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-            default: ClaudeGlyph.code.sized(16).foregroundStyle(ClaudePalette.mutedInk)
+            if let assetName = CodeHarnessIconAsset.assetName(engine: engine, driver: driver) {
+                Image(assetName)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(ClaudePalette.ink)
+            } else {
+                ClaudeGlyph.code.sized(15).foregroundStyle(ClaudePalette.mutedInk)
             }
         }
         .frame(width: size, height: size)
     }
 }
 
-private struct CodeConversationPreview: View {
-    let session: CodeSessionSummary
-    let items: [CodeTimelineItem]
+private struct CodePulsingDot: View {
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
 
     var body: some View {
-        let messages = items.filter { ($0.role == "user" || $0.role == "assistant") && !$0.text.isEmpty }.suffix(4)
+        ZStack {
+            Circle()
+                .fill(color.opacity(pulsing ? 0.16 : 0.42))
+                .frame(width: 12, height: 12)
+                .scaleEffect(pulsing ? 1.25 : 0.85)
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+        }
+        .frame(width: 12, height: 12)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct CodeConversationPreview: View {
+    let store: CodeStore
+    let session: CodeSessionSummary
+    @State private var loadedItems: [CodeTimelineItem]?
+
+    private var items: [CodeTimelineItem] {
+        loadedItems ?? store.cachedPreview(for: session.id)
+    }
+
+    var body: some View {
+        let messages = CodeTimelineItem.visiblePreviewMessages(in: items).suffix(4)
         ClaudeConversationPreview(title: session.title.isEmpty ? "未命名编程会话" : session.title) {
             if !messages.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(messages) { item in
                             if item.role == "user" {
-                                Text(BoardFont.mixedSans(item.text, size: 15))
+                                let previewText: String = {
+                                    guard item.isAutomationMessage else { return item.text }
+                                    let fallbackLine = item.text
+                                        .components(separatedBy: .newlines)
+                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .first { !$0.isEmpty } ?? ""
+                                    let title = item.automationTitle ?? fallbackLine
+                                    return title.isEmpty ? "自动化" : "自动化 · \(title)"
+                                }()
+                                Text(BoardFont.mixedSans(previewText, size: 15))
                                     .font(BoardFont.sans(15))
+                                    .foregroundStyle(ClaudePalette.ink)
                                     .padding(12)
                                     .background(ClaudePalette.warmSand, in: .rect(cornerRadius: 18))
                                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1373,7 +1372,8 @@ private struct CodeConversationPreview: View {
                 .scrollDisabled(true)
             } else if !session.preview.isEmpty {
                 ClaudeMarkdownView(text: session.preview)
-
+            } else if loadedItems == nil && store.isConfigured {
+                ClaudeListSkeleton(count: 3, rowHeight: 47)
             } else {
                 Text("暂无消息预览").font(BoardFont.sans(15)).foregroundStyle(ClaudePalette.secondaryInk)
             }
@@ -1381,6 +1381,10 @@ private struct CodeConversationPreview: View {
             Text(session.engineDisplayName)
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.placeholderInk)
+        }
+        .task(id: session.id) {
+            guard store.cachedPreview(for: session.id).isEmpty else { return }
+            loadedItems = await store.loadPreview(for: session.id)
         }
     }
 }

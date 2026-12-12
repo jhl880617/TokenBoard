@@ -99,25 +99,8 @@ struct BalanceSourcesSheet: View {
                 .padding(.bottom, 32)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("余额与订阅来源")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭") {
-                        dismiss()
-                    }
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        ClaudeHaptics.impact()
-                        showsEditor = true
-                    } label: {
-                        ClaudeGlyph.plus.sized(18)
-                            .foregroundStyle(ClaudePalette.iconInk)
-                    }
-                    .accessibilityLabel("新增来源")
-                }
+            .appTitledHeader("余额与订阅来源") {
+                AppHeaderCircleButton(glyph: .plus, label: "新增来源") { showsEditor = true }
             }
             .task { await loadSources() }
             .refreshable { await refreshEverything() }
@@ -296,7 +279,7 @@ struct BalanceSourcesSheet: View {
                 ClaudeHaptics.impact()
                 pendingDeletion = .local(source)
             } label: {
-                ClaudeGlyph.trash.sized(16)
+                ClaudeGlyph.trash.sized(15)
                     .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
                     .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
@@ -341,7 +324,7 @@ struct BalanceSourcesSheet: View {
                 ClaudeHaptics.impact()
                 pendingDeletion = .remote(item)
             } label: {
-                ClaudeGlyph.trash.sized(16)
+                ClaudeGlyph.trash.sized(15)
                     .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
                     .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
@@ -580,8 +563,7 @@ private struct BalanceSourceEditorSheet: View {
                                     ClaudeHaptics.impact()
                                     showsQRScanner = true
                                 } label: {
-                                    Image(systemName: "qrcode.viewfinder")
-                                        .font(.system(size: 18, weight: .medium))
+                                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 20, height: 20)
                                         .foregroundStyle(BoardTheme.accent)
                                         .frame(width: 46, height: 46)
                                         .background(ClaudePalette.surface, in: Circle())
@@ -634,18 +616,10 @@ private struct BalanceSourceEditorSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("添加余额与订阅")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "取消") { dismiss() }
+            .appTitledHeader("添加余额与订阅", leadingLabel: "取消") {
+                AppHeaderSaveButton(label: "保存来源", canSave: canSave, saving: isSaving) {
+                    Task { await save() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    ClaudeToolbarSaveButton(accessibilityLabel: "保存来源", canSave: canSave, saving: isSaving) {
-                        Task { await save() }
-                    }
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
             .fullScreenCover(isPresented: $showsQRScanner) {
                 GenericQRScannerSheet(

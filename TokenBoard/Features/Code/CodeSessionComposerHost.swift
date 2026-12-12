@@ -1,0 +1,586 @@
+import AVFoundation
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// 输入区独立成视图：草稿是本视图的 @State，每次按键只重算这里，
+/// 不再连带重算整条 transcript（上一版卡顿的主因）。
+struct CodeSessionComposerHost: View {
+    @Bindable var store: CodeStore
+    let sessionID: String
+    let session: CodeSessionSummary?
+    let currentModel: CodeModelOption?
+    let thinkingLabel: String
+    let isUpdatingConfig: Bool
+    @FocusState.Binding var isComposerFocused: Bool
+    let onOpenModelPicker: (Bool) -> Void
+    let onSubmitted: () -> Void
+
+    @State private var draft = ""
+    @State private var pendingAttachments: [CodeAttachmentUpload] = []
+    @State private var isSending = false
+    @State private var isImportingPhotos = false
+    @State private var showsCamera = false
+    @State private var showsPhotoPicker = false
+    @State private var showsFileImporter = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var attachmentError: String?
+    @State private var showsCameraPermissionAlert = false
+    @State private var queuedEditRun: CodeQueuedRun?
+    @State private var queuedEditDraft = ""
+    @State private var showsQueuedEditAlert = false
+
+    private static let attachmentLimit = 8 * 1024 * 1024
+    private static let attachmentCountLimit = 5
+
+    private var isRunning: Bool { session?.running == true }
+    private var readOnly: Bool { session?.readOnly == true }
+
+    private var canSubmit: Bool {
+        !readOnly && !store.isSessionLoading && !isSending && !isUpdatingConfig
+            && store.activeSession?.id == sessionID
+    }
+
+    private var slashSuggestions: [CodeSlashCommand] {
+        guard draft.hasPrefix("/") else { return [] }
+        let command = draft.dropFirst()
+        guard !command.contains(where: \.isWhitespace) else { return [] }
+        let query = command.lowercased()
+        let base = store.availableCommands
+        if query.isEmpty { return Array(base.prefix(8)) }
+        return Array(base.filter {
+            $0.name.lowercased().contains(query) || ($0.description?.lowercased().contains(query) ?? false)
+        }.prefix(8))
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let req = store.pendingApprovals.first(where: { $0.sessionId == sessionID }) {
+                let supportsTextReply = !readOnly
+                if let questions = req.questions, !questions.isEmpty {
+                    CodeQuestionCardView(
+                        request: req,
+                        isSubmitting: store.isSubmittingApproval,
+                        onSubmit: { answers in Task { await store.answerQuestions(req, answers: answers) } },
+                        onDismiss: { Task { await store.dismissQuestion(req) } }
+                    )
+                    .id(req.id)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    CodeApprovalCardView(
+                        request: req,
+                        isSubmitting: store.isSubmittingApproval,
+                        onConfirm: { ok in Task { await store.resolveApproval(req, confirmed: ok) } },
+                        onRejectWithReason: supportsTextReply ? { reason in
+                            Task {
+                                let subject = req.title.isEmpty ? "操作" : "操作（\(req.title)）"
+                                await store.resolveApproval(req, confirmed: false, followUp: "已拒绝\(subject)，原因：\(reason)")
+                            }
+                        } : nil,
+                        allowsSelectionNote: supportsTextReply,
+                        onSelect: { choice, note in
+                            Task {
+                                let selection = choice.map { "已选择「\($0)」。" } ?? ""
+                                let followUp = note.isEmpty ? nil : "\(selection)补充说明：\(note)"
+                                await store.resolveApproval(req, value: choice, cancelled: choice == nil, followUp: followUp)
+                            }
+                        },
+                        onInput: { val in Task { await store.resolveApproval(req, value: val) } },
+                        onCancel: { Task { await store.resolveApproval(req, cancelled: true) } }
+                    )
+                    .id(req.id)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+
+            if !store.queuedRuns.isEmpty, !readOnly {
+                queuedRunsBar
+                    .padding(.horizontal, 12)
+                    .transition(.opacity)
+            }
+
+            if !slashSuggestions.isEmpty {
+                slashSuggestionsBar
+                    .padding(.horizontal, 12)
+            }
+
+            if readOnly {
+                Text("T3 历史会话 · 在 T3 中继续对话")
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            } else {
+                composerBar
+            }
+        }
+        .background(
+            LinearGradient(
+                colors: [ClaudePalette.canvas, ClaudePalette.canvas.opacity(0)],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .ignoresSafeArea(edges: .bottom)
+        )
+        .onAppear { draft = store.draft(for: sessionID) }
+        .onChange(of: sessionID) { _, _ in
+            pendingAttachments.removeAll()
+            draft = store.draft(for: sessionID)
+        }
+        .onChange(of: draft) { _, text in
+            store.setDraft(text, for: sessionID)
+        }
+        .onDisappear {
+            store.commitDraft(for: sessionID)
+        }
+        .sheet(isPresented: $showsCamera) {
+            CodeCameraPicker { image in
+                importPhoto(image)
+            }
+            .ignoresSafeArea()
+        }
+        .photosPicker(
+            isPresented: $showsPhotoPicker,
+            selection: $selectedPhotos,
+            maxSelectionCount: Self.attachmentCountLimit,
+            matching: .images
+        )
+        .onChange(of: selectedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotos = []
+            isImportingPhotos = true
+            Task {
+                defer { isImportingPhotos = false }
+                for item in items {
+                    guard pendingAttachments.count < Self.attachmentCountLimit else {
+                        attachmentError = "每条消息最多可附加 5 项。"
+                        break
+                    }
+                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                        importPhoto(image)
+                    } else {
+                        attachmentError = "无法读取所选照片。"
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): importFiles(urls)
+            case .failure(let error): attachmentError = error.localizedDescription
+            }
+        }
+        .alert("附件", isPresented: Binding(
+            get: { attachmentError != nil },
+            set: { if !$0 { attachmentError = nil } }
+        )) {
+            Button("好", role: .cancel) { attachmentError = nil }
+        } message: {
+            Text(attachmentError ?? "")
+        }
+        .alert("需要相机权限", isPresented: $showsCameraPermissionAlert) {
+            Button("前往设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请在系统设置中允许 TokenBoard 访问相机后再拍照上传。")
+        }
+        .alert("编辑排队消息", isPresented: $showsQueuedEditAlert) {
+            TextField("消息内容", text: $queuedEditDraft, axis: .vertical)
+            Button("取消", role: .cancel) { queuedEditRun = nil }
+            Button("保存") {
+                if let run = queuedEditRun {
+                    Task { await store.editQueuedRun(run, text: queuedEditDraft) }
+                }
+                queuedEditRun = nil
+            }
+        }
+    }
+
+    // MARK: - 排队
+
+    private var queuedRunsBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image("CodeMenuQueue")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 13, height: 13)
+                Text("排队中 \(store.queuedRuns.count) 条")
+                    .font(BoardFont.sans(12, weight: .semibold))
+                Spacer()
+                if !isRunning {
+                    Button("开始发送") {
+                        ClaudeHaptics.impact()
+                        Task { await store.resumeQueue() }
+                    }
+                    .font(BoardFont.sans(12, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.ink)
+                }
+            }
+            .foregroundStyle(ClaudePalette.secondaryInk)
+
+            ForEach(store.queuedRuns) { run in
+                HStack(spacing: 8) {
+                    Text(run.text.isEmpty ? "（附件消息）" : run.text)
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(1)
+                    if run.attachmentCount > 0 {
+                        Label("\(run.attachmentCount)", systemImage: "paperclip")
+                            .font(BoardFont.sans(11))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    Spacer(minLength: 4)
+                    queueMenu(for: run)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                }
+            }
+        }
+    }
+
+    private func queueMenu(for run: CodeQueuedRun) -> some View {
+        Menu {
+            Button {
+                Task { await store.promoteQueuedRun(run) }
+            } label: {
+                Label("立即插话", image: "ClaudeIconSteer")
+            }
+            .disabled(!isRunning)
+            Button {
+                queuedEditRun = run
+                queuedEditDraft = run.text
+                showsQueuedEditAlert = true
+            } label: {
+                Label("编辑", image: "ClaudeIconRename")
+            }
+            Button {
+                Task { await store.moveQueuedRun(run, up: true) }
+            } label: {
+                Label("上移", image: "ClaudeIconUp")
+            }
+            .disabled(run.id == store.queuedRuns.first?.id)
+            Button {
+                Task { await store.moveQueuedRun(run, up: false) }
+            } label: {
+                Label("下移", image: "ClaudeIconDown")
+            }
+            .disabled(run.id == store.queuedRuns.last?.id)
+            Button(role: .destructive) {
+                Task { await store.cancelQueuedRun(run) }
+            } label: {
+                Label("取消这条", image: "ClaudeIconTrash")
+            }
+        } label: {
+            ClaudeGlyph.more.sized(15)
+                .foregroundStyle(ClaudePalette.secondaryInk)
+        }
+    }
+
+    private var slashSuggestionsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(slashSuggestions) { cmd in
+                    Button {
+                        ClaudeHaptics.impact()
+                        draft = "/\(cmd.name) "
+                        isComposerFocused = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("/\(cmd.name)")
+                                .font(BoardFont.mono(12.5, weight: .semibold))
+                                .foregroundStyle(ClaudePalette.ink)
+                            if let desc = cmd.description, !desc.isEmpty {
+                                Text(desc)
+                                    .font(BoardFont.sans(11))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    // MARK: - 输入框
+
+    private var composerBar: some View {
+        let supportsSteering = !readOnly
+        let clean = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = canSubmit && !isImportingPhotos && (!clean.isEmpty || !pendingAttachments.isEmpty)
+            && (!isRunning || supportsSteering)
+
+        return VStack(spacing: 0) {
+            if !pendingAttachments.isEmpty { attachmentStrip }
+            ClaudeComposerView(
+                draft: $draft,
+                isStreaming: isRunning,
+                allowsSending: canSend,
+                hasAttachments: !pendingAttachments.isEmpty,
+                allowsSteering: supportsSteering,
+                inputDisabled: isSending,
+                additionalInputActions: AnyView(attachmentActions),
+                forceExpanded: !pendingAttachments.isEmpty,
+                modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "默认模型",
+                thinkingLabel: thinkingLabel,
+                contextTokens: session?.contextTokens,
+                contextWindow: session?.contextWindow,
+                isFocused: $isComposerFocused,
+                onSelectThinking: {
+                    guard canSubmit, !isRunning else { return }
+                    isComposerFocused = false
+                    onOpenModelPicker(pendingAttachments.contains { $0.kind == "image" })
+                },
+                onSend: {
+                    guard canSend else { return }
+                    ClaudeHaptics.impact()
+                    submit(draft, attachments: pendingAttachments, mode: isRunning ? "steer" : "prompt")
+                },
+                onStop: {
+                    ClaudeHaptics.impact()
+                    Task { await store.abortActiveTurn() }
+                },
+                onQueueSend: {
+                    guard canSend else { return }
+                    ClaudeHaptics.impact()
+                    submit(draft, attachments: pendingAttachments, mode: "queue")
+                }
+            )
+        }
+    }
+
+    private func submit(_ text: String, attachments: [CodeAttachmentUpload], mode: String) {
+        guard canSubmit else { return }
+        isSending = true
+        onSubmitted()
+        // 发出的瞬间就清空输入区并收键盘：长草稿若留在屏幕上，等回包再清会让输入区一下子
+        // 塔陷几百点，和滚到底抢布局，结果就是整页空白（退出重进才恢复）。
+        let keepsComposer = mode == "steer"
+        if !keepsComposer {
+            draft = ""
+            store.clearDraft(for: sessionID)
+            pendingAttachments.removeAll()
+            isComposerFocused = false
+        }
+        Task {
+            defer { isSending = false }
+            if await store.sendMessage(text, mode: mode, attachments: attachments) { return }
+            // 发送失败把内容还回输入框，不用用户重打。
+            if !keepsComposer {
+                draft = text
+                pendingAttachments = attachments
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var attachmentActions: some View {
+        Button {
+            isComposerFocused = false
+            openCameraIfAuthorized()
+        } label: {
+            Label("拍照", image: "CodeMenuCamera")
+        }
+        .disabled(!canSubmit || isImportingPhotos || currentModel?.supportsImages == false || !UIImagePickerController.isSourceTypeAvailable(.camera))
+        Button {
+            isComposerFocused = false
+            showsPhotoPicker = true
+        } label: {
+            Label("从相册选取", image: "CodeMenuPhoto")
+        }
+        .disabled(!canSubmit || isImportingPhotos || currentModel?.supportsImages == false)
+        Button {
+            isComposerFocused = false
+            showsFileImporter = true
+        } label: {
+            Label("选择文件", image: "ClaudeIconFolder")
+        }
+        .disabled(!canSubmit || isImportingPhotos)
+    }
+
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingAttachments) { item in
+                    HStack(spacing: 6) {
+                        Label(item.name, systemImage: item.kind == "image" ? "photo" : "paperclip")
+                            .lineLimit(1)
+                            .frame(maxWidth: 150)
+                        Button {
+                            pendingAttachments.removeAll { $0.id == item.id }
+                        } label: {
+                            ClaudeGlyph.close.sized(11)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除 \(item.name)")
+                    }
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .padding(.leading, 9)
+                    .background(ClaudePalette.composerPlusFill, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.top, 10)
+        .disabled(isSending)
+    }
+
+    private func addAttachment(data: Data, name: String, mimeType: String, isImage: Bool) {
+        guard pendingAttachments.count < Self.attachmentCountLimit else {
+            attachmentError = "每条消息最多可附加 5 项。"
+            return
+        }
+        guard !isImage || currentModel?.supportsImages != false else {
+            attachmentError = "当前模型不支持图片。"
+            return
+        }
+        let encoded = data.base64EncodedString()
+        let alreadyEncoded = pendingAttachments.reduce(0) { $0 + $1.dataBase64.utf8.count }
+        // 8 MiB 原始数据编码为 Base64 后，仍给网关的 12 MiB JSON 请求留有余量。
+        guard alreadyEncoded + encoded.utf8.count <= 4 * ((Self.attachmentLimit + 2) / 3) else {
+            attachmentError = "每条消息的附件总大小不能超过 8 MB。"
+            return
+        }
+        pendingAttachments.append(CodeAttachmentUpload(
+            kind: isImage ? "image" : "file",
+            name: name,
+            mimeType: mimeType,
+            dataBase64: encoded
+        ))
+    }
+
+    private func openCameraIfAuthorized() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showsCamera = true
+        case .notDetermined:
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                await MainActor.run {
+                    if granted {
+                        showsCamera = true
+                    } else {
+                        showsCameraPermissionAlert = true
+                    }
+                }
+            }
+        case .denied, .restricted:
+            showsCameraPermissionAlert = true
+        @unknown default:
+            showsCameraPermissionAlert = true
+        }
+    }
+
+    private func importPhoto(_ image: UIImage) {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > 0 else { return }
+        let scale = min(1, 1600 / longest)
+        let size = CGSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let preview = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let jpeg = preview.jpegData(compressionQuality: 0.78) else {
+            attachmentError = "无法处理所选图片。"
+            return
+        }
+        addAttachment(data: jpeg, name: "图片-\(UUID().uuidString.prefix(8)).jpg", mimeType: "image/jpeg", isImage: true)
+    }
+
+    private func importFiles(_ urls: [URL]) {
+        for url in urls {
+            guard pendingAttachments.count < Self.attachmentCountLimit else {
+                attachmentError = "每条消息最多可附加 5 项。"
+                break
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .contentTypeKey])
+                guard info.isRegularFile == true, let count = info.fileSize else {
+                    attachmentError = "请选择普通文件。"
+                    continue
+                }
+                guard count <= Self.attachmentLimit else {
+                    attachmentError = "\(url.lastPathComponent) 超过 8 MB。"
+                    continue
+                }
+                let type = info.contentType ?? UTType(filenameExtension: url.pathExtension)
+                addAttachment(
+                    data: try Data(contentsOf: url),
+                    name: url.lastPathComponent,
+                    mimeType: type?.preferredMIMEType ?? "application/octet-stream",
+                    isImage: type?.conforms(to: .image) == true
+                )
+            } catch {
+                attachmentError = "无法读取 \(url.lastPathComponent)。"
+            }
+        }
+    }
+}
+
+private struct CodeCameraPicker: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let onCapture: (UIImage) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator { image in
+            if let image { onCapture(image) }
+            dismiss()
+        }
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let finish: (UIImage?) -> Void
+
+        init(finish: @escaping (UIImage?) -> Void) {
+            self.finish = finish
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            finish(info[.originalImage] as? UIImage)
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            finish(nil)
+        }
+    }
+}

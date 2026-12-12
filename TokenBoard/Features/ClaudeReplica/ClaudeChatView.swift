@@ -21,6 +21,7 @@ struct ClaudeChatView: View {
     @Environment(\.claudeSplashVisible) private var splashVisible
     @Environment(\.scenePhase) private var scenePhase
     @State private var statusBarBlurOpacity = 0.0
+    @State private var previewPath: String?
     @State private var transcriptPosition = ScrollPosition()
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
@@ -63,6 +64,19 @@ struct ClaudeChatView: View {
 
     var body: some View {
         chatContent
+            .environment(\.openURL, OpenURLAction { url in
+                if let path = ClaudePathLinker.path(from: url) {
+                    previewPath = path
+                    return .handled
+                }
+                return .systemAction
+            })
+            .sheet(isPresented: Binding(
+                get: { previewPath != nil },
+                set: { if !$0 { previewPath = nil } }
+            )) {
+                MacFilePreviewSheet(path: previewPath ?? NSHomeDirectory())
+            }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 footer
                     .onGeometryChange(for: CGFloat.self) { proxy in
@@ -640,7 +654,7 @@ struct ClaudeChatView: View {
             Button {
                 store.errorBanner = nil
             } label: {
-                ClaudeGlyph.close.sized(12)
+                ClaudeGlyph.close.sized(11)
                     .foregroundStyle(ClaudePalette.secondaryInk)
             }
             .buttonStyle(.plain)
@@ -676,7 +690,7 @@ private enum ClaudeMessageSheet: Identifiable {
     }
 }
 
-private struct ClaudeMessageShare: UIViewControllerRepresentable {
+struct ClaudeMessageShare: UIViewControllerRepresentable {
     let text: String
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -686,7 +700,7 @@ private struct ClaudeMessageShare: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-private struct ClaudeSelectableMessage: UIViewRepresentable {
+struct ClaudeSelectableMessage: UIViewRepresentable {
     let text: String
 
     func makeUIView(context: Context) -> UITextView {
@@ -768,7 +782,7 @@ struct ClaudeMessageRow: View {
                     .buttonStyle(.plain)
                 }
                 if !message.content.isEmpty {
-                    ClaudeMarkdownView(text: message.content)
+                    ClaudeMarkdownView(text: message.content).equatable()
                     if message.isStreaming {
                         ClaudeThinkingDots()
                             .padding(.top, 2)
@@ -834,7 +848,7 @@ struct ClaudeMessageRow: View {
     }
 
     private var detailChevron: some View {
-        ClaudeGlyph.forward.sized(12)
+        ClaudeGlyph.forward.sized(11)
             .accessibilityHidden(true)
     }
 
@@ -975,7 +989,7 @@ struct ClaudeActivityRow: View {
                 .font(BoardFont.sans(14))
                 .lineLimit(1)
                 .contentTransition(.opacity)
-                ClaudeGlyph.forward.sized(12).accessibilityHidden(true)
+                ClaudeGlyph.forward.sized(11).accessibilityHidden(true)
             }
             .foregroundStyle(ClaudePalette.secondaryInk)
             .frame(minHeight: 32)
@@ -1216,7 +1230,7 @@ private struct ClaudeThinkingEffortSheet: View {
                     ClaudeCircleIconButton(accessibilityLabel: "关闭思考强度", size: 40, hitSize: 44) {
                         dismiss()
                     } label: {
-                        ClaudeGlyph.back.sized(22).foregroundStyle(ClaudePalette.iconInk)
+                        ClaudeGlyph.back.sized(20).foregroundStyle(ClaudePalette.iconInk)
                     }
                     Spacer()
                 }
@@ -1246,8 +1260,7 @@ private struct ClaudeThinkingEffortSheet: View {
                                 .background(Capsule().fill(ClaudePalette.composerPlusFill))
                         } else if level.isHighCostWarning {
                             HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: 11, weight: .medium))
+                                ClaudeGlyph.warning.sized(11)
                                 Text("耗时更长")
                                     .font(BoardFont.sans(12, weight: .medium))
                             }

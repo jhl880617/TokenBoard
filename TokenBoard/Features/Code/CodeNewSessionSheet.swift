@@ -3,13 +3,14 @@ import SwiftUI
 struct CodeNewSessionSheet: View {
     @Bindable var store: CodeStore
     var initialEngine: String? = nil
+    var initialCwd: String? = nil
     let onCreated: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedCwd = ""
     @State private var selectedEngine = ""
     @State private var title = ""
-    @State private var thinking: CodeThinkingLevel = .low
+    @State private var thinking: CodeThinkingLevel? = nil
     @State private var modelID: String?
     @State private var showsModelPicker = false
     @State private var requestError: String?
@@ -43,24 +44,14 @@ struct CodeNewSessionSheet: View {
                 .padding(.bottom, 32)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("新建编程会话")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭") {
-                        dismiss()
-                    }
+            .appTitledHeader("新建编程会话") {
+                AppHeaderSaveButton(
+                    label: "创建会话",
+                    canSave: !selectedCwd.isEmpty && engineReady && !creating,
+                    saving: creating
+                ) {
+                    create()
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    ClaudeToolbarSaveButton(
-                        accessibilityLabel: "创建会话",
-                        canSave: !selectedCwd.isEmpty && engineReady && !creating,
-                        saving: creating
-                    ) {
-                        create()
-                    }
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .presentationBackground(ClaudePalette.canvas)
@@ -68,7 +59,7 @@ struct CodeNewSessionSheet: View {
         .sheet(isPresented: $showsModelPicker) {
             CodeModelSelectionSheet(store: store, modelID: modelID, thinking: thinking, allowsDefaultModel: true, engine: selectedEngine.isEmpty ? nil : selectedEngine) { id, resolvedLevel in
                 modelID = id
-                thinking = .fromServer(resolvedLevel)
+                thinking = CodeThinkingLevel.optionalFromServer(resolvedLevel)
             }
         }
         .task {
@@ -80,7 +71,11 @@ struct CodeNewSessionSheet: View {
             }
             await store.loadDefaultWorkspaces()
             if selectedCwd.isEmpty {
-                selectedCwd = store.workspaces?.recent.first?.cwd ?? store.workspaces?.browse.path ?? ""
+                let preferred = initialCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+                selectedCwd = (preferred?.isEmpty == false ? preferred : nil)
+                    ?? store.workspaces?.recent.first?.cwd
+                    ?? store.workspaces?.browse.path
+                    ?? ""
             }
         }
     }
@@ -108,10 +103,10 @@ struct CodeNewSessionSheet: View {
                         ClaudeHaptics.impact()
                         selectedEngine = eng.engine
                         modelID = nil
-                        thinking = .low
+                        thinking = nil
                     } label: {
                     HStack(spacing: 10) {
-                        CodeHarnessIcon(engine: eng.engine)
+                        CodeHarnessIcon(engine: eng.engine, driver: eng.driver)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(eng.label)
                                 .font(BoardFont.sans(15.5, weight: eng.ready ? .semibold : .regular))
@@ -122,7 +117,7 @@ struct CodeNewSessionSheet: View {
                         }
                         Spacer()
                         if eng.engine == selectedEngine {
-                            Image(systemName: "checkmark")
+                            ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(BoardTheme.accent)
                         }
@@ -175,7 +170,7 @@ struct CodeNewSessionSheet: View {
                         ClaudeHaptics.impact()
                         Task { await store.loadWorkspaces(browse: parent) }
                     } label: {
-                        Label("上级", systemImage: "chevron.left")
+                        Label("上级", image: "ClaudeIconBack")
                             .font(BoardFont.sans(13, weight: .medium))
                             .foregroundStyle(BoardTheme.accent)
                     }
@@ -210,7 +205,7 @@ struct CodeNewSessionSheet: View {
                             selectedCwd = dir.path
                         } label: {
                             HStack(spacing: 10) {
-                                ClaudeGlyph.folder.sized(16)
+                                ClaudeGlyph.folder.sized(15)
                                     .foregroundStyle(selectedCwd == dir.path ? BoardTheme.accent : ClaudePalette.mutedInk)
                                 Text(dir.name)
                                     .font(BoardFont.sans(15))
@@ -218,7 +213,7 @@ struct CodeNewSessionSheet: View {
                                     .lineLimit(1)
                                 Spacer()
                                 if selectedCwd == dir.path {
-                                    Image(systemName: "checkmark")
+                                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundStyle(BoardTheme.accent)
                                 }
@@ -285,13 +280,19 @@ struct CodeNewSessionSheet: View {
             Button {
                 showsModelPicker = true
             } label: {
+                let selectedOption = store.availableModels.first {
+                    $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
+                }
+                let supported = CodeThinkingLevel.supportedCases(for: selectedOption)
                 HStack {
                     Text("模型与思考").foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer()
-                    Text(store.availableModels.first(where: { $0.fullId == modelID })?.displayName ?? "默认模型")
+                    Text(selectedOption?.displayName ?? "默认模型")
                         .lineLimit(1)
-                    Text(thinking.title).foregroundStyle(ClaudePalette.secondaryInk)
-                    ClaudeGlyph.forward.sized(12)
+                    if let level = thinking, !supported.isEmpty, supported.contains(level) {
+                        Text(level.title).foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    ClaudeGlyph.forward.sized(11)
                 }
                 .font(BoardFont.sans(15))
                 .foregroundStyle(ClaudePalette.ink)
@@ -336,7 +337,7 @@ struct CodeNewSessionSheet: View {
                 }
                 Spacer()
                 if isSelected {
-                    Image(systemName: "checkmark")
+                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(BoardTheme.accent)
                 }
@@ -353,10 +354,12 @@ struct CodeNewSessionSheet: View {
         creating = true
         requestError = nil
         Task {
-            let model = store.availableModels.first(where: { $0.fullId == modelID })
+            let model = store.availableModels.first {
+                $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
+            }
             if let sid = await store.createSession(
                 cwd: selectedCwd, engine: selectedEngine, model: modelID,
-                thinkingLevel: thinking.resolvedForModel(model), title: title
+                thinkingLevel: thinking?.resolvedForModel(model), title: title
             ) {
                 onCreated(sid)
                 dismiss()
@@ -374,21 +377,22 @@ struct CodeModelSelectionSheet: View {
     let requiresImages: Bool
     let allowsDefaultModel: Bool
     let engine: String?
-    let onSave: (String?, String) -> Void
+    let onSave: (String?, String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var modelID: String?
-    @State private var wheelReady = false
-    @State private var thinking: CodeThinkingLevel
+    @State private var modelWheelReady = false
+    @State private var thinkingWheelReady = false
+    @State private var thinking: CodeThinkingLevel?
 
     init(
         store: CodeStore,
         modelID: String?,
-        thinking: CodeThinkingLevel,
+        thinking: CodeThinkingLevel?,
         requiresImages: Bool = false,
         allowsDefaultModel: Bool = false,
         engine: String? = nil,
-        onSave: @escaping (String?, String) -> Void
+        onSave: @escaping (String?, String?) -> Void
     ) {
         self.store = store
         self.requiresImages = requiresImages
@@ -419,107 +423,205 @@ struct CodeModelSelectionSheet: View {
             + models.map { Choice(id: $0.fullId, model: $0) }
     }
 
-    private let rowHeight: CGFloat = 54
-    private var usesCompactLayout: Bool { choices.lazy.filter { $0.model != nil }.count <= 1 }
-    private var sheetDetents: Set<PresentationDetent> {
-        usesCompactLayout ? [.height(choices.count > 1 ? 212 : 158), .large] : [.fraction(0.62), .large]
-    }
+    private let rowHeight: CGFloat = 46
+    private let thinkingColumnWidth: CGFloat = 104
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                if !usesCompactLayout { Spacer(minLength: 4) }
-                if choices.isEmpty {
-                    Button(store.isModelsLoading ? "正在载入模型…" : "重新载入模型") {
-                        Task { await store.loadModels(force: true, engine: engine) }
-                    }
-                    .disabled(store.isModelsLoading)
-                    .frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: rowHeight)
-                } else if usesCompactLayout {
-                    VStack(spacing: 0) {
-                        ForEach(choices) { choice in
-                            wheelRow(choice) { modelID = choice.id }
-                        }
-                    }
-                    .onAppear { alignSelection() }
-                    .onChange(of: choices.map(\.id)) { alignSelection() }
-                } else {
-                    ScrollViewReader { proxy in
-                        let rows = choices
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(rows) { choice in
-                                    wheelRow(choice) {
-                                        modelID = choice.id
-                                        withAnimation(.snappy(duration: 0.25)) {
-                                            proxy.scrollTo(choice.id, anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .scrollTargetLayout()
-                        }
-                        .contentMargins(.vertical, rowHeight, for: .scrollContent)
-                        .scrollTargetBehavior(.viewAligned)
-                        .scrollIndicators(.hidden)
-                        .frame(height: rowHeight * 3)
-                        .mask {
-                            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .white, location: 0.32),
-                                                   .init(color: .white, location: 0.68), .init(color: .clear, location: 1)],
-                                           startPoint: .top, endPoint: .bottom)
-                        }
-                        .onScrollGeometryChange(for: Int.self) { geometry in
-                            Int(((geometry.contentOffset.y + geometry.contentInsets.top) / rowHeight).rounded())
-                        } action: { _, index in
-                            if wheelReady, rows.indices.contains(index) { modelID = rows[index].id }
-                        }
-                        .task(id: rows.map(\.id)) {
-                            wheelReady = false
-                            alignSelection()
-                            await Task.yield()
-                            guard !Task.isCancelled, let modelID else { return }
-                            proxy.scrollTo(modelID, anchor: .center)
-                            // 首次布局可能先回报第一个可见项，等滚轮定位后再跟随手势。
-                            try? await Task.sleep(for: .milliseconds(100))
-                            guard !Task.isCancelled else { return }
-                            wheelReady = true
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 0) {
+                    Text("模型")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 14)
+                    Text("思考强度")
+                        .frame(width: thinkingColumnWidth, alignment: .center)
                 }
+                .font(BoardFont.sans(12, weight: .medium))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+
+                ZStack {
+                    Capsule(style: .continuous)
+                        .fill(ClaudePalette.composerPlusFill)
+                        .frame(height: rowHeight)
+                        .overlay {
+                            HStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                Rectangle()
+                                    .fill(ClaudePalette.separator)
+                                    .frame(width: 0.5, height: 22)
+                                Color.clear.frame(width: thinkingColumnWidth)
+                            }
+                        }
+
+                    HStack(spacing: 0) {
+                        modelWheel
+                            .frame(maxWidth: .infinity)
+                        thinkingWheel
+                            .frame(width: thinkingColumnWidth)
+                    }
+                    .frame(height: rowHeight * 3)
+                }
+                .frame(height: rowHeight * 3)
+
                 Text(selectedModel?.summaryDescription ?? "使用 T3 当前的默认模型")
-                    .font(BoardFont.sans(14))
+                    .font(BoardFont.sans(13))
                     .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineLimit(2)
                     .padding(.horizontal, 14)
-                if !usesCompactLayout { Spacer(minLength: 12) }
             }
             .padding(.horizontal, 20)
-            .padding(.top, usesCompactLayout ? 4 : 0)
-            .frame(maxHeight: .infinity, alignment: usesCompactLayout ? .top : .center)
-            .navigationTitle("模型")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "取消选择模型") { dismiss() }
+            .padding(.top, 4)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .appTitledHeader("模型与思考", leadingLabel: "取消选择模型") {
+                AppHeaderSaveButton(label: "确认模型", canSave: !choices.isEmpty) {
+                    let resolved = levels.isEmpty ? nil : displayedThinking?.resolvedForModel(selectedModel)
+                    onSave(selectedModel?.fullId, resolved)
+                    dismiss()
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    ClaudeToolbarSaveButton(accessibilityLabel: "确认模型", canSave: !choices.isEmpty) {
-                        onSave(selectedModel?.fullId, displayedThinking.resolvedForModel(selectedModel))
-                        dismiss()
-                    }
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .task { await store.loadModels(engine: engine) }
-        .presentationDetents(sheetDetents)
+        .presentationDetents([.height(316)])
         .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(38)
         .presentationBackground(ClaudePalette.canvas)
     }
 
-    private var displayedThinking: CodeThinkingLevel {
-        levels.contains(thinking) ? thinking : levels[0]
+    @ViewBuilder
+    private var modelWheel: some View {
+        if choices.isEmpty {
+            Button(store.isModelsLoading ? "正在载入模型…" : "重新载入模型") {
+                Task { await store.loadModels(force: true, engine: engine) }
+            }
+            .font(BoardFont.sans(15, weight: .medium))
+            .foregroundStyle(BoardTheme.accent)
+            .disabled(store.isModelsLoading)
+            .frame(height: rowHeight * 3)
+            .frame(maxWidth: .infinity)
+        } else if choices.count == 1, let only = choices.first {
+            modelWheelRow(only) {}
+                .frame(height: rowHeight * 3)
+                .onAppear { alignSelection() }
+        } else {
+            ScrollViewReader { proxy in
+                let rows = choices
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(rows) { choice in
+                            modelWheelRow(choice) {
+                                guard modelID != choice.id else { return }
+                                ClaudeHaptics.impact()
+                                modelID = choice.id
+                                withAnimation(.snappy(duration: 0.25)) {
+                                    proxy.scrollTo(choice.id, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.vertical, rowHeight, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollIndicators(.hidden)
+                .frame(height: rowHeight * 3)
+                .mask { wheelMask }
+                .onScrollGeometryChange(for: Int.self) { geometry in
+                    Int(((geometry.contentOffset.y + geometry.contentInsets.top) / rowHeight).rounded())
+                } action: { _, index in
+                    if modelWheelReady, rows.indices.contains(index), modelID != rows[index].id {
+                        ClaudeHaptics.impact()
+                        modelID = rows[index].id
+                    }
+                }
+                .task(id: rows.map(\.id)) {
+                    modelWheelReady = false
+                    alignSelection()
+                    await Task.yield()
+                    guard !Task.isCancelled, let modelID else { return }
+                    proxy.scrollTo(modelID, anchor: .center)
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                    modelWheelReady = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var thinkingWheel: some View {
+        if levels.isEmpty {
+            Text(selectedModel == nil ? "跟随默认" : "不支持")
+                .font(BoardFont.sans(14.5))
+                .foregroundStyle(ClaudePalette.tertiaryInk)
+                .frame(height: rowHeight * 3)
+                .frame(maxWidth: .infinity)
+        } else if levels.count == 1, let only = levels.first {
+            thinkingWheelRow(only) {}
+                .frame(height: rowHeight * 3)
+                .onAppear { thinking = only }
+        } else {
+            ScrollViewReader { proxy in
+                let currentLevels = levels
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(currentLevels) { level in
+                            thinkingWheelRow(level) {
+                                guard thinking != level else { return }
+                                ClaudeHaptics.impact()
+                                thinking = level
+                                withAnimation(.snappy(duration: 0.25)) {
+                                    proxy.scrollTo(level.id, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.vertical, rowHeight, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollIndicators(.hidden)
+                .frame(height: rowHeight * 3)
+                .mask { wheelMask }
+                .onScrollGeometryChange(for: Int.self) { geometry in
+                    Int(((geometry.contentOffset.y + geometry.contentInsets.top) / rowHeight).rounded())
+                } action: { _, index in
+                    if thinkingWheelReady, currentLevels.indices.contains(index), thinking != currentLevels[index] {
+                        ClaudeHaptics.impact()
+                        thinking = currentLevels[index]
+                    }
+                }
+                .task(id: currentLevels.map(\.id)) {
+                    thinkingWheelReady = false
+                    alignThinkingSelection()
+                    await Task.yield()
+                    guard !Task.isCancelled, let target = displayedThinking else { return }
+                    proxy.scrollTo(target.id, anchor: .center)
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                    thinkingWheelReady = true
+                }
+            }
+        }
+    }
+
+    private var wheelMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .white, location: 0.28),
+                .init(color: .white, location: 0.72),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var displayedThinking: CodeThinkingLevel? {
+        if let thinking, levels.contains(thinking) { return thinking }
+        return levels.first
     }
 
     private func alignSelection() {
@@ -527,40 +629,46 @@ struct CodeModelSelectionSheet: View {
         if modelID != target { modelID = target }
     }
 
-    private func wheelRow(_ choice: Choice, select: @escaping () -> Void) -> some View {
-        let selected = modelID == choice.id
-        return HStack(spacing: 8) {
-            Button(action: select) {
-                Text(choice.title)
-                    .font(BoardFont.sans(16, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            if selected {
-                Menu {
-                    Picker("思考强度", selection: Binding(get: { displayedThinking }, set: { thinking = $0 })) {
-                        ForEach(levels) { level in Text(level.title).tag(level) }
-                    }
-                } label: {
-                    HStack(spacing: 7) {
-                        Text(displayedThinking.title)
-                        ClaudeGlyph.forward.sized(10)
-                    }
-                    .font(BoardFont.sans(13))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel("思考强度，\(displayedThinking.title)")
-            }
+    private func alignThinkingSelection() {
+        guard !levels.isEmpty else { return }
+        if let thinking, levels.contains(thinking) { return }
+        guard let fallback = levels.first(where: { $0 == .medium }) ?? levels.first(where: { $0 == .low }) ?? levels.first else {
+            return
         }
-        .padding(.horizontal, 14)
-        .frame(height: rowHeight)
-        .background(selected ? ClaudePalette.composerPlusFill : .clear, in: .capsule)
+        thinking = fallback
+    }
+
+    private func modelWheelRow(_ choice: Choice, select: @escaping () -> Void) -> some View {
+        let selected = modelID == choice.id
+        return Button(action: select) {
+            Text(choice.title)
+                .font(BoardFont.sans(15.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .frame(height: rowHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .id(choice.id)
+    }
+
+    private func thinkingWheelRow(_ level: CodeThinkingLevel, select: @escaping () -> Void) -> some View {
+        let selected = displayedThinking == level
+        return Button(action: select) {
+            Text(level.title)
+                .font(BoardFont.sans(15, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(height: rowHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("思考强度，\(level.title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .id(level.id)
     }
 }

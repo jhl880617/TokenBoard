@@ -243,8 +243,7 @@ struct ModelPricingView: View {
                         if isSyncingRemote {
                             ProgressView().controlSize(.small)
                         } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 16, weight: .medium))
+                            ClaudeGlyph.regenerate.sized(17)
                                 .foregroundStyle(ClaudePalette.iconInk)
                         }
                     }
@@ -264,7 +263,7 @@ struct ModelPricingView: View {
                             canDelete: false
                         )
                     } label: {
-                        ClaudeGlyph.plus.sized(19)
+                        ClaudeGlyph.plus.sized(20)
                             .foregroundStyle(ClaudePalette.iconInk)
                     }
                 }
@@ -518,7 +517,7 @@ struct ModelPricingView: View {
                         ClaudeHaptics.impact()
                         Task { await deleteCustom(entry) }
                     } label: {
-                        ClaudeGlyph.trash.sized(16)
+                        ClaudeGlyph.trash.sized(15)
                             .foregroundStyle(ClaudePalette.destructive.opacity(0.85))
                             .frame(width: 32, height: 32)
                             .contentShape(Rectangle())
@@ -526,7 +525,7 @@ struct ModelPricingView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("删除自定义价格 \(entry.model)")
                 } else {
-                    ClaudeGlyph.chevron.sized(12)
+                    ClaudeGlyph.chevron.sized(11)
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                 }
             }
@@ -775,7 +774,7 @@ private struct ModelPriceEditorSheet: View {
                                         draft.provider = id
                                     } label: {
                                         if id.caseInsensitiveCompare(draft.provider) == .orderedSame {
-                                            Label(ModelPricingView.providerTitle(id), systemImage: "checkmark")
+                                            Label(ModelPricingView.providerTitle(id), image: "ClaudeIconCheck")
                                         } else {
                                             Text(ModelPricingView.providerTitle(id))
                                         }
@@ -1105,8 +1104,7 @@ private struct ModelLibraryPickerSheet: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer(minLength: 8)
-                                        Image(systemName: "plus.circle")
-                                            .font(.system(size: 16))
+                                        ClaudeGlyph.plus.sized(17)
                                             .foregroundStyle(BoardTheme.accent)
                                     }
                                     .padding(.horizontal, 18)

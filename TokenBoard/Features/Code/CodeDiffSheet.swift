@@ -31,23 +31,9 @@ struct CodeDiffSheet: View {
                 }
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("代码变更")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭变更") {
-                        dismiss()
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        ClaudeHaptics.impact()
-                        Task { await store.loadDiff(path: selectedFile) }
-                    } label: {
-                        ClaudeGlyph.regenerate.sized(17)
-                            .foregroundStyle(ClaudePalette.iconInk)
-                    }
-                    .accessibilityLabel("刷新 Diff")
+            .appTitledHeader("代码变更", leadingLabel: "关闭变更") {
+                AppHeaderCircleButton(glyph: .regenerate, label: "刷新 Diff") {
+                    Task { await store.loadDiff(path: selectedFile) }
                 }
             }
         }
@@ -146,7 +132,7 @@ struct CodeDiffSheet: View {
 
     private func emptyMessage(_ message: String) -> some View {
         VStack(spacing: 10) {
-            Image(systemName: "checkmark.circle")
+            ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             Text(message)

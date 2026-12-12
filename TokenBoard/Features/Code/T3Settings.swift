@@ -51,6 +51,7 @@ enum T3Settings {
     private static let scopesKey = "t3.scopes"
     private static let labelKey = "t3.label"
     private static let environmentKey = "t3.environmentId"
+    private static let lastGoodURLKey = "t3.lastGoodURL"
     private static let simulatorTokenKey = "simulatorT3Token"
 
     static var baseURLText: String {
@@ -202,6 +203,18 @@ enum T3Settings {
             SharedStorage.preferences.set(manualRouteTexts.filter { $0 != url }, forKey: manualRoutesKey)
         } else {
             SharedStorage.preferences.set(removedRouteTexts + [url], forKey: removedRoutesKey)
+        }
+    }
+
+    /// 上次连通的地址：热启动直接先试它，不必重新探一遍全部线路。
+    static var lastGoodURL: String? {
+        get { clean(SharedStorage.preferences.string(forKey: lastGoodURLKey) ?? "") }
+        set {
+            if let newValue, !newValue.isEmpty {
+                SharedStorage.preferences.set(newValue, forKey: lastGoodURLKey)
+            } else {
+                SharedStorage.preferences.removeObject(forKey: lastGoodURLKey)
+            }
         }
     }
 

@@ -38,25 +38,13 @@ struct CodeProjectsSheet: View {
                 .padding(.vertical, 16)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("项目")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭项目") { dismiss() }
+            .appTitledHeader("项目", leadingLabel: "关闭项目") {
+                AppHeaderCircleButton(glyph: .plus, label: "新建项目") {
+                    createTitle = ""
+                    createPath = ""
+                    showsCreate = true
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        ClaudeHaptics.impact()
-                        createTitle = ""
-                        createPath = ""
-                        showsCreate = true
-                    } label: {
-                        ClaudeGlyph.plus.sized(17)
-                            .foregroundStyle(ClaudePalette.iconInk)
-                    }
-                    .accessibilityLabel("新建项目")
-                    .disabled(isBusy)
-                }
+                .disabled(isBusy)
             }
         }
         .presentationBackground(ClaudePalette.canvas)
@@ -124,19 +112,16 @@ struct CodeProjectsSheet: View {
 
     private func projectRow(_ project: CodeProject) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "folder")
-                .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(ClaudePalette.mutedInk)
+            CodeProjectIconView(project: project, fallbackName: project.displayTitle, size: 18)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(project.title)
+                    Text(project.displayTitle)
                         .font(BoardFont.sans(16))
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                     if project.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10))
+                        ClaudeGlyph.pinFilled.sized(11)
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                 }
@@ -152,22 +137,27 @@ struct CodeProjectsSheet: View {
             }
             Spacer(minLength: 6)
             Menu {
-                Button("重命名", systemImage: "pencil") {
+                Button {
                     renameTarget = project
                     renameDraft = project.title
+                } label: {
+                    Label("重命名", image: "ClaudeIconRename")
                 }
-                Button("删除", systemImage: "trash", role: .destructive) {
+                Button(role: .destructive) {
                     deleteTarget = project
+                } label: {
+                    Label("删除", image: "ClaudeIconTrash")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 16))
+                ClaudeGlyph.more.sized(15)
                     .foregroundStyle(ClaudePalette.secondaryInk)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .claudeCard()
         .padding(.horizontal, 16)
     }
 }

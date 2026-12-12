@@ -91,6 +91,7 @@ final class ClaudeChatStore {
     @ObservationIgnored private var isForegroundActive = true
     @ObservationIgnored private var isResyncingForeground = false
     @ObservationIgnored private var hasStartedRealtimeMonitoring = false
+    @ObservationIgnored private var wasInBackground = false
 
     private enum DraftScope: Hashable {
         case session(String)
@@ -113,17 +114,6 @@ final class ClaudeChatStore {
         projects = cached.projects ?? []
 
         pendingFirstSessionIds = cached.pendingFirstSessionIds ?? []
-        if let id = cached.resumeSessionId,
-           let session = sessions.first(where: { $0.id == id }),
-           let history = messagesCache[id], !history.isEmpty {
-            activeSessionId = id
-            activeSessionTitle = session.title
-            messages = history.map { message in
-                var message = message
-                message.isStreaming = false
-                return message
-            }
-        }
 
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
@@ -493,6 +483,14 @@ final class ClaudeChatStore {
             isForegroundActive = true
             startRealtimeMonitoring()
             restartHealthPolling()
+            if wasInBackground {
+                wasInBackground = false
+                if mode == .chat && !isStreaming && activeRunID == nil
+                    && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && (activeSessionId != nil || !messages.isEmpty) {
+                    startNewChat(incognito: false)
+                }
+            }
             if isConfigured {
                 Task {
                     await resyncForegroundState()
@@ -501,6 +499,9 @@ final class ClaudeChatStore {
             }
         case .inactive, .background:
             isForegroundActive = false
+            if phase == .background {
+                wasInBackground = true
+            }
             healthMonitorTask?.cancel()
             healthMonitorTask = nil
             if phase == .background && (activeRunID != nil || activeStreamTask == nil) {
@@ -1646,7 +1647,7 @@ final class ClaudeChatStore {
             sessionOptions: sessionOptions,
             projects: projects,
             sessionListSyncedAt: lastSyncedAt,
-            resumeSessionId: isIncognito ? nil : activeSessionId,
+            resumeSessionId: nil,
             pendingFirstSessionIds: pendingFirstSessionIds
         ))
     }

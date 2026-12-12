@@ -127,23 +127,8 @@ struct ClaudeSettingsSheet: View {
             .padding(.bottom, 36)
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarCloseButton(accessibilityLabel: "关闭设置") {
-                    dismiss()
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showAboutAlert = true
-                } label: {
-                    ClaudeGlyph.info.image
-                        .foregroundStyle(ClaudePalette.iconInk)
-                }
-                .accessibilityLabel("关于")
-            }
+        .appTitledHeader("设置", leadingLabel: "关闭设置") {
+            AppHeaderCircleButton(glyph: .info, label: "关于") { showAboutAlert = true }
         }
         .onChange(of: hapticsEnabled) { _, enabled in
             if enabled { ClaudeHaptics.impact() }
@@ -210,24 +195,6 @@ struct ClaudeSettingsSheet: View {
                 rowContent(icon: ClaudeGlyph.privacy.image, title: "隐私") { chevron }
             }
             .buttonStyle(.plain)
-            rowDivider
-            Button {
-                navPath.append(.chatChannel)
-            } label: {
-                rowContent(icon: ClaudeGlyph.link.image, title: "Chat 通道") {
-                    HStack(spacing: 8) {
-                        Text(store.channelMode.shortBadge)
-                            .font(BoardFont.sans(12, weight: .medium))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(ClaudePalette.composerPlusFill))
-                        healthBadge
-                        chevron
-                    }
-                }
-            }
-            .buttonStyle(.plain)
         }
         .claudeCard()
     }
@@ -244,7 +211,7 @@ struct ClaudeSettingsSheet: View {
             Button {
                 navPath.append(.connectors)
             } label: {
-                rowContent(icon: ClaudeGlyph.connectors.image, title: "连接器") { chevron }
+                rowContent(icon: ClaudeGlyph.link.image, title: "连接") { chevron }
             }
             .buttonStyle(.plain)
             rowDivider
@@ -256,7 +223,7 @@ struct ClaudeSettingsSheet: View {
                             linkOpenModeRaw = option.rawValue
                         } label: {
                             if linkOpenMode == option {
-                                Label(option.rawValue, systemImage: "checkmark")
+                                Label(option.rawValue, image: "ClaudeIconCheck")
                             } else {
                                 Text(option.rawValue)
                             }
@@ -267,7 +234,7 @@ struct ClaudeSettingsSheet: View {
                         Text(linkOpenMode.rawValue)
                             .font(BoardFont.sans(15.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
-                        ClaudeGlyph.sort.sized(14)
+                        ClaudeGlyph.sort.sized(13)
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     .padding(.vertical, 6)
@@ -279,7 +246,7 @@ struct ClaudeSettingsSheet: View {
             Button {
                 navPath.append(.dockTabs)
             } label: {
-                rowContent(icon: ClaudeGlyph.sort.image, title: "标签栏顺序") { chevron }
+                rowContent(icon: ClaudeGlyph.sort.image, title: "底部标签栏") { chevron }
             }
             .buttonStyle(.plain)
             rowDivider
@@ -456,16 +423,7 @@ struct ClaudeNotificationsPage: View {
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationTitle("通知")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("通知", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
 }
 
@@ -524,16 +482,7 @@ struct ClaudePrivacyPage: View {
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationTitle("隐私")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("隐私", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .confirmationDialog(
             "确认清空全部历史记录？",
             isPresented: $confirmClear,
@@ -558,7 +507,6 @@ struct ClaudeFeaturesPage: View {
     @AppStorage(ClaudeFeaturePreference.webSearchKey) private var webSearchEnabled = true
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
     @AppStorage(ClaudeFeaturePreference.codeAutoHealthKey) private var codeAutoHealth = true
-    @AppStorage(ClaudeFeaturePreference.codeVerbosePathKey) private var codeVerbosePath = true
     @AppStorage(ClaudeFeaturePreference.toolAccessModeKey) private var toolAccessModeRaw = ClaudeToolAccessMode.auto.rawValue
 
     private var toolAccessMode: ClaudeToolAccessMode {
@@ -608,7 +556,7 @@ struct ClaudeFeaturesPage: View {
                                     store.thinkingEffort = level
                                 } label: {
                                     if store.thinkingEffort == level {
-                                        Label(level.title, systemImage: "checkmark")
+                                        Label(level.title, image: "ClaudeIconCheck")
                                     } else {
                                         Text(level.title)
                                     }
@@ -638,13 +586,6 @@ struct ClaudeFeaturesPage: View {
                         subtitle: "进入 Code 页或下拉刷新时自动检测远端设备在线状态。",
                         isOn: $codeAutoHealth
                     )
-                    ClaudeDivider(leading: 58, trailing: 20)
-                    featureToggleRow(
-                        icon: ClaudeGlyph.folder.image,
-                        title: "显示连接详情",
-                        subtitle: "在 Code 设备卡片中显示 T3 地址与引擎信息。",
-                        isOn: $codeVerbosePath
-                    )
                 }
                 .claudeCard()
 
@@ -668,8 +609,7 @@ struct ClaudeFeaturesPage: View {
                                     }
                                     Spacer(minLength: 8)
                                     if toolAccessMode == mode {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 16, weight: .semibold))
+                                        ClaudeGlyph.check.sized(13)
                                             .foregroundStyle(Color.blue)
                                     }
                                 }
@@ -701,16 +641,7 @@ struct ClaudeFeaturesPage: View {
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationTitle("功能")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("功能", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
 
     private func featureToggleRow(
@@ -759,12 +690,17 @@ struct ClaudeFeaturesPage: View {
 private struct ClaudeDockTabsPage: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var orderRaw = ClaudeDockTab.defaultOrderRaw
+    @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var hiddenRaw = ""
     @State private var order: [ClaudeDockTab] = []
+
+    private var hiddenTabs: Set<ClaudeDockTab> {
+        ClaudeDockTab.hiddenSet(raw: hiddenRaw)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("调整底部标签栏的显示顺序，保存后立即生效。")
+                Text("调整底部标签栏的显示与顺序，保存后立即生效。消息与用量固定显示。")
                     .font(BoardFont.sans(13))
                     .foregroundStyle(ClaudePalette.secondaryInk)
                     .padding(.horizontal, 20)
@@ -785,33 +721,43 @@ private struct ClaudeDockTabsPage: View {
             .padding(.bottom, 36)
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
-        .navigationTitle("标签栏顺序")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("底部标签栏", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
             if order.isEmpty { order = ClaudeDockTab.ordered(raw: orderRaw) }
         }
     }
 
     private func row(tab: ClaudeDockTab, index: Int) -> some View {
-        HStack(spacing: 14) {
+        let isVisible = !hiddenTabs.contains(tab)
+        return HStack(spacing: 12) {
             Image(tab.dockAssetName)
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
                 .frame(width: 22, height: 22)
-                .foregroundStyle(ClaudePalette.mutedInk)
+                .foregroundStyle(isVisible ? ClaudePalette.mutedInk : ClaudePalette.placeholderInk.opacity(0.55))
             Text(tab.title)
                 .font(BoardFont.sans(16.5))
-                .foregroundStyle(ClaudePalette.ink)
+                .foregroundStyle(isVisible ? ClaudePalette.ink : ClaudePalette.secondaryInk)
             Spacer(minLength: 8)
+            if tab.canHide {
+                Toggle("显示\(tab.title)", isOn: Binding(
+                    get: { isVisible },
+                    set: { setVisible($0, for: tab) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(.blue)
+                .padding(.trailing, 4)
+            } else {
+                Text("固定")
+                    .font(BoardFont.sans(12, weight: .medium))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(ClaudePalette.composerPlusFill))
+                    .padding(.trailing, 4)
+            }
             arrowButton(systemName: "chevron.up", enabled: index > 0) {
                 move(index, by: -1)
             }
@@ -823,6 +769,18 @@ private struct ClaudeDockTabsPage: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    private func setVisible(_ visible: Bool, for tab: ClaudeDockTab) {
+        guard tab.canHide else { return }
+        ClaudeHaptics.impact()
+        var next = hiddenTabs
+        if visible {
+            next.remove(tab)
+        } else {
+            next.insert(tab)
+        }
+        hiddenRaw = ClaudeDockTab.allCases.filter { next.contains($0) }.map(\.rawValue).joined(separator: ",")
     }
 
     private func arrowButton(systemName: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -857,8 +815,6 @@ struct ClaudeConnectorsPage: View {
     var onConnectionSaved: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
-    @State private var routeMode: ConnectionRouteMode = ConnectionSettings.routeMode
-    @State private var preferLAN = ConnectionSettings.preferLANWhenAvailable
     @State private var lanURL = ConnectionSettings.lanURLText
     @State private var tailscaleURL = ConnectionSettings.tailscaleURLText
     @State private var tailscaleHostname = ConnectionSettings.tailscaleHostname
@@ -893,17 +849,6 @@ struct ClaudeConnectorsPage: View {
                         .padding(.horizontal, 20)
                         .padding(.top, 8)
                 }
-
-                ClaudeSectionHeader(title: "选路策略", leading: 20, top: 22, bottom: 10)
-                routeModeCard
-                Toggle("局域网常联（可用时优先直连）", isOn: $preferLAN)
-                    .font(BoardFont.sans(14))
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .onChange(of: preferLAN) { _, enabled in
-                        ConnectionSettings.preferLANWhenAvailable = enabled
-                        Task { await ConnectionRouter.shared.refresh() }
-                    }
 
                 if !prioritizeRoutes { routeFields }
 
@@ -969,16 +914,7 @@ struct ClaudeConnectorsPage: View {
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationTitle("连接器")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("连接", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .fullScreenCover(isPresented: $showsQRScanner) {
             CodeQRScannerSheet(
                 onPaired: applyImportedPairing,
@@ -1006,8 +942,7 @@ struct ClaudeConnectorsPage: View {
                 showsQRScanner = true
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 19, weight: .medium))
+                    Image("CodeMenuQR").renderingMode(.template).resizable().scaledToFit().frame(width: 20, height: 20)
                         .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24)
                     VStack(alignment: .leading, spacing: 3) {
@@ -1035,8 +970,7 @@ struct ClaudeConnectorsPage: View {
                 showsLinkPairing = true
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "link")
-                        .font(.system(size: 18, weight: .medium))
+                    ClaudeGlyph.link.sized(20)
                         .foregroundStyle(Color.blue)
                         .frame(width: 24)
                     VStack(alignment: .leading, spacing: 3) {
@@ -1056,43 +990,6 @@ struct ClaudeConnectorsPage: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-        }
-        .claudeCard()
-    }
-
-    private var routeModeCard: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(ConnectionRouteMode.allCases.enumerated()), id: \.element.id) { index, mode in
-                Button {
-                    ClaudeHaptics.impact()
-                    routeMode = mode
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(mode.title)
-                                .font(BoardFont.sans(16))
-                                .foregroundStyle(ClaudePalette.ink)
-                            Text(mode.summary)
-                                .font(BoardFont.sans(12.5))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 8)
-                        if routeMode == mode {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(Color.blue)
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 14)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                if index + 1 < ConnectionRouteMode.allCases.count {
-                    ClaudeDivider(leading: 20, trailing: 20)
-                }
-            }
         }
         .claudeCard()
     }
@@ -1170,7 +1067,6 @@ struct ClaudeConnectorsPage: View {
     }
 
     private func applyImportedPairing(_ payload: ConnectionPairingPayload) {
-        routeMode = ConnectionSettings.routeMode
         lanURL = ConnectionSettings.lanURLText
         tailscaleURL = ConnectionSettings.tailscaleURLText
         tailscaleHostname = ConnectionSettings.tailscaleHostname
@@ -1192,7 +1088,7 @@ struct ClaudeConnectorsPage: View {
         statusMessage = nil
         do {
             try ConnectionSettings.saveRoutes(
-                mode: routeMode,
+                mode: .auto,
                 primaryURL: gatewayURL,
                 lanURL: lanURL,
                 tailscaleURL: tailscaleURL,
@@ -1314,7 +1210,7 @@ struct ClaudeChatChannelPage: View {
                     Text(
                         channelMode == .direct
                             ? "直连 API：无需连接 Mac 电脑，由 iPhone 直接请求模型接口并将历史会话保存在本机（受系统文件保护）；支持各大厂官方原生联网搜索及通用检索兜底。"
-                            : "Mac 网关：复用「设置 → 连接器」中的三路地址与 Mac 守护通信，共享本地 `pi` CLI 模型、AnySearch 联网检索与 SQLite 会话历史。"
+                            : "Mac 网关：复用「设置 → 连接」中的三路地址与 Mac 守护通信，共享本地 `pi` CLI 模型、AnySearch 联网检索与 SQLite 会话历史。"
                     )
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)
@@ -1344,16 +1240,7 @@ struct ClaudeChatChannelPage: View {
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationTitle("Chat 通道")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
-                    dismiss()
-                }
-            }
-        }
+        .appTitledHeader("Chat 通道", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
 
     private var directModeSections: some View {
@@ -1401,7 +1288,7 @@ struct ClaudeChatChannelPage: View {
                                 providerProtocol = proto
                             } label: {
                                 if providerProtocol == proto {
-                                    Label(proto.title, systemImage: "checkmark")
+                                    Label(proto.title, image: "ClaudeIconCheck")
                                 } else {
                                     Text(proto.title)
                                 }
@@ -1471,8 +1358,7 @@ struct ClaudeChatChannelPage: View {
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 8)
                             if webSearchMode == mode {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 15, weight: .semibold))
+                                ClaudeGlyph.check.sized(13)
                                     .foregroundStyle(Color.blue)
                             }
                         }
@@ -1675,7 +1561,7 @@ struct ClaudeChatChannelPage: View {
                 statusMessage = "已切回 Mac 网关 · 模型 \(store.healthStatus?.model ?? "默认")"
             } else {
                 statusIsError = !ClaudeChatClient.isConfigured
-                statusMessage = store.healthError ?? (ClaudeChatClient.isConfigured ? "Mac 网关暂未连通" : "请先在「设置 → 连接器」完成 Mac 配对")
+                statusMessage = store.healthError ?? (ClaudeChatClient.isConfigured ? "Mac 网关暂未连通" : "请先在「设置 → 连接」完成 Mac 配对")
             }
         }
     }

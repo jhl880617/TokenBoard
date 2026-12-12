@@ -100,12 +100,22 @@ actor T3Client {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var nextRequestId = 1
+    private var lastActivityAt = Date()
+    private var unansweredPings = 0
     private var unary: [Int: CheckedContinuation<CodeJSONValue, Error>] = [:]
     private var streams: [Int: AsyncThrowingStream<CodeJSONValue, Error>.Continuation] = [:]
+
+    /// socket 意外死亡时的回调（主动 disconnect 不触发）——让上层立刻把状态点改成「重连中」，
+    /// 而不是等下一次请求超时才发现。
+    private var dropHandler: (@Sendable () -> Void)?
 
     init(credentials: T3Credentials, session: URLSession = .shared) {
         self.credentials = credentials
         self.session = session
+    }
+
+    func onUnexpectedDrop(_ handler: @escaping @Sendable () -> Void) {
+        dropHandler = handler
     }
 
     // MARK: - HTTP
@@ -220,8 +230,23 @@ actor T3Client {
         let task = session.webSocketTask(with: url)
         task.resume()
         socket = task
+        lastActivityAt = Date()
+        unansweredPings = 0
         receiveTask = Task { [weak self] in await self?.receiveLoop() }
         pingTask = Task { [weak self] in await self?.pingLoop() }
+    }
+
+    func probeConnection(timeoutSeconds: TimeInterval = 2.5) async -> Bool {
+        guard socket != nil else { return false }
+        let baseline = lastActivityAt
+        sendRaw(#"{"_tag":"Ping"}"#)
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if socket == nil { return false }
+            if lastActivityAt > baseline { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return socket != nil && lastActivityAt > baseline
     }
 
     func disconnect() {
@@ -299,6 +324,7 @@ actor T3Client {
                 socket.cancel(with: .abnormalClosure, reason: nil)
                 self.socket = nil
                 failAll(with: error)
+                reportDrop()
                 return
             }
         }
@@ -308,12 +334,22 @@ actor T3Client {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
+            if let socket, unansweredPings >= 3 {
+                socket.cancel(with: .abnormalClosure, reason: nil)
+                self.socket = nil
+                failAll(with: T3ClientError.connectionClosed)
+                reportDrop()
+                return
+            }
+            unansweredPings += 1
             sendRaw(#"{"_tag":"Ping"}"#)
         }
     }
 
     private func handle(_ data: Data) {
         guard let frame = try? JSONDecoder().decode(RPCFrame.self, from: data) else { return }
+        lastActivityAt = Date()
+        unansweredPings = 0
         switch frame.kind {
         case "Chunk":
             guard let id = frame.requestId else { return }
@@ -361,6 +397,12 @@ actor T3Client {
 
     private func finishStream(id: Int, error: Error) {
         streams.removeValue(forKey: id)?.finish(throwing: error)
+    }
+
+    private func reportDrop() {
+        let handler = dropHandler
+        dropHandler = nil
+        handler?()
     }
 
     private func failAll(with error: Error) {

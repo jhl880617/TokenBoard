@@ -152,7 +152,7 @@ struct TokenBoardOnboardingView: View {
                             RoundedRectangle(cornerRadius: 22, style: .continuous)
                                 .fill(BoardTheme.accent.opacity(0.12))
                                 .frame(width: 68, height: 68)
-                            ClaudeGlyph.code.sized(30)
+                            ClaudeGlyph.code.sized(25)
                                 .foregroundStyle(BoardTheme.accent)
                         }
                         .accessibilityHidden(true)
@@ -267,8 +267,7 @@ struct TokenBoardOnboardingView: View {
             }
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 13, weight: .medium))
+                ClaudeGlyph.terminal.sized(13)
                 Text("tbcode link")
                     .font(.system(size: 14, weight: .medium, design: .monospaced))
                 Spacer(minLength: 0)
@@ -585,8 +584,7 @@ struct TokenBoardOnboardingView: View {
                     }
                     Spacer(minLength: 8)
                     if selectedModel == fallbackModel || selectedModel.isEmpty {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 15, weight: .semibold))
+                        ClaudeGlyph.check.sized(13)
                             .foregroundStyle(BoardTheme.accent)
                     }
                 }
@@ -617,8 +615,7 @@ struct TokenBoardOnboardingView: View {
                             }
                             Spacer(minLength: 8)
                             if selectedModel == model.id {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 15, weight: .semibold))
+                                ClaudeGlyph.check.sized(13)
                                     .foregroundStyle(BoardTheme.accent)
                             }
                         }
@@ -730,8 +727,10 @@ struct TokenBoardOnboardingView: View {
                         if loadingPhoto {
                             ProgressView().controlSize(.small)
                         } else {
-                            Image(systemName: "photo")
-                                .font(.system(size: 20, weight: .medium))
+                            Image("CodeMenuPhoto")
+                                .renderingMode(.template)
+                                .resizable().scaledToFit()
+                                .frame(width: 21, height: 21)
                                 .foregroundStyle(ClaudePalette.secondaryInk)
                         }
                     }

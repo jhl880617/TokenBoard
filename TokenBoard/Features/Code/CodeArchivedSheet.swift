@@ -19,7 +19,7 @@ struct CodeArchivedSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
             }
-            .background(ClaudePalette.canvas)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
                 if archived.isEmpty {
                     Text("没有已归档的会话")
@@ -27,13 +27,7 @@ struct CodeArchivedSheet: View {
                         .foregroundStyle(ClaudePalette.placeholderInk)
                 }
             }
-            .navigationTitle("已归档")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭已归档") { dismiss() }
-                }
-            }
+            .appTitledHeader("已归档", leadingLabel: "关闭已归档") { EmptyView() }
         }
         .presentationBackground(ClaudePalette.canvas)
         .task { await store.loadArchivedSessions() }
@@ -41,12 +35,14 @@ struct CodeArchivedSheet: View {
 
     private func row(_ session: CodeSessionSummary) -> some View {
         HStack(spacing: 12) {
+            CodeHarnessIcon(engine: session.engine, driver: session.engineDriver, size: 18)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.title)
+                Text(session.title.isEmpty ? "未命名编程会话" : session.title)
                     .font(BoardFont.sans(15))
                     .foregroundStyle(ClaudePalette.ink)
                     .lineLimit(1)
-                Text(session.projectName.isEmpty ? session.engine : session.projectName)
+                Text(session.projectName.isEmpty ? session.engineDisplayName : session.projectName)
                     .font(BoardFont.mono(11))
                     .foregroundStyle(ClaudePalette.placeholderInk)
                     .lineLimit(1)

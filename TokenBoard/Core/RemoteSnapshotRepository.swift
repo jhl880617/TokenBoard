@@ -173,20 +173,11 @@ enum ConnectionSettings {
         let tunnel = cleanValidURL(tunnelURLText)
         let primary = cleanValidURL(urlText)
 
-        let rawList: [String?]
-        switch routeMode {
-        case .auto:
-            rawList = [lan, tailscale, tunnel, primary]
-        case .lan:
-            rawList = [lan, tailscale, tunnel, primary]
-        case .tailscale:
-            rawList = [tailscale, tunnel, lan, primary]
-        case .tunnel:
-            rawList = [tunnel, tailscale, lan, primary]
-        }
+        // 不再让用户选路：一律自动——局域网 → Tailscale → 隧道 → 旧地址。
+        let rawList: [String?] = [lan, tailscale, tunnel, primary]
 
         var seen = Set<String>()
-        let ordered = preferLANWhenAvailable ? [lan] + rawList : rawList
+        let ordered = rawList
         return ordered.compactMap { candidate in
             guard let candidate, !candidate.isEmpty, seen.insert(candidate).inserted else { return nil }
             return candidate

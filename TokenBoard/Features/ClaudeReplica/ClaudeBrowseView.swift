@@ -160,7 +160,7 @@ struct ClaudeBrowseView: View {
                     store.toggleProjectPin(project.id)
                     ClaudeHaptics.impact()
                 } label: {
-                    (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(26)
+                    (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(25)
                         .offset(x: 2)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -196,7 +196,7 @@ struct ClaudeBrowseView: View {
                         }
                     }
                 } label: {
-                    ClaudeGlyph.search.sized(16.5)
+                    ClaudeGlyph.search.sized(17)
                         .foregroundStyle(searching ? BoardTheme.accent : ClaudePalette.iconInk)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -209,7 +209,7 @@ struct ClaudeBrowseView: View {
                         Label("已归档", image: "ClaudeIconMenuArchive").tag(true)
                     }
                 } label: {
-                    ClaudeGlyph.filter.sized(16.5)
+                    ClaudeGlyph.filter.sized(17)
                         .foregroundStyle(showArchivedProjects ? BoardTheme.accent : ClaudePalette.iconInk)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -404,7 +404,7 @@ struct ClaudeBrowseView: View {
             navigate { store.mode = .project(project.id, fromList: true) }
         } label: {
             HStack(spacing: 14) {
-                ClaudeGlyph.projects.sized(18)
+                ClaudeGlyph.projects.sized(17)
                     .foregroundStyle(project.accentColor)
                     .frame(width: 24, height: 24)
                     .accessibilityHidden(true)
@@ -512,7 +512,7 @@ struct ClaudeBrowseView: View {
     private func emptyState(icon: ClaudeGlyph, title: String, subtitle: String? = nil) -> some View {
         VStack(spacing: 6) {
             Group {
-                if icon == .artifacts { icon.sized(20.5) } else { icon.image }
+                if icon == .artifacts { icon.sized(20) } else { icon.image }
             }
                 .foregroundStyle(ClaudePalette.secondaryInk)
                 .frame(width: 48, height: 48)
@@ -788,8 +788,7 @@ struct ClaudeProjectEditorSheet: View {
                                             Circle()
                                                 .strokeBorder(option.color, lineWidth: 2)
                                                 .frame(width: 36, height: 36)
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 11.5, weight: .bold))
+                                            ClaudeGlyph.check.sized(11)
                                                 .foregroundStyle(.white)
                                         }
                                     }
@@ -839,30 +838,19 @@ struct ClaudeProjectEditorSheet: View {
             .scrollDismissesKeyboard(.interactively)
             .foregroundStyle(ClaudePalette.ink)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle(request.project == nil ? "新建项目" : "编辑详情")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭编辑") {
+            .appTitledHeader(request.project == nil ? "新建项目" : "编辑详情", leadingLabel: "关闭编辑") {
+                AppHeaderSaveButton(label: "保存项目", canSave: canSave) {
+                    if let project = store.saveProject(
+                        title: title,
+                        description: details,
+                        colorKey: selectedColorKey,
+                        id: request.project?.id
+                    ) {
+                        let isNew = request.project == nil
                         dismiss()
+                        if isNew { onCreated(project) }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    ClaudeToolbarSaveButton(accessibilityLabel: "保存项目", canSave: canSave) {
-                        if let project = store.saveProject(
-                            title: title,
-                            description: details,
-                            colorKey: selectedColorKey,
-                            id: request.project?.id
-                        ) {
-                            ClaudeHaptics.impact()
-                            let isNew = request.project == nil
-                            dismiss()
-                            if isNew { onCreated(project) }
-                        }
-                    }
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .presentationBackground(ClaudePalette.canvas)
@@ -935,22 +923,11 @@ private struct ClaudeProjectInstructionsSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("项目指令")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭项目指令") {
-                        dismiss()
-                    }
+            .appTitledHeader("项目指令", leadingLabel: "关闭项目指令") {
+                AppHeaderSaveButton(label: "保存项目指令", canSave: canSave) {
+                    store.updateProjectInstructions(projectID, instructions: instructionsText)
+                    dismiss()
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    ClaudeToolbarSaveButton(accessibilityLabel: "保存项目指令", canSave: canSave) {
-                        store.updateProjectInstructions(projectID, instructions: instructionsText)
-                        ClaudeHaptics.impact()
-                        dismiss()
-                    }
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .presentationDetents([.medium, .large])
@@ -1015,8 +992,7 @@ private struct ClaudeProjectFilesSheet: View {
                                             }
                                         } label: {
                                             HStack(spacing: 10) {
-                                                Image(systemName: "doc.text")
-                                                    .font(.system(size: 16))
+                                                ClaudeGlyph.file.sized(17)
                                                     .foregroundStyle(ClaudePalette.mutedInk)
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text(file.name)
@@ -1037,7 +1013,7 @@ private struct ClaudeProjectFilesSheet: View {
                                             ClaudeHaptics.impact()
                                             store.removeProjectFile(projectID, fileID: file.id)
                                         } label: {
-                                            ClaudeGlyph.trash.sized(16)
+                                            ClaudeGlyph.trash.sized(15)
                                                 .foregroundStyle(ClaudePalette.destructive)
                                                 .frame(width: 36, height: 36)
                                                 .contentShape(Rectangle())
@@ -1070,15 +1046,7 @@ private struct ClaudeProjectFilesSheet: View {
                 .padding(.bottom, 28)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("项目文件")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭项目文件") {
-                        dismiss()
-                    }
-                }
-            }
+            .appTitledHeader("项目文件", leadingLabel: "关闭项目文件") { EmptyView() }
             .fileImporter(
                 isPresented: $showingImporter,
                 allowedContentTypes: [.plainText, .sourceCode, .json, .xml, .commaSeparatedText, .html],
@@ -1190,7 +1158,7 @@ private struct ClaudeProjectMemorySheet: View {
                                             ClaudeHaptics.impact()
                                             store.removeProjectMemory(projectID, at: index)
                                         } label: {
-                                            ClaudeGlyph.close.sized(12)
+                                            ClaudeGlyph.close.sized(11)
                                                 .foregroundStyle(ClaudePalette.secondaryInk)
                                                 .frame(width: 32, height: 32)
                                                 .contentShape(Rectangle())
@@ -1238,14 +1206,14 @@ private struct ClaudeProjectMemorySheet: View {
                                         onSelectSession(session)
                                     } label: {
                                         HStack(spacing: 12) {
-                                            ClaudeGlyph.chat.sized(16)
+                                            ClaudeGlyph.chat.sized(15)
                                                 .foregroundStyle(ClaudePalette.mutedInk)
                                             Text(BoardFont.isolatingFallbacks(store.displayTitle(for: session)))
                                                 .font(BoardFont.sans(15.5))
                                                 .foregroundStyle(ClaudePalette.ink)
                                                 .lineLimit(1)
                                             Spacer()
-                                            ClaudeGlyph.chevron.sized(12)
+                                            ClaudeGlyph.chevron.sized(11)
                                                 .foregroundStyle(ClaudePalette.placeholderInk)
                                         }
                                         .padding(.horizontal, 18)
@@ -1268,15 +1236,7 @@ private struct ClaudeProjectMemorySheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .navigationTitle("项目记忆")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ClaudeToolbarCloseButton(accessibilityLabel: "关闭项目记忆") {
-                        dismiss()
-                    }
-                }
-            }
+            .appTitledHeader("项目记忆", leadingLabel: "关闭项目记忆") { EmptyView() }
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(38)

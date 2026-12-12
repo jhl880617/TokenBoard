@@ -63,8 +63,23 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
     case code
 
     static let orderPreferenceKey = "claudeDockTabOrder"
+    static let hiddenPreferenceKey = "claudeDockHiddenTabs"
     static let defaultOrder: [ClaudeDockTab] = [.chat, .projects, .usage, .code]
     static var defaultOrderRaw: String { defaultOrder.map(\.rawValue).joined(separator: ",") }
+
+    /// 消息与用量固定显示，仅项目与 Code 支持在设置里隐藏。
+    var canHide: Bool {
+        self != .chat && self != .usage
+    }
+
+    static func hiddenSet(raw: String) -> Set<ClaudeDockTab> {
+        var set = Set<ClaudeDockTab>()
+        for part in raw.split(separator: ",") {
+            guard let tab = ClaudeDockTab(rawValue: String(part)), tab.canHide else { continue }
+            set.insert(tab)
+        }
+        return set
+    }
 
     /// 读取设置页里保存的顺序，缺失的标签补在末尾。
     static func ordered(raw: String) -> [ClaudeDockTab] {
@@ -77,6 +92,11 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
             result.append(tab)
         }
         return result
+    }
+
+    static func visibleTabs(orderRaw: String, hiddenRaw: String) -> [ClaudeDockTab] {
+        let hidden = hiddenSet(raw: hiddenRaw)
+        return ordered(raw: orderRaw).filter { !hidden.contains($0) }
     }
 
     var id: String { rawValue }
@@ -494,15 +514,45 @@ struct ClaudeChatMarkdownExport: Transferable {
 }
 
 enum ClaudeDateParser {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static let fractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    nonisolated(unsafe) private static let standardFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+    nonisolated(unsafe) private static let hhmmFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+    nonisolated(unsafe) private static let monthDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d"
+        return formatter
+    }()
+
     static func parse(_ value: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: value) {
-            return date
-        }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value)
+        guard !value.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return fractionalFormatter.date(from: value) ?? standardFormatter.date(from: value)
+    }
+
+    static func formatHHmm(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return hhmmFormatter.string(from: date)
+    }
+
+    static func formatMonthDay(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return monthDayFormatter.string(from: date)
     }
 }
 

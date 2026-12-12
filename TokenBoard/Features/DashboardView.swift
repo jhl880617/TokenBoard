@@ -102,7 +102,7 @@ struct DashboardView: View {
                                                 .foregroundStyle(ClaudePalette.tertiaryInk)
                                         }
                                         Spacer()
-                                        ClaudeGlyph.chevron.sized(12)
+                                        ClaudeGlyph.chevron.sized(11)
                                             .foregroundStyle(ClaudePalette.tertiaryInk)
                                     }
                                     .padding(.horizontal, 18)
@@ -156,7 +156,7 @@ struct DashboardView: View {
                             ClaudeHaptics.impact()
                             showsPricingPage = true
                         } label: {
-                            ClaudeGlyph.bill.sized(19)
+                            ClaudeGlyph.bill.sized(20)
                                 .foregroundStyle(ClaudePalette.iconInk)
                         }
                     }
@@ -181,7 +181,7 @@ struct DashboardView: View {
                         ClaudeHaptics.impact()
                         showsPricingPage = true
                     } label: {
-                        ClaudeGlyph.bill.sized(19)
+                        ClaudeGlyph.bill.sized(20)
                             .foregroundStyle(ClaudePalette.iconInk)
                     }
                     .accessibilityLabel("模型价格")
@@ -333,7 +333,7 @@ struct ConnectionNoticeBanner: View {
                 Button(action: action) {
                     HStack(spacing: 8) {
                         text
-                        ClaudeGlyph.chevron.sized(10)
+                        ClaudeGlyph.chevron.sized(11)
                     }
                     .padding(.trailing, 12)
                     .contentShape(Rectangle())
@@ -344,8 +344,7 @@ struct ConnectionNoticeBanner: View {
             }
             if let onDismiss {
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
+                    ClaudeGlyph.close.sized(13)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -385,7 +384,7 @@ private struct ProviderGroupedRow: View {
                     }
                 }
                 Spacer()
-                ClaudeGlyph.chevron.sized(12)
+                ClaudeGlyph.chevron.sized(11)
                     .foregroundStyle(ClaudePalette.tertiaryInk)
             }
             if windows.isEmpty {
@@ -536,7 +535,7 @@ private struct CompactBalanceRow: View {
                         .font(BoardFont.sans(12))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                 }
-                ClaudeGlyph.chevron.sized(12)
+                ClaudeGlyph.chevron.sized(11)
                     .foregroundStyle(ClaudePalette.tertiaryInk)
             }
             if let remaining = account.remainingFraction {

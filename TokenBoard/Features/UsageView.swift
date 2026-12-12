@@ -139,14 +139,14 @@ struct UsageView: View {
                         Button {
                             selectedProviderID = nil
                         } label: {
-                            if activeSelection == nil { Label("全部来源", systemImage: "checkmark") }
+                            if activeSelection == nil { Label("全部来源", image: "ClaudeIconCheck") }
                             else { Text("全部来源") }
                         }
                         ForEach(availableProviders, id: \.id) { provider in
                             Button {
                                 selectedProviderID = provider.id
                             } label: {
-                                if activeSelection == provider.id { Label(provider.name, systemImage: "checkmark") }
+                                if activeSelection == provider.id { Label(provider.name, image: "ClaudeIconCheck") }
                                 else { Text(provider.name) }
                             }
                         }

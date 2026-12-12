@@ -76,6 +76,8 @@ struct TokenBoardApp: App {
                     WidgetProofHost(showUsed: ProcessInfo.processInfo.arguments.contains("--widget-proof-used"))
                 } else if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--chart-proof-") }) {
                     ChartProofHost(showRange: ProcessInfo.processInfo.arguments.contains("--chart-proof-range"))
+                } else if ProcessInfo.processInfo.arguments.contains("--icon-audit") {
+                    IconAuditView()
                 } else {
                     AppShell(store: store, quotaReminders: quotaReminders)
                 }
@@ -103,7 +105,7 @@ struct TokenBoardApp: App {
                 .onChange(of: appearance) { _, _ in try? SharedStorage.publishSettings(); WidgetCenter.shared.reloadAllTimelines() }
                 .task {
                     #if DEBUG
-                    if ProcessInfo.processInfo.arguments.contains("--refresh-proof") || ProcessInfo.processInfo.arguments.contains("--usage-proof") || ProcessInfo.processInfo.arguments.contains("--widget-proof") || ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--chart-proof-") }) {
+                    if ProcessInfo.processInfo.arguments.contains("--refresh-proof") || ProcessInfo.processInfo.arguments.contains("--usage-proof") || ProcessInfo.processInfo.arguments.contains("--widget-proof") || ProcessInfo.processInfo.arguments.contains("--icon-audit") || ProcessInfo.processInfo.arguments.contains("--settings-proof") || ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--chart-proof-") }) {
                         splashTransitionStartedAt = .now
                         splashVisible = false
                         return
