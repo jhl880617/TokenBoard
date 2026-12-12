@@ -24,13 +24,13 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## 系统与开源图标
 
-设置页、底部栏、会话与操作图标均使用 Apple SF Symbols 及按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权的 Solar Icon Set（作者 480 Design）。
+App 内主要操作、导航、会话与设置图标采用 [Hugeicons](https://hugeicons.com/) 免费矢量图标集（MIT License），统一 1.5pt 线宽矢量 SVG 资产；底部标签栏及部分旧设置图标保留 Solar Icon Set（作者 480 Design，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权）。
 
 WorkBuddy、良心云、默认中转站图标与 App 标志来自 TokenBoard 自有图形资源。
 
 ## Solar 设置图标
 
-设置页和标签栏图标来自 Solar Icon Set，作者 480 Design，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权；素材已调整 SVG ID、可配置颜色及导出尺寸，图形几何保持原样。[原始图标集](https://www.figma.com/community/file/1166831539721848736)，完整许可见 App 内 `SolarIcons-LICENSE.txt`。
+底部标签栏及部分设置图标来自 Solar Icon Set，作者 480 Design，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权；素材已调整 SVG ID、可配置颜色及导出尺寸，图形几何保持原样。[原始图标集](https://www.figma.com/community/file/1166831539721848736)，完整许可见 App 内 `SolarIcons-LICENSE.txt`。
 
 ## Devin 图标
 
