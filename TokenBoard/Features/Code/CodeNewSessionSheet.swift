@@ -9,6 +9,7 @@ struct CodeNewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedCwd = ""
     @State private var selectedEngine = ""
+    @State private var followsDefault = true
     @State private var thinking: CodeThinkingLevel? = nil
     @State private var modelID: String?
     @State private var showsModelPicker = false
@@ -23,21 +24,25 @@ struct CodeNewSessionSheet: View {
         let isNoProject: Bool
     }
 
-    /// 隐藏未使用或未就绪的 CLI：有历史会话时仅保留用过的就绪 CLI，否则显示所有就绪 CLI。
+    private var selectedProjectID: String? {
+        store.projects.first { $0.workspaceRoot == selectedCwd }?.id
+    }
+
+    private func selectDefaultEngine() {
+        let engines = visibleEngines.map(\.engine)
+        let preferred = store.defaultEngine(project: selectedProjectID)
+        selectedEngine = [preferred, initialEngine].compactMap { $0 }.first(where: engines.contains) ?? engines.first ?? ""
+        modelID = nil
+        thinking = nil
+    }
+
     private var visibleEngines: [CodeEngineStatus] {
-        let ready = store.hostStatus?.engines.filter(\.ready) ?? []
-        guard !ready.isEmpty else { return [] }
-        var used = Set(store.sessions.map(\.engine))
-        if let initialEngine, !initialEngine.isEmpty { used.insert(initialEngine) }
-        if !selectedEngine.isEmpty { used.insert(selectedEngine) }
-        guard !used.isEmpty else { return ready }
-        let filtered = ready.filter { used.contains($0.engine) }
-        return filtered.isEmpty ? ready : filtered
+        store.readyEngines(project: selectedProjectID)
     }
 
     /// 仅展示当前已就绪 CLI 的 T3 收藏模型，一键同时选定 CLI 与模型。
     private var quickFavorites: [CodeFavoriteModel] {
-        store.activeFavoriteModels
+        store.activeFavoriteModels(project: selectedProjectID)
     }
 
     /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
@@ -76,23 +81,7 @@ struct CodeNewSessionSheet: View {
     }
 
     private var selectedModelDisplayName: String {
-        if let option = store.availableModels.first(where: {
-            $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
-        }) {
-            return option.displayName
-        }
-        if let fav = store.favoriteModels.first(where: {
-            $0.fullId == modelID || (modelID?.contains("/") == false && $0.modelId == modelID && $0.engine == selectedEngine)
-        }) {
-            return fav.displayName
-        }
-        if let raw = modelID, !raw.isEmpty {
-            if let slash = raw.lastIndex(of: "/") {
-                return String(raw[raw.index(after: slash)...])
-            }
-            return raw
-        }
-        return "默认模型"
+        store.model(modelID, engine: selectedEngine)?.displayName ?? "默认模型"
     }
 
     var body: some View {
@@ -137,28 +126,37 @@ struct CodeNewSessionSheet: View {
         }
         .presentationBackground(ClaudePalette.canvas)
         .interactiveDismissDisabled(creating)
+        .onChange(of: store.defaultEngine(project: selectedProjectID)) { _, _ in
+            if followsDefault { selectDefaultEngine() }
+        }
+        .onChange(of: visibleEngines.map(\.engine)) { _, engines in
+            guard !engines.isEmpty, followsDefault || !engines.contains(selectedEngine) else { return }
+            selectDefaultEngine()
+        }
+        .onChange(of: store.models(for: selectedEngine).map(\.fullId)) { _, visible in
+            if let modelID, !visible.contains(modelID) {
+                self.modelID = nil
+                thinking = nil
+            }
+        }
         .sheet(isPresented: $showsModelPicker) {
             CodeModelSelectionSheet(
                 store: store,
                 modelID: modelID,
                 thinking: thinking,
                 allowsDefaultModel: true,
+                projectID: selectedProjectID,
                 engine: selectedEngine.isEmpty ? nil : selectedEngine,
                 onSelectEngine: { newEngine in
                     if !newEngine.isEmpty { selectedEngine = newEngine }
                 }
             ) { id, resolvedLevel in
+                followsDefault = false
                 modelID = id
                 thinking = CodeThinkingLevel.optionalFromServer(resolvedLevel)
             }
         }
         .task {
-            let engines = visibleEngines
-            if let initialEngine, engines.contains(where: { $0.engine == initialEngine }) {
-                selectedEngine = initialEngine
-            } else if let first = engines.first {
-                selectedEngine = first.engine
-            }
             if selectedCwd.isEmpty {
                 let preferred = initialCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let preferred, !preferred.isEmpty, projectChoices.contains(where: { $0.cwd == preferred }) {
@@ -168,6 +166,7 @@ struct CodeNewSessionSheet: View {
                 }
             }
             await store.loadFavoriteModels()
+            if selectedEngine.isEmpty { selectDefaultEngine() }
         }
     }
 
@@ -179,10 +178,10 @@ struct CodeNewSessionSheet: View {
                         && (modelID == fav.fullId || modelID == fav.modelId)
                     Button {
                         ClaudeHaptics.impact()
+                        followsDefault = false
                         selectedEngine = fav.engine
                         modelID = fav.fullId
                         thinking = nil
-                        Task { await store.loadModels(engine: fav.engine) }
                     } label: {
                         HStack(spacing: 6) {
                             CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 14)
@@ -219,7 +218,7 @@ struct CodeNewSessionSheet: View {
     }
 
     private var engineReady: Bool {
-        store.hostStatus?.engines.contains { $0.engine == selectedEngine && $0.ready } ?? false
+        visibleEngines.contains { $0.engine == selectedEngine } && !store.allModelsHidden(for: selectedEngine)
     }
 
     private var engineCard: some View {
@@ -239,6 +238,7 @@ struct CodeNewSessionSheet: View {
                     Button {
                         guard eng.engine != selectedEngine else { return }
                         ClaudeHaptics.impact()
+                        followsDefault = false
                         selectedEngine = eng.engine
                         modelID = nil
                         thinking = nil
@@ -278,7 +278,10 @@ struct CodeNewSessionSheet: View {
                 Button {
                     guard !isSelected else { return }
                     ClaudeHaptics.impact()
+                    guard selectedCwd != item.cwd else { return }
+                    followsDefault = true
                     selectedCwd = item.cwd
+                    selectDefaultEngine()
                 } label: {
                     HStack(spacing: 12) {
                         CodeProjectIconView(
@@ -317,15 +320,13 @@ struct CodeNewSessionSheet: View {
                 ClaudeHaptics.impact()
                 showsModelPicker = true
             } label: {
-                let selectedOption = store.availableModels.first {
-                    $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
-                }
+                let selectedOption = store.model(modelID, engine: selectedEngine)
                 let supported = CodeThinkingLevel.supportedCases(for: selectedOption)
                 HStack(spacing: 6) {
                     Text("模型与思考")
                         .foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer(minLength: 8)
-                    Text(selectedModelDisplayName)
+                    Text(store.allModelsHidden(for: selectedEngine) ? "模型已全部隐藏" : selectedModelDisplayName)
                         .lineLimit(1)
                     if let level = thinking, !supported.isEmpty, supported.contains(level) {
                         Text(level.title).foregroundStyle(ClaudePalette.secondaryInk)
@@ -350,9 +351,7 @@ struct CodeNewSessionSheet: View {
         creating = true
         requestError = nil
         Task {
-            let model = store.availableModels.first {
-                $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
-            }
+            let model = store.model(modelID, engine: selectedEngine)
             if let sid = await store.createSession(
                 cwd: selectedCwd, engine: selectedEngine, model: modelID,
                 thinkingLevel: thinking?.resolvedForModel(model), title: nil
@@ -367,9 +366,11 @@ struct CodeNewSessionSheet: View {
     }
 }
 
-/// T3 风格模型选择器：置顶跨 CLI「收藏模型」快切列表 + 每行行内星标（与 T3 `settings.favoriteModels` 双向同步）+ 底部思考强度档位条。
+/// T3 风格模型选择器：置顶跨 CLI「收藏模型」快切列表 + 每行行内星标（与 T3 `settings.favorites` 双向同步）+ 底部思考强度档位条。
 struct CodeModelSelectionSheet: View {
     @Bindable var store: CodeStore
+    let projectID: String?
+    let originalModelID: String?
     let requiresImages: Bool
     let allowsDefaultModel: Bool
     let engine: String?
@@ -387,11 +388,14 @@ struct CodeModelSelectionSheet: View {
         thinking: CodeThinkingLevel?,
         requiresImages: Bool = false,
         allowsDefaultModel: Bool = false,
+        projectID: String? = nil,
         engine: String? = nil,
         onSelectEngine: ((String) -> Void)? = nil,
         onSave: @escaping (String?, String?) -> Void
     ) {
         self.store = store
+        self.projectID = projectID
+        self.originalModelID = modelID
         self.requiresImages = requiresImages
         self.allowsDefaultModel = allowsDefaultModel
         self.engine = engine
@@ -403,23 +407,23 @@ struct CodeModelSelectionSheet: View {
     }
 
     private var selectedModel: CodeModelOption? {
-        store.availableModels.first {
-            $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
-        }
+        filteredModels.first { $0.fullId == modelID || $0.id == modelID }
     }
 
     private var levels: [CodeThinkingLevel] { CodeThinkingLevel.supportedCases(for: selectedModel) }
 
     private var readyEngines: [CodeEngineStatus] {
-        store.hostStatus?.engines.filter(\.ready) ?? []
+        store.readyEngines(project: projectID)
     }
 
     private var visibleFavorites: [CodeFavoriteModel] {
-        store.activeFavoriteModels
+        store.activeFavoriteModels(project: projectID)
     }
 
     private var filteredModels: [CodeModelOption] {
-        store.availableModels.filter { !requiresImages || $0.supportsImages != false }
+        guard let activeEngine, readyEngines.contains(where: { $0.engine == activeEngine }) else { return [] }
+        let retained = !allowsDefaultModel && activeEngine == engine ? originalModelID : nil
+        return store.models(for: activeEngine, retaining: retained).filter { !requiresImages || $0.supportsImages != false }
     }
 
     private var displayedThinking: CodeThinkingLevel? {
@@ -431,9 +435,8 @@ struct CodeModelSelectionSheet: View {
     }
 
     private var canConfirm: Bool {
-        if allowsDefaultModel { return true }
-        if selectedModel != nil { return true }
-        return !(modelID?.isEmpty ?? true)
+        guard readyEngines.contains(where: { $0.engine == activeEngine }) else { return false }
+        return selectedModel != nil || (allowsDefaultModel && modelID == nil)
     }
 
     private func engineLabel(for instanceId: String) -> String {
@@ -454,12 +457,8 @@ struct CodeModelSelectionSheet: View {
 
     private func selectFavorite(_ favorite: CodeFavoriteModel) {
         ClaudeHaptics.impact()
-        let engineChanged = favorite.engine != activeEngine
         activeEngine = favorite.engine
         modelID = favorite.fullId
-        if engineChanged {
-            Task { await store.loadModels(engine: favorite.engine) }
-        }
     }
 
     private func confirmSelection() {
@@ -532,7 +531,13 @@ struct CodeModelSelectionSheet: View {
         }
         .task {
             store.favoriteSyncError = nil
-            await store.loadModels(force: true, engine: activeEngine)
+            await store.loadModels()
+        }
+        .onChange(of: readyEngines.map(\.engine), initial: true) { _, ids in
+            guard let first = ids.first, !ids.contains(activeEngine ?? "") else { return }
+            activeEngine = first
+            modelID = nil
+            thinking = nil
         }
         .onChange(of: selectedModel?.fullId) { _, _ in
             if !levels.isEmpty, let thinking, !levels.contains(thinking) {
@@ -608,10 +613,8 @@ struct CodeModelSelectionSheet: View {
                         guard activeEngine != eng.engine else { return }
                         ClaudeHaptics.impact()
                         activeEngine = eng.engine
-                        if !allowsDefaultModel {
-                            modelID = nil
-                        }
-                        Task { await store.loadModels(engine: eng.engine) }
+                        modelID = nil
+                        thinking = nil
                     } label: {
                         HStack(spacing: 5) {
                             CodeHarnessIcon(engine: eng.engine, driver: eng.driver, size: 13)
@@ -689,7 +692,7 @@ struct CodeModelSelectionSheet: View {
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     } else {
                         Button("重新载入模型") {
-                            Task { await store.loadModels(force: true, engine: activeEngine) }
+                            Task { await store.loadModels() }
                         }
                         .font(BoardFont.sans(14.5, weight: .medium))
                         .foregroundStyle(BoardTheme.accent)

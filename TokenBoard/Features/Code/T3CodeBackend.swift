@@ -8,6 +8,7 @@ enum T3CodeError: LocalizedError, Sendable {
     case invalidResponse
     case disconnected
     case timeout
+    case modelUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +23,8 @@ enum T3CodeError: LocalizedError, Sendable {
             return "T3 返回格式异常"
         case .disconnected:
             return "T3 连接已断开，正在重连。"
+        case .modelUnavailable:
+            return "当前模型已隐藏或不可用，请重新选择模型。"
         case .timeout:
             return "T3 响应超时，请稍后重试。"
         }
@@ -144,7 +147,17 @@ actor T3CodeBackend {
     private var projectsById: [String: CodeJSONValue] = [:]
     private var hasShellSnapshot = false
     private var configDeadline = ContinuousClock.now
-    private var config: CodeJSONValue?
+    private var config: CodeJSONValue? {
+        didSet { cachedCatalog = nil }
+    }
+    private var cachedCatalog: CodeModelCatalog?
+    private var catalog: CodeModelCatalog? {
+        if let cachedCatalog { return cachedCatalog }
+        guard let config else { return nil }
+        let value = T3Mapping.modelCatalog(config: config)
+        cachedCatalog = value
+        return value
+    }
     private var threadStreams: [String: ThreadStream] = [:]
     private var approvalContexts: [String: T3Mapping.ApprovalContext] = [:]
     private var shellConsumers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -285,7 +298,7 @@ actor T3CodeBackend {
         status: CodeHostStatus,
         route: String,
         list: CodeSessionsListResponse,
-        favoriteModels: [CodeFavoriteModel]
+        catalog: CodeModelCatalog?
     )? {
         guard client != nil, hasShellSnapshot else { return nil }
         let threads = Array(rows.values) + Array(archivedRows.values)
@@ -303,12 +316,11 @@ actor T3CodeBackend {
                 return lhs.updatedAt > rhs.updatedAt
             }
         let projects = T3Mapping.projects(shell: shellValue(), sessions: sessions)
-        let favorites = T3Mapping.favoriteModels(config: config)
         return (
             status,
             routeLabel,
             CodeSessionsListResponse(sessions: sessions, unavailableEngines: nil, projects: projects),
-            favorites
+            catalog
         )
     }
 
@@ -1084,26 +1096,9 @@ actor T3CodeBackend {
             return
         }
         guard let payload = value.field("payload") else { return }
-        if let settings = payload.field("settings"), var current = config?.objectValue {
-            current["settings"] = settings
-            config = .object(current)
-            notifyShellObservers()
-            return
-        }
-        let providers = payload.t3Array("providers")
-        guard !providers.isEmpty, var current = config?.objectValue else { return }
-        var existing = current["providers"]?.arrayValue ?? []
-        for update in providers {
-            guard let id = update.t3String("instanceId"),
-                  let index = existing.firstIndex(where: { $0.t3String("instanceId") == id }) else { continue }
-            var provider = existing[index].objectValue ?? [:]
-            for key in ["status", "message", "enabled", "installed", "auth", "checkedAt", "usageLimits", "models", "slashCommands", "skills", "displayName", "version", "supportedRuntimeModes", "showInteractionModeToggle"] {
-                if let value = update.field(key) { provider[key] = value }
-            }
-            existing[index] = .object(provider)
-        }
-        current["providers"] = .array(existing)
-        config = .object(current)
+        guard config != nil, payload.field("settings") != nil || payload.field("sparseSettings") != nil
+                || payload.field("providers") != nil else { return }
+        config = mergedConfig(base: config, incoming: payload)
         notifyShellObservers()
         notifyUsageAccountsObservers()
     }
@@ -1616,7 +1611,7 @@ actor T3CodeBackend {
             timeline: timelineItems(threadId: threadId, state: state),
             pendingApprovals: approvals,
             commands: T3Mapping.commands(config: config, provider: summary.engine),
-            models: T3Mapping.models(config: config, provider: summary.engine),
+            models: catalog?.visible(summary.engine) ?? [],
             latestSeq: state.emitSequence,
             git: nil,
             hasMoreHistory: state.hasMoreHistory,
@@ -1657,24 +1652,21 @@ actor T3CodeBackend {
             .t3String("id")
     }
 
-    private func defaultModelSlug(instanceId: String) -> String? {
-        let models = config?.t3Array("providers")
-            .first { $0.t3String("instanceId") == instanceId }?
-            .t3Array("models") ?? []
-        if let preferred = models.first(where: { $0.t3Bool("isDefault") == true }) {
-            return preferred.t3String("slug")
-        }
-        return models.first?.t3String("slug")
-    }
-
     private func modelSelection(
         engine: String,
         model: String?,
         thinkingLevel: String?,
         existing: CodeJSONValue? = nil
-    ) -> (instanceId: String, json: CodeJSONValue) {
+    ) throws -> (instanceId: String, json: CodeJSONValue) {
         let resolved = resolveModel(engine: engine, model: model)
-        let slug = resolved.slug ?? defaultModelSlug(instanceId: resolved.instanceId) ?? ""
+        let slug = resolved.slug ?? catalog?.preferred(resolved.instanceId)?.id ?? ""
+        let retained = existing?.t3String("instanceId") == resolved.instanceId && existing?.t3String("model") == slug
+        if !retained, let catalog {
+            let records = catalog.models.filter { $0.provider == resolved.instanceId }
+            if !records.isEmpty && !records.contains(where: { $0.id == slug && !$0.isHidden }) {
+                throw T3CodeError.modelUnavailable
+            }
+        }
         var options: [CodeJSONValue] = []
         // 只修改同一模型的思考选项，保留速度档等其他设置。
         if let existing, existing.t3String("instanceId") == resolved.instanceId,
@@ -2018,78 +2010,33 @@ actor T3CodeBackend {
         )
     }
 
-    func listModels(force: Bool, engine: String) async throws -> [CodeModelOption] {
+    func modelCatalog() async throws -> CodeModelCatalog? {
         try await ensureConnected()
         await waitForInitialConfig()
-        return T3Mapping.models(config: config, provider: engine == "all" ? nil : engine)
+        return catalog
     }
 
-    func listFavoriteModels() async throws -> [CodeFavoriteModel] {
+    /// 和桌面端一样，只提交本次改变的星标，不回写整份旧收藏。
+    func setFavorite(_ item: CodeFavoriteModel, favorite: Bool) async throws -> [CodeFavoriteModel] {
         try await ensureConnected()
         await waitForInitialConfig()
-        return T3Mapping.favoriteModels(config: config)
-    }
-
-    /// 把收藏模型列表直接写回 T3 服务端配置（`server.updateSettings`），与桌面/网页端保持同一份数据。
-    func updateFavoriteModels(_ favorites: [CodeFavoriteModel]) async throws -> [CodeFavoriteModel] {
-        try await ensureConnected()
-        await waitForInitialConfig()
-        let (patchKey, encodedFavorites) = encodeFavoriteModelsForServer(favorites)
-        let updatedSettings = try await call(
-            "server.updateSettings",
-            payload: .object([
-                "patch": .object([
-                    patchKey: encodedFavorites,
-                ]),
-            ])
-        )
-        if var current = config?.objectValue {
-            if let settings = updatedSettings.field("settings") {
-                current["settings"] = settings
-            } else if case .object = updatedSettings {
-                current["settings"] = updatedSettings
-            }
+        guard let currentClient = client, config != nil else { throw T3CodeError.disconnected }
+        let response = try await call("server.updateSettings", payload: .object([
+            "patch": T3Mapping.favoritePatch(item, favorite: favorite)
+        ]))
+        guard client === currentClient, var current = config?.objectValue else { throw T3CodeError.disconnected }
+        let settings = response.field("settings") ?? response
+        if let favorites = settings.field("favorites") {
+            var fields = config.flatMap(T3Mapping.settings)?.objectValue ?? [:]
+            fields["favorites"] = favorites
+            current["settings"] = .object(fields)
             config = .object(current)
             notifyShellObservers()
         }
-        let synced = T3Mapping.favoriteModels(config: config)
-        return synced.isEmpty && !favorites.isEmpty ? favorites : synced
-    }
-
-    /// 按 T3 服务端当前 settings 的实际字段与格式编码：优先原生 `settings.favorites` (`[{"provider", "model"}]`)，兼容旧 `favoriteModels`。
-    private func encodeFavoriteModelsForServer(_ favorites: [CodeFavoriteModel]) -> (key: String, value: CodeJSONValue) {
-        let settings = config?.field("settings")
-        let usesLegacyKey = settings?.field("favorites") == nil && settings?.field("favoriteModels") != nil
-        let key = usesLegacyKey ? "favoriteModels" : "favorites"
-        let existing = settings?.field(key)
-        if case .array(let items) = existing, let sample = items.first {
-            switch sample {
-            case .object(let dict):
-                let engineKey = dict["provider"] != nil ? "provider"
-                    : (dict["instanceId"] != nil ? "instanceId"
-                    : (dict["providerInstanceId"] != nil ? "providerInstanceId" : "provider"))
-                let modelKey = dict["model"] != nil ? "model"
-                    : (dict["slug"] != nil ? "slug"
-                    : (dict["modelId"] != nil ? "modelId" : "model"))
-                return (key, .array(favorites.map { fav in
-                    .object([
-                        engineKey: .string(fav.engine),
-                        modelKey: .string(fav.modelId),
-                    ])
-                }))
-            case .string(let raw):
-                let separator = (!raw.contains(":") && raw.contains("/")) ? "/" : ":"
-                return (key, .array(favorites.map { .string("\($0.engine)\(separator)\($0.modelId)") }))
-            default:
-                break
-            }
+        guard let result = catalog?.favorites, result.contains(where: { $0.id == item.id }) == favorite else {
+            throw T3CodeError.invalidResponse
         }
-        return (key, .array(favorites.map { fav in
-            .object([
-                "provider": .string(fav.engine),
-                "model": .string(fav.modelId),
-            ])
-        }))
+        return result
     }
 
     func fetchWorkspaces(browse: String?) async throws -> CodeWorkspacesResponse {
@@ -2260,7 +2207,7 @@ actor T3CodeBackend {
         let provider = config?.t3Array("providers").first { $0.t3String("instanceId") == providerId }
         return CodeSessionResourcesResponse(
             commands: T3Mapping.commands(config: config, provider: providerId),
-            models: T3Mapping.models(config: config, provider: providerId),
+            models: providerId.flatMap { catalog?.visible($0) } ?? [],
             runtimeModes: provider?.t3Array("supportedRuntimeModes").compactMap(\.stringValue) ?? [],
             interactionModes: provider?.t3Bool("showInteractionModeToggle") == true ? ["default", "plan"] : []
         )
@@ -2453,7 +2400,16 @@ actor T3CodeBackend {
         try await ensureConnected()
         await waitForInitialConfig()
         let projectId = try await resolveProject(cwd: cwd)
-        let selection = modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel)
+        guard let catalog, catalog.readyEngines(T3Mapping.engines(config: config), project: projectId)
+            .contains(where: { $0.engine == engine }) else { throw T3CodeError.modelUnavailable }
+        let selection: (instanceId: String, json: CodeJSONValue)
+        if model == nil, thinkingLevel == nil, let preferred = catalog.selection(for: projectId),
+           preferred.t3String("instanceId") == engine {
+            // 复用项目或全局默认设置，包括它指定的思考强度和速度。
+            selection = (engine, preferred)
+        } else {
+            selection = try modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel)
+        }
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedTitle = trimmedTitle.isEmpty ? "新会话" : trimmedTitle
         let result = try await call(
@@ -2810,7 +2766,7 @@ actor T3CodeBackend {
                 reasoningOptionId: reasoningOptionId(selection: current)
             )
         }
-        let selection = modelSelection(
+        let selection = try modelSelection(
             engine: instanceId,
             model: model ?? current?.t3String("model"),
             thinkingLevel: resolvedThinking,

@@ -7,8 +7,7 @@ struct CodeCachedIndexSnapshot: Codable, Sendable {
     var archivedSessions: [CodeSessionSummary]
     var scheduledTasks: [CodeScheduledTask]
     var hostStatus: CodeHostStatus? = nil
-    var availableModels: [CodeModelOption]? = nil
-    var favoriteModels: [CodeFavoriteModel]? = nil
+    // 模型及收藏只从当前主机配置读取，旧索引里的同名字段由解码器忽略。
     var savedAt: Date
 }
 

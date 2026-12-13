@@ -951,13 +951,40 @@ enum T3Mapping {
         return nil
     }
 
-    static func models(config: CodeJSONValue?, provider: String?) -> [CodeModelOption] {
-        guard let config else { return [] }
+    static func settings(_ config: CodeJSONValue) -> CodeJSONValue? {
+        config.field("settings") ?? config.field("sparseSettings")
+    }
+
+    static func modelCatalog(config: CodeJSONValue) -> CodeModelCatalog {
+        let settings = settings(config)
         var result: [CodeModelOption] = []
         for item in config.t3Array("providers") {
             guard let instanceId = item.t3String("instanceId") else { continue }
-            if let provider, !provider.isEmpty, provider != instanceId { continue }
-            for model in item.t3Array("models") {
+            let preferences = settings?.field("providerModelPreferences")?.field(instanceId)
+            let hidden = Set(preferences?.t3Array("hiddenModels").compactMap(\.stringValue) ?? [])
+            let order = preferences?.t3Array("modelOrder").compactMap(\.stringValue) ?? []
+            let rank = Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+            var seen = Set<String>()
+            var models = item.t3Array("models").filter { model in
+                guard let slug = model.t3String("slug"), !slug.isEmpty else { return false }
+                return seen.insert(slug).inserted
+            }
+            if (item.t3String("driver") ?? instanceId) != "antigravity" {
+                let custom = settings?.field("providerInstances")?.field(instanceId)?.field("config")?.t3Array("customModels") ?? []
+                for entry in custom {
+                    guard let slug = (entry.stringValue ?? entry.t3String("slug"))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !slug.isEmpty, slug.count <= 256, seen.insert(slug).inserted else { continue }
+                    var fields = entry.objectValue ?? [:]
+                    fields["slug"] = .string(slug)
+                    fields["isCustom"] = .bool(true)
+                    models.append(.object(fields))
+                }
+            }
+            // 同一优先级保持服务端顺序。排序键和隐藏规则均按实例隔离。
+            if !rank.isEmpty {
+                models.sort { rank[$0.t3String("slug") ?? ""] ?? Int.max < (rank[$1.t3String("slug") ?? ""] ?? Int.max) }
+            }
+            for model in models {
                 guard let slug = model.t3String("slug") else { continue }
                 let descriptor = reasoningDescriptor(model: model)
                 let tmap = descriptor.map(thinkingMap)
@@ -972,12 +999,26 @@ enum T3Mapping {
                         maxTokens: nil,
                         supportsImages: nil,
                         thinkingLevelMap: hasReasoning ? tmap : nil,
-                        defaultThinking: canonicalThinkingLevel(descriptor?.t3String("currentValue"))
+                        defaultThinking: canonicalThinkingLevel(descriptor?.t3String("currentValue")),
+                        isHidden: model.t3Bool("isCustom") != true && hidden.contains(slug),
+                        isDefault: model.t3Bool("isDefault") == true
                     )
                 )
             }
         }
-        return result
+        var catalog = CodeModelCatalog(models: result, favorites: favoriteModels(config: config),
+                                       defaultSelection: settings?.field("defaultModelSelection"))
+        for (id, override) in settings?.t3Object("projectSettingsOverrides") ?? [:] {
+            catalog.projectDefaults[id] = override.objectValue?["defaultModelSelection"]
+            catalog.projectEngines[id] = override.t3Object("providerInstances").compactMapValues { $0.t3Bool("enabled") }
+        }
+        return catalog
+    }
+
+    static func favoritePatch(_ item: CodeFavoriteModel, favorite: Bool) -> CodeJSONValue {
+        .object(["setModelFavorites": .array([.object([
+            "provider": .string(item.engine), "model": .string(item.modelId), "favorite": .bool(favorite)
+        ])])])
     }
 
     /// 解析 T3 服务端配置的收藏模型（兼容 settings.favoriteModels 数组/字典、providers[].favoriteModels 与 model.isFavorite）。
@@ -1022,7 +1063,7 @@ enum T3Mapping {
                         slug = rest
                     }
                 }
-            } else if slug.hasPrefix("\(engine)/") {
+            } else if slug.hasPrefix("\(engine)/"), modelNamesByProvider[engine]?[slug] == nil {
                 slug = String(slug.dropFirst(engine.count + 1))
             }
             if engine.isEmpty {
@@ -1075,9 +1116,10 @@ enum T3Mapping {
             }
         }
 
-        let settings = config.field("settings")
+        let settings = settings(config)
         if let favs = settings?.field("favorites") ?? config.field("favorites") {
             parseFavoriteNode(favs)
+            return result // 空数组同样权威，不能用旧字段复活已取消的收藏。
         }
         if let favs = settings?.field("favoriteModels") ?? config.field("favoriteModels") {
             parseFavoriteNode(favs)
@@ -1133,7 +1175,7 @@ enum T3Mapping {
         guard let config else { return [] }
         return config.t3Array("providers").compactMap { item in
             guard let instanceId = item.t3String("instanceId") else { return nil }
-            let enabled = item.t3Bool("enabled") ?? false
+            let enabled = (item.t3Bool("enabled") ?? false) && item.t3String("availability") != "unavailable"
             let status = item.t3String("status") ?? ""
             let installed = item.t3Bool("installed") ?? false
             var note = item.t3String("message") ?? ""
@@ -1148,7 +1190,8 @@ enum T3Mapping {
                 version: item.t3String("version"),
                 binaryPath: nil,
                 note: note,
-                driver: item.t3String("driver")
+                driver: item.t3String("driver"),
+                availableWhenEnabled: status == "ready" && item.t3String("availability") != "unavailable"
             )
         }
     }

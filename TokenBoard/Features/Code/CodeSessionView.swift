@@ -350,6 +350,7 @@ struct CodeSessionView: View {
                 modelID: session?.model,
                 thinking: optionalThinkingLevel,
                 requiresImages: modelPickerRequiresImages,
+                projectID: session?.projectId,
                 engine: session?.engine
             ) { modelID, level in
                 updateSessionConfig(model: modelID, thinking: level ?? "")
@@ -619,10 +620,7 @@ struct CodeSessionView: View {
     }
 
     private var currentModel: CodeModelOption? {
-        guard let id = session?.model else { return nil }
-        return store.availableModels.first {
-            $0.fullId == id || (!id.contains("/") && $0.id == id)
-        }
+        store.model(session?.model, engine: session?.engine)
     }
 
     private var runtimeModeMenuTitle: String {

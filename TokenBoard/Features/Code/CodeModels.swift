@@ -110,6 +110,7 @@ struct CodeEngineStatus: Codable, Identifiable, Hashable, Sendable {
     let note: String
     var driver: String? = nil
 
+    var availableWhenEnabled: Bool? = nil
     var id: String { engine }
 }
 
@@ -725,6 +726,8 @@ struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {
     var supportsImages: Bool? = nil
     var thinkingLevelMap: [String: String?]? = nil
     var defaultThinking: String? = nil
+    var isHidden = false
+    var isDefault = false
 
     var fullId: String {
         if let provider, !provider.isEmpty {
@@ -848,6 +851,54 @@ struct CodeFavoriteModel: Codable, Identifiable, Hashable, Sendable {
     var displayName: String {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false ? trimmed! : modelId)
+    }
+}
+
+/// 保留原始收藏及隐藏模型的能力，展示和新建只使用可见项。
+struct CodeModelCatalog: Equatable, Sendable {
+    let models: [CodeModelOption]
+    let favorites: [CodeFavoriteModel]
+    var defaultSelection: CodeJSONValue?
+    var projectDefaults: [String: CodeJSONValue] = [:]
+    var projectEngines: [String: [String: Bool]] = [:]
+
+    func readyEngines(_ engines: [CodeEngineStatus], project: String?) -> [CodeEngineStatus] {
+        let overrides = project.flatMap { projectEngines[$0] }
+        return engines.filter { engine in
+            guard let enabled = overrides?[engine.engine] else { return engine.ready }
+            return enabled && (engine.availableWhenEnabled ?? engine.ready)
+        }
+    }
+
+    func selection(for project: String?) -> CodeJSONValue? {
+        // 项目显式指定 null 表示自动选择，不再继承全局默认。
+        let choice = project.flatMap { projectDefaults[$0] } ?? defaultSelection
+        guard let choice, let engine = choice.t3String("instanceId"),
+              project.flatMap({ projectEngines[$0]?[engine] }) != false,
+              let slug = choice.t3String("model"),
+              visible(engine).contains(where: { $0.id == slug }) else { return nil }
+        return choice
+    }
+
+    func visible(_ engine: String?, retaining current: String? = nil) -> [CodeModelOption] {
+        models.filter {
+            (engine == nil || $0.provider == engine) &&
+            (!$0.isHidden || $0.fullId == current || ($0.provider == engine && $0.id == current))
+        }
+    }
+
+    func allHidden(_ engine: String) -> Bool {
+        models.contains { $0.provider == engine } && visible(engine).isEmpty
+    }
+
+    func preferred(_ engine: String) -> CodeModelOption? {
+        let choices = visible(engine)
+        return choices.first(where: \.isDefault) ?? choices.first
+    }
+
+    func visibleFavorites(_ items: [CodeFavoriteModel], ready: Set<String>) -> [CodeFavoriteModel] {
+        let ids = Set(models.lazy.filter { !$0.isHidden }.map(\.fullId))
+        return items.filter { ready.contains($0.engine) && ids.contains($0.fullId) }
     }
 }
 

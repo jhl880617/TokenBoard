@@ -41,8 +41,25 @@ final class CodeStore {
     private static let promptStashKey = "code.promptStash.v1"
     @ObservationIgnored private var pendingFlushTask: Task<Void, Never>?
     var availableCommands: [CodeSlashCommand] = []
-    var availableModels: [CodeModelOption] = []
-    /// 与 T3 `settings.favoriteModels` 双向同步的收藏模型列表（单一数据源，不再维护独立本地收藏）。
+    private var modelCatalog = CodeModelCatalog(models: [], favorites: [])
+    func readyEngines(project: String?) -> [CodeEngineStatus] {
+        modelCatalog.readyEngines(hostStatus?.engines ?? [], project: project)
+    }
+
+    func defaultEngine(project: String?) -> String? {
+        modelCatalog.selection(for: project)?.t3String("instanceId")
+    }
+    func models(for engine: String?, retaining current: String? = nil) -> [CodeModelOption] {
+        modelCatalog.visible(engine, retaining: current)
+    }
+    func allModelsHidden(for engine: String) -> Bool {
+        modelCatalog.allHidden(engine)
+    }
+    func model(_ id: String?, engine: String?) -> CodeModelOption? {
+        guard let id else { return nil }
+        return modelCatalog.models.first { $0.provider == engine && ($0.fullId == id || $0.id == id) }
+    }
+    /// 与 T3 `settings.favorites` 双向同步的收藏模型列表（单一数据源，不再维护独立本地收藏）。
     var favoriteModels: [CodeFavoriteModel] = []
     var favoriteSyncError: String?
     var availableRuntimeModes: [String] = []
@@ -150,7 +167,7 @@ final class CodeStore {
                 timeline = CodeDemoFixtures.demoTimeline
                 pendingApprovals = [CodeDemoFixtures.demoApproval]
                 availableCommands = CodeDemoFixtures.demoCommands
-                availableModels = Self.debugModels
+                modelCatalog = CodeModelCatalog(models: Self.debugModels, favorites: CodeDemoFixtures.demoFavoriteModels)
                 currentDiff = CodeDemoFixtures.demoDiff
                 gitSummary = CodeGitSummary(isGitRepo: true, branch: "main", added: 51, removed: 12, changedFiles: 3)
                 presentDiffSheetForDebug = args.contains("--claude-code-diff-demo")
@@ -167,8 +184,6 @@ final class CodeStore {
             archivedSessions = snapshot.archivedSessions
             scheduledTasks = snapshot.scheduledTasks
             if let cachedStatus = snapshot.hostStatus { hostStatus = cachedStatus }
-            if let cachedModels = snapshot.availableModels, !cachedModels.isEmpty { availableModels = cachedModels }
-            if let cachedFavorites = snapshot.favoriteModels, !cachedFavorites.isEmpty { favoriteModels = cachedFavorites }
         }
     }
 
@@ -187,6 +202,12 @@ final class CodeStore {
         #endif
         cancelPreload()
         configurationVersion += 1
+        favoriteSyncTask?.cancel()
+        favoriteSyncTask = nil
+        pendingFavorites.removeAll()
+        modelCatalog = CodeModelCatalog(models: [], favorites: [])
+        favoriteModels = []
+        isModelsLoading = false
         refreshGeneration += 1
         refreshTask?.cancel()
         refreshTask = nil
@@ -435,22 +456,22 @@ final class CodeStore {
 
     private func scheduleShellSync() {
         hasPendingShellSync = true
-        shellSyncTask?.cancel()
+        guard shellSyncTask == nil else { return }
         let delayMs = activeSession == nil ? 80 : 600
         shellSyncTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled else { return }
+            self.shellSyncTask = nil
             await self.syncFromShellCache()
         }
     }
 
     private func syncFromShellCache() async {
         hasPendingShellSync = false
-        if let session = activeSession, availableModels.isEmpty, !isModelsLoading,
-           modelsEngine == nil || modelsEngine == session.engine {
-            await loadModels(force: true, engine: session.engine)
-        }
-        guard let snapshot = await T3CodeBackend.shared.currentCachedShellSnapshot() else { return }
+        let version = configurationVersion
+        guard let snapshot = await T3CodeBackend.shared.currentCachedShellSnapshot(),
+              version == configurationVersion else { return }
+        if let catalog = snapshot.catalog { applyCatalog(catalog) }
         let previousCount = sessions.count
         let nextSessions = snapshot.list.sessions.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
@@ -464,9 +485,6 @@ final class CodeStore {
         if sessionsChanged { sessions = nextSessions }
         if let nextProjects = snapshot.list.projects, nextProjects != projects {
             projects = nextProjects
-        }
-        if favoriteModels != snapshot.favoriteModels {
-            favoriteModels = snapshot.favoriteModels
         }
         if statusError != nil { statusError = nil }
 
@@ -628,30 +646,19 @@ final class CodeStore {
         }
     }
 
-    private var modelsEngine: String?
     @ObservationIgnored private var favoriteSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingFavorites: [(item: CodeFavoriteModel, enabled: Bool)] = []
 
-    func loadFavoriteModels() async {
-        #if DEBUG
-        if isDebugDemoMode {
-            favoriteModels = CodeDemoFixtures.demoFavoriteModels
-            return
-        }
-        #endif
-        guard isConfigured else { return }
-        if let remote = try? await T3CodeBackend.shared.listFavoriteModels() {
-            if favoriteModels != remote {
-                favoriteModels = remote
-                persistIndexSnapshot()
-            }
-        }
+    private func applyCatalog(_ value: CodeModelCatalog) {
+        if modelCatalog != value { modelCatalog = value }
+        if pendingFavorites.isEmpty && favoriteModels != value.favorites { favoriteModels = value.favorites }
     }
 
-    /// 仅返回当前宿主中已就绪 CLI 的收藏模型，过滤已移除或未启用的提供方。
-    var activeFavoriteModels: [CodeFavoriteModel] {
-        guard let engines = hostStatus?.engines, !engines.isEmpty else { return favoriteModels }
-        let readyIDs = Set(engines.filter(\.ready).map(\.engine))
-        return favoriteModels.filter { readyIDs.contains($0.engine) }
+    func loadFavoriteModels() async { await loadModels() }
+
+    func activeFavoriteModels(project: String?) -> [CodeFavoriteModel] {
+        let ready = Set(readyEngines(project: project).map(\.engine))
+        return modelCatalog.visibleFavorites(favoriteModels, ready: ready)
     }
 
     private func resolvedFavoriteKey(engine: String?, modelID: String?) -> String? {
@@ -696,7 +703,7 @@ final class CodeStore {
         toggleFavoriteModel(item)
     }
 
-    /// 直接读写 T3 `settings.favoriteModels`：先乐观更新界面，再通过 `server.updateSettings` 写回 T3，失败时回滚并提示原因。
+    /// 直接读写 T3 `settings.favorites`：先乐观更新界面，再通过 `server.updateSettings` 写回 T3，失败时回滚并提示原因。
     func toggleFavoriteModel(_ item: CodeFavoriteModel) {
         let previous = favoriteModels
         var next = favoriteModels
@@ -715,63 +722,43 @@ final class CodeStore {
             favoriteSyncError = "尚未连接 T3，无法同步收藏模型。"
             return
         }
-        favoriteSyncTask?.cancel()
+        pendingFavorites.append((item, next.contains { $0.id == item.id }))
+        guard favoriteSyncTask == nil else { return }
+        let version = configurationVersion
         favoriteSyncTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let synced = try await T3CodeBackend.shared.updateFavoriteModels(next)
-                guard !Task.isCancelled else { return }
-                self.favoriteModels = synced
-                self.favoriteSyncError = nil
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.favoriteModels = previous
-                let raw = error.localizedDescription
-                if raw.localizedCaseInsensitiveContains("settings:write")
-                    || raw.localizedCaseInsensitiveContains("scope")
-                    || raw.localizedCaseInsensitiveContains("403")
-                    || raw.localizedCaseInsensitiveContains("unauthorized")
-                    || raw.localizedCaseInsensitiveContains("forbidden") {
-                    self.favoriteSyncError = "当前 T3 配对令牌缺少「修改 T3 设置」权限，请重新配对后再修改收藏。"
-                } else {
-                    self.favoriteSyncError = "收藏同步到 T3 失败：\(raw)"
+            guard let self, version == self.configurationVersion else { return }
+            var confirmed = previous
+            while let change = self.pendingFavorites.first {
+                do {
+                    confirmed = try await T3CodeBackend.shared.setFavorite(change.item, favorite: change.enabled)
+                } catch {
+                    guard version == self.configurationVersion else { return }
+                    self.favoriteSyncError = "收藏同步到 T3 失败：\(error.localizedDescription)"
                 }
+                guard version == self.configurationVersion else { return }
+                self.pendingFavorites.removeFirst()
             }
+            self.favoriteModels = confirmed
+            self.favoriteSyncTask = nil
+            await self.loadModels()
         }
     }
 
-    func loadModels(force: Bool = false, engine explicitEngine: String? = nil) async {
-        let engine = explicitEngine ?? activeSession?.engine ?? "all"
+    func loadModels() async {
         #if DEBUG
         if isDebugDemoMode {
-            availableModels = Self.debugModels
+            modelCatalog = CodeModelCatalog(models: Self.debugModels, favorites: CodeDemoFixtures.demoFavoriteModels)
             favoriteModels = CodeDemoFixtures.demoFavoriteModels
             return
         }
         #endif
-        guard isConfigured else { return }
-        async let favoritesTask: Void = loadFavoriteModels()
-        if !force && modelsEngine == engine && !availableModels.isEmpty {
-            await favoritesTask
-            return
-        }
-        if modelsEngine == engine && isModelsLoading {
-            await favoritesTask
-            return
-        }
-        if modelsEngine != engine { availableModels = [] }
-        modelsEngine = engine
+        guard isConfigured, !isModelsLoading else { return }
+        let version = configurationVersion
         isModelsLoading = true
-        defer { if modelsEngine == engine { isModelsLoading = false } }
-        if let models = try? await T3CodeBackend.shared.listModels(force: force, engine: engine), modelsEngine == engine {
-            if !models.isEmpty && models != availableModels {
-                availableModels = models
-                persistIndexSnapshot()
-            }
+        defer { if version == configurationVersion { isModelsLoading = false } }
+        if let value = try? await T3CodeBackend.shared.modelCatalog(), version == configurationVersion {
+            applyCatalog(value)
         }
-        await favoritesTask
     }
 
     func cachedPreview(for id: String) -> [CodeTimelineItem] {
@@ -867,8 +854,6 @@ final class CodeStore {
             archivedSessions: archivedSessions,
             scheduledTasks: scheduledTasks,
             hostStatus: hostStatus,
-            availableModels: availableModels.isEmpty ? nil : availableModels,
-            favoriteModels: favoriteModels.isEmpty ? nil : favoriteModels,
             savedAt: Date()
         )
         Task.detached(priority: .utility) {
@@ -1098,7 +1083,7 @@ final class CodeStore {
             timeline = id.hasPrefix("demo-new-") ? [] : CodeDemoFixtures.demoTimeline
             pendingApprovals = id == "demo-pi-code-1" ? [CodeDemoFixtures.demoApproval] : []
             availableCommands = CodeDemoFixtures.demoCommands
-            availableModels = Self.debugModels
+            modelCatalog = CodeModelCatalog(models: Self.debugModels, favorites: CodeDemoFixtures.demoFavoriteModels)
             gitSummary = CodeGitSummary(isGitRepo: true, branch: demo.gitBranch, added: demo.gitAdded, removed: demo.gitRemoved, changedFiles: 3)
             sessionError = nil
             return
@@ -1142,11 +1127,6 @@ final class CodeStore {
             availableCommands = []
             availableRuntimeModes = []
             availableInteractionModes = []
-            if modelsEngine != knownSession?.engine {
-                modelsEngine = nil
-                availableModels = []
-                isModelsLoading = false
-            }
             streamingAssistantID = nil
             activeSession = knownSession
 
@@ -1226,12 +1206,9 @@ final class CodeStore {
                   self.sessionLoadGeneration == generation,
                   self.activeSession?.id == id else { return }
             if !res.commands.isEmpty { self.availableCommands = res.commands }
-            if !res.models.isEmpty {
-                self.modelsEngine = self.activeSession?.engine
-                self.availableModels = res.models
-            }
             self.availableRuntimeModes = res.runtimeModes
             self.availableInteractionModes = res.interactionModes
+            await self.loadModels()
         }
     }
 
@@ -1337,7 +1314,7 @@ final class CodeStore {
             timeline = []
             pendingApprovals = []
             availableCommands = CodeDemoFixtures.demoCommands
-            availableModels = Self.debugModels
+            modelCatalog = CodeModelCatalog(models: Self.debugModels, favorites: CodeDemoFixtures.demoFavoriteModels)
             return id
         }
         #endif
@@ -2187,10 +2164,6 @@ final class CodeStore {
         hasMoreHistory = detail.hasMoreHistory ?? false
         pendingApprovals = detail.pendingApprovals
         if !detail.commands.isEmpty { availableCommands = detail.commands }
-        if !detail.models.isEmpty {
-            modelsEngine = detail.session.engine
-            availableModels = detail.models
-        }
         gitSummary = detail.git
         latestSeq = detail.latestSeq
     }
