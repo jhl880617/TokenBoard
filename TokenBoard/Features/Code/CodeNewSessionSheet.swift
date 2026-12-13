@@ -167,9 +167,7 @@ struct CodeNewSessionSheet: View {
                     selectedCwd = projectChoices.first?.cwd ?? ""
                 }
             }
-            if store.favoriteModels.isEmpty {
-                await store.loadFavoriteModels()
-            }
+            await store.loadFavoriteModels()
         }
     }
 

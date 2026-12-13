@@ -470,6 +470,9 @@ final class CodeStore {
         } else if sessionsChanged || projectsChanged {
             persistIndexSnapshot()
         }
+        if sessionsChanged || activeSession == nil {
+            refreshWorkingTreeStats(for: nextSessions)
+        }
     }
 
     func refreshAllIfAuto() async {
@@ -1587,6 +1590,12 @@ final class CodeStore {
             var map = UserDefaults.standard.dictionary(forKey: Self.forkParentsKey) ?? [:]
             map.removeValue(forKey: id)
             UserDefaults.standard.set(map, forKey: Self.forkParentsKey)
+            if activeSession?.id == id {
+                activeSession?.forkParentId = nil
+            }
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].forkParentId = nil
+            }
             return true
         } catch {
             sessionError = error.localizedDescription
@@ -2236,10 +2245,15 @@ final class CodeStore {
                 activeSession?.clientKinds = arr.compactMap(\.stringValue)
             }
         case "status_changed":
+            let wasRunning = activeSession?.running ?? false
+            var finishedTurn = false
             if let running = payload["running"]?.boolValue {
                 activeSession?.running = running
                 if let sid = activeSession?.id, let i = sessions.firstIndex(where: { $0.id == sid }) {
                     sessions[i].running = running
+                }
+                if wasRunning && !running {
+                    finishedTurn = true
                 }
             }
             if let awaiting = payload["awaitingApproval"]?.boolValue {
@@ -2257,6 +2271,26 @@ final class CodeStore {
             if let turnDur = payload["turnDurationMs"]?.intValue {
                 if let idx = timeline.lastIndex(where: { $0.role == "assistant" }), timeline[idx].durationMs == nil {
                     timeline[idx].durationMs = Double(turnDur)
+                }
+            }
+            if finishedTurn, let sid = activeSession?.id {
+                let cwd = activeSession?.cwd ?? ""
+                Task { [weak self] in
+                    if let updatedDiff = try? await T3CodeBackend.shared.fetchDiff(sessionId: sid),
+                       self?.activeSession?.id == sid {
+                        self?.currentDiff = updatedDiff
+                        self?.activeSession?.gitAdded = updatedDiff.totalAdded
+                        self?.activeSession?.gitRemoved = updatedDiff.totalRemoved
+                    }
+                    if !cwd.isEmpty,
+                       let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd),
+                       let self {
+                        let nextStats = CodeTreeStats(added: stats.added, removed: stats.removed)
+                        self.workingTreeStatsRefreshAt[cwd] = Date()
+                        if self.workingTreeStats[cwd] != nextStats {
+                            self.workingTreeStats[cwd] = nextStats
+                        }
+                    }
                 }
             }
         case "user_message":
