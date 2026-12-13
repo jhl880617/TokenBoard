@@ -34,20 +34,35 @@ struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
     }
 }
 
-/// 渐进式顶栏防透底渐变背景（纯色画布覆盖状态栏与标题区，底部柔和羽化，无实时毛玻璃滚动掉帧）。
+/// 渐进式顶栏模糊背景（对齐 iOS 26 ChatGPT / Gemini：顶部柔和模糊 + 轻微画布渐变过渡，避免硬切实色遮挡）。
 struct ClaudeProgressiveHeaderBlur: View {
     var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: ClaudePalette.canvas, location: 0),
-                .init(color: ClaudePalette.canvas, location: 0.78),
-                .init(color: ClaudePalette.canvas.opacity(0.88), location: 0.86),
-                .init(color: ClaudePalette.canvas.opacity(0.42), location: 0.94),
-                .init(color: ClaudePalette.canvas.opacity(0), location: 1)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white, location: 0.58),
+                            .init(color: .white.opacity(0.65), location: 0.78),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            LinearGradient(
+                stops: [
+                    .init(color: ClaudePalette.canvas.opacity(0.88), location: 0),
+                    .init(color: ClaudePalette.canvas.opacity(0.55), location: 0.58),
+                    .init(color: ClaudePalette.canvas.opacity(0.18), location: 0.82),
+                    .init(color: ClaudePalette.canvas.opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
         .accessibilityHidden(true)
     }
 }
