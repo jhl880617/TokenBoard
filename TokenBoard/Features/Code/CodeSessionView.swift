@@ -269,6 +269,9 @@ struct CodeSessionView: View {
             if ProcessInfo.processInfo.arguments.contains("--code-focus-composer") {
                 isComposerFocused = true
             }
+            if ProcessInfo.processInfo.arguments.contains("--code-open-model-picker") {
+                showsModelPicker = true
+            }
             #endif
         }
         }

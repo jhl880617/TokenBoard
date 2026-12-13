@@ -718,6 +718,38 @@ struct ClaudeInteractivePopEnabler: UIViewControllerRepresentable {
     }
 }
 
+/// 跟踪当前是否有带左上角返回按钮的二级页面处于活跃状态，供根容器自动隐藏底部 Dock。
+@Observable
+@MainActor
+final class ClaudeDockVisibilityTracker {
+    private(set) var activeBackTokens: Set<UUID> = []
+
+    var hasActiveSubpage: Bool { !activeBackTokens.isEmpty }
+
+    func registerBackButton(_ token: UUID) {
+        activeBackTokens.insert(token)
+    }
+
+    func unregisterBackButton(_ token: UUID) {
+        activeBackTokens.remove(token)
+    }
+
+    func reset() {
+        activeBackTokens.removeAll()
+    }
+}
+
+private struct ClaudeDockVisibilityKey: EnvironmentKey {
+    static let defaultValue: ClaudeDockVisibilityTracker? = nil
+}
+
+extension EnvironmentValues {
+    var claudeDockVisibility: ClaudeDockVisibilityTracker? {
+        get { self[ClaudeDockVisibilityKey.self] }
+        set { self[ClaudeDockVisibilityKey.self] = newValue }
+    }
+}
+
 struct ClaudeNewButton: View {
     let title: String
     var height: CGFloat = 44
@@ -726,13 +758,13 @@ struct ClaudeNewButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10.5) {
-                ClaudePlusIcon(color: .white, size: ClaudeGlyph.Size.text)
-                Text(title).font(BoardFont.sans(15))
+                ClaudePlusIcon(color: ClaudePalette.canvas, size: ClaudeGlyph.Size.text)
+                Text(title).font(BoardFont.sans(15, weight: .medium))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(ClaudePalette.canvas)
             .padding(.horizontal, 14)
             .frame(height: height)
-            .glassEffect(.regular.tint(.black.opacity(0.90)).interactive(), in: .capsule)
+            .glassEffect(.regular.tint(ClaudePalette.ink).interactive(), in: .capsule)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -880,6 +912,13 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
     let showsBlurBackdrop: Bool
     @ViewBuilder var center: () -> Center
     @ViewBuilder var trailing: () -> Trailing
+    @Environment(\.claudeDockVisibility) private var dockVisibility
+    @State private var backToken = UUID()
+
+    private var isBackLeading: Bool {
+        if case .back = leading { return true }
+        return false
+    }
 
     init(
         leading: LeadingAction,
@@ -924,6 +963,21 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
                     .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
             }
+        }
+        .onAppear {
+            if isBackLeading {
+                dockVisibility?.registerBackButton(backToken)
+            }
+        }
+        .onChange(of: isBackLeading) { _, isBack in
+            if isBack {
+                dockVisibility?.registerBackButton(backToken)
+            } else {
+                dockVisibility?.unregisterBackButton(backToken)
+            }
+        }
+        .onDisappear {
+            dockVisibility?.unregisterBackButton(backToken)
         }
     }
 

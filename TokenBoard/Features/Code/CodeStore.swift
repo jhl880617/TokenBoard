@@ -628,20 +628,34 @@ final class CodeStore {
         #endif
         guard isConfigured else { return }
         if let remote = try? await T3CodeBackend.shared.listFavoriteModels() {
-            if favoriteModels != remote { favoriteModels = remote }
+            if favoriteModels != remote {
+                favoriteModels = remote
+                persistIndexSnapshot()
+            }
         }
     }
 
     private func resolvedFavoriteKey(engine: String?, modelID: String?) -> String? {
         guard let raw = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let resolvedEngine = engine ?? activeSession?.engine ?? ""
         if let slash = raw.firstIndex(of: "/") {
             let prefix = String(raw[..<slash])
             let rest = String(raw[raw.index(after: slash)...])
-            if !prefix.isEmpty, !rest.isEmpty { return "\(prefix)/\(rest)" }
+            let isKnownEngine = !prefix.isEmpty && (
+                prefix == resolvedEngine
+                    || hostStatus?.engines.contains(where: { $0.engine == prefix }) == true
+                    || favoriteModels.contains(where: { $0.engine == prefix })
+            )
+            if isKnownEngine, !rest.isEmpty { return "\(prefix)/\(rest)" }
         }
-        let resolvedEngine = engine ?? activeSession?.engine ?? ""
         guard !resolvedEngine.isEmpty else { return nil }
         return "\(resolvedEngine)/\(raw)"
+    }
+
+    func isFavoriteModel(engine: String?, model: CodeModelOption) -> Bool {
+        let resolvedEngine = model.provider ?? engine ?? activeSession?.engine ?? ""
+        guard !resolvedEngine.isEmpty else { return false }
+        return favoriteModels.contains { $0.engine == resolvedEngine && $0.modelId == model.id }
     }
 
     func isFavoriteModel(engine: String?, modelID: String?) -> Bool {

@@ -1070,11 +1070,17 @@ enum T3Mapping {
         }
 
         let settings = config.field("settings")
+        if let favs = settings?.field("favorites") ?? config.field("favorites") {
+            parseFavoriteNode(favs)
+        }
         if let favs = settings?.field("favoriteModels") ?? config.field("favoriteModels") {
             parseFavoriteNode(favs)
         }
         if let providerSettings = settings?.field("providers")?.objectValue {
             for (instanceId, value) in providerSettings.sorted(by: { $0.key < $1.key }) {
+                if let favs = value.field("favorites") {
+                    parseFavoriteNode(favs, defaultEngine: instanceId)
+                }
                 if let favs = value.field("favoriteModels") {
                     parseFavoriteNode(favs, defaultEngine: instanceId)
                 }
@@ -1082,6 +1088,9 @@ enum T3Mapping {
         }
         for item in config.t3Array("providers") {
             guard let instanceId = item.t3String("instanceId") else { continue }
+            if let favs = item.field("favorites") {
+                parseFavoriteNode(favs, defaultEngine: instanceId)
+            }
             if let favs = item.field("favoriteModels") {
                 parseFavoriteNode(favs, defaultEngine: instanceId)
             }

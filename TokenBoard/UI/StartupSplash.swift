@@ -52,7 +52,7 @@ struct StartupSplash: View {
 
                 Image("TokenBoardLaunchWordmark")
                     .position(x: center.x + 25.5, y: center.y)
-                    .opacity(progress == 0 ? 0 : 1 - min(1, progress / 0.72))
+                    .opacity(progress == 0 ? 0 : 1 - min(1, progress / 0.28))
 
                 Image("TokenBoardLaunchFooter")
                     .position(x: center.x, y: geometry.size.height - 64.5)

@@ -24,6 +24,7 @@ struct ClaudeReplicaRootView: View {
     @State private var selectingRecent = false
     @State private var isProjectSearching = false
     @State private var isCodeSearching = false
+    @State private var usageDockVisibility = ClaudeDockVisibilityTracker()
     @State private var pendingPairingURL: URL?
     @State private var pendingPairingDeviceName = "Mac"
     @State private var pendingPairingTargets = ""
@@ -293,6 +294,9 @@ struct ClaudeReplicaRootView: View {
             if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
                 codeStore.leaveSession()
             }
+            if newMode != .usage {
+                usageDockVisibility.reset()
+            }
         }
         .onChange(of: dockHiddenTabsRaw) { _, _ in
             ensureVisibleDockTab()
@@ -464,6 +468,7 @@ struct ClaudeReplicaRootView: View {
                 onDismissLANNotice: { dismissedLANNotice = true },
                 onOpenSidebar: { setSidebar(open: true, feedback: true) }
             )
+            .environment(\.claudeDockVisibility, usageDockVisibility)
         case .recent, .projects, .project:
             ClaudeBrowseView(
                 store: store,
@@ -483,7 +488,8 @@ struct ClaudeReplicaRootView: View {
         if case .project(_, fromList: true) = store.mode { return false }
         let isRootTab: Bool = switch page {
         case .chat: store.returnPage == nil
-        case .projects, .usage, .code: true
+        case .projects, .code: true
+        case .usage: !usageDockVisibility.hasActiveSubpage
         case .recent: false
         case .project(_, let fromList): !fromList
         case .codeSession: false
@@ -872,6 +878,7 @@ struct ClaudeReplicaRootView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: usageDockVisibility.hasActiveSubpage)
                 .environment(\.boardBottomBarHeight, showsDock(for: rootPage) ? dockBarVisualHeight : 0)
                 .frame(width: viewportWidth)
                 .frame(maxHeight: .infinity)

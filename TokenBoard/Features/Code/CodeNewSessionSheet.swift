@@ -35,11 +35,9 @@ struct CodeNewSessionSheet: View {
         return filtered.isEmpty ? ready : filtered
     }
 
-    /// 仅展示当前主机就绪 CLI 对应的 T3 收藏模型，一键同时选定 CLI 与模型。
+    /// 展示所有已从 T3 同步的收藏模型，一键同时选定 CLI 与模型。
     private var quickFavorites: [CodeFavoriteModel] {
-        let readyIDs = Set((store.hostStatus?.engines.filter(\.ready) ?? []).map(\.engine))
-        if readyIDs.isEmpty { return store.favoriteModels }
-        return store.favoriteModels.filter { readyIDs.contains($0.engine) }
+        store.favoriteModels
     }
 
     /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
@@ -419,9 +417,7 @@ struct CodeModelSelectionSheet: View {
     }
 
     private var visibleFavorites: [CodeFavoriteModel] {
-        let readyIDs = Set(readyEngines.map(\.engine))
-        if readyIDs.isEmpty { return store.favoriteModels }
-        return store.favoriteModels.filter { readyIDs.contains($0.engine) }
+        store.favoriteModels
     }
 
     private var filteredModels: [CodeModelOption] {
@@ -522,6 +518,7 @@ struct CodeModelSelectionSheet: View {
                 .padding(.top, 6)
                 .padding(.bottom, 28)
             }
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !levels.isEmpty {
@@ -705,7 +702,7 @@ struct CodeModelSelectionSheet: View {
             } else {
                 ForEach(Array(models.enumerated()), id: \.element.fullId) { index, model in
                     let selected = isModelSelected(model)
-                    let starred = store.isFavoriteModel(engine: activeEngine, modelID: model.fullId)
+                    let starred = store.isFavoriteModel(engine: activeEngine, model: model)
                     HStack(spacing: 8) {
                         Button {
                             ClaudeHaptics.impact()

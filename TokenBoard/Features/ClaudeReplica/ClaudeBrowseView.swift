@@ -299,8 +299,10 @@ struct ClaudeBrowseView: View {
                             .padding(.top, 6)
                             .padding(.bottom, 16)
                         emptyState(icon: .projects, title: emptyTitle(showArchivedProjects ? "暂无已归档的项目" : "暂无项目"))
+                            .frame(maxWidth: .infinity)
                             .padding(.top, 80)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
@@ -642,10 +644,10 @@ private struct ClaudeBrowseSearchAction: View {
         Button(action: action) {
             ZStack {
                 HStack(spacing: 10.5) {
-                    ClaudePlusIcon(color: .white, size: ClaudeGlyph.Size.text)
-                    Text(title).font(BoardFont.sans(15))
+                    ClaudePlusIcon(color: ClaudePalette.canvas, size: ClaudeGlyph.Size.text)
+                    Text(title).font(BoardFont.sans(15, weight: .medium))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(ClaudePalette.canvas)
                 .padding(.horizontal, 14)
                 .fixedSize()
                 .opacity(searching ? 0 : 1)
@@ -656,7 +658,7 @@ private struct ClaudeBrowseSearchAction: View {
             }
             .frame(width: searching ? 44 : 112.5, height: searching ? 44 : 42)
             .clipShape(Capsule())
-            .glassEffect(.regular.tint(searching ? .clear : .black.opacity(0.90)).interactive(), in: .capsule)
+            .glassEffect(.regular.tint(searching ? .clear : ClaudePalette.ink).interactive(), in: .capsule)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

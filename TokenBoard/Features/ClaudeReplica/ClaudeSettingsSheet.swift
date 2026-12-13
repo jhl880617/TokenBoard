@@ -255,7 +255,7 @@ struct ClaudeSettingsSheet: View {
                 Toggle("触感反馈", isOn: $hapticsEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .tint(.blue)
+                    .tint(BoardTheme.accent)
                     .accessibilityIdentifier("chat.settings.haptics")
             }
         }
@@ -273,8 +273,8 @@ struct ClaudeSettingsSheet: View {
                     VStack(spacing: 8) {
                         ClaudeAppearancePreview(option: option, selected: selected)
                         Text(option.rawValue)
-                            .font(BoardFont.sans(12))
-                            .foregroundStyle(selected ? Color.blue : ClaudePalette.ink)
+                            .font(BoardFont.sans(12, weight: selected ? .medium : .regular))
+                            .foregroundStyle(selected ? BoardTheme.accent : ClaudePalette.ink)
                     }
                 }
                 .buttonStyle(.plain)
@@ -355,7 +355,7 @@ private struct ClaudeAppearancePreview: View {
         .clipShape(.rect(cornerRadius: 14))
         .overlay {
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(selected ? Color.blue : ClaudePalette.separator, lineWidth: selected ? 2 : 0.5)
+                .strokeBorder(selected ? BoardTheme.accent : ClaudePalette.separator, lineWidth: selected ? 2 : 0.5)
         }
         .accessibilityHidden(true)
     }
@@ -403,7 +403,7 @@ struct ClaudeNotificationsPage: View {
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
-                        .tint(.blue)
+                        .tint(BoardTheme.accent)
                         .disabled(quotaReminders.isBusy)
                         .accessibilityIdentifier("settings.quotaReminders")
                     }
@@ -611,7 +611,7 @@ struct ClaudeFeaturesPage: View {
                                     Spacer(minLength: 8)
                                     if toolAccessMode == mode {
                                         ClaudeGlyph.check.sized(13)
-                                            .foregroundStyle(Color.blue)
+                                            .foregroundStyle(BoardTheme.accent)
                                     }
                                 }
                                 .padding(.horizontal, 20)
@@ -683,7 +683,7 @@ struct ClaudeFeaturesPage: View {
             Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(.blue)
+                .tint(BoardTheme.accent)
                 .padding(.top, 2)
         }
         .padding(.horizontal, 20)
@@ -752,7 +752,7 @@ private struct ClaudeDockTabsPage: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(.blue)
+                .tint(BoardTheme.accent)
                 .padding(.trailing, 4)
             } else {
                 Text("固定")
@@ -1032,7 +1032,7 @@ struct ClaudeConnectorsPage: View {
             } label: {
                 HStack(spacing: 12) {
                     ClaudeGlyph.link.sized(rowIconSize)
-                        .foregroundStyle(Color.blue)
+                        .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("链接配对")
@@ -1078,7 +1078,7 @@ struct ClaudeConnectorsPage: View {
                         }
                         Text(isTesting ? "正在保存并检测…" : "保存并测试连接")
                             .font(BoardFont.sans(15.5, weight: .medium))
-                            .foregroundStyle(canSaveAndTest ? Color.blue : ClaudePalette.placeholderInk)
+                            .foregroundStyle(canSaveAndTest ? BoardTheme.accent : ClaudePalette.placeholderInk)
                     }
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .contentShape(Rectangle())
@@ -1373,7 +1373,7 @@ struct ClaudeChatChannelPage: View {
                             }
                             Text(isTesting ? "正在保存并检测…" : "保存并测试连接")
                                 .font(BoardFont.sans(15.5, weight: .medium))
-                                .foregroundStyle(canApplyDirect ? Color.blue : ClaudePalette.placeholderInk)
+                                .foregroundStyle(canApplyDirect ? BoardTheme.accent : ClaudePalette.placeholderInk)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .contentShape(Rectangle())
@@ -1406,7 +1406,7 @@ struct ClaudeChatChannelPage: View {
                             Spacer(minLength: 8)
                             if webSearchMode == mode {
                                 ClaudeGlyph.check.sized(13)
-                                    .foregroundStyle(Color.blue)
+                                    .foregroundStyle(BoardTheme.accent)
                             }
                         }
                         .padding(.horizontal, 20)
@@ -1481,7 +1481,7 @@ struct ClaudeChatChannelPage: View {
                             }
                             Text(isTesting ? "正在连接 Mac 网关…" : "启用 Mac 网关并重连")
                                 .font(BoardFont.sans(15.5, weight: .medium))
-                                .foregroundStyle(isTesting ? ClaudePalette.placeholderInk : Color.blue)
+                                .foregroundStyle(isTesting ? ClaudePalette.placeholderInk : BoardTheme.accent)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .contentShape(Rectangle())

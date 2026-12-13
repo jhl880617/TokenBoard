@@ -194,6 +194,9 @@ struct DashboardView: View {
             if args.contains("--claude-pricing-demo") || args.contains("--claude-pricing-editor-demo") {
                 showsPricingPage = true
             }
+            if args.contains("--claude-usage-detail-demo") {
+                detailPeriod = .today
+            }
             if args.contains("--claude-sources-demo") {
                 showsSourcesSheet = true
             }

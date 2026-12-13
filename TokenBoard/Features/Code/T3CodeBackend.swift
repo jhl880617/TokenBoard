@@ -1882,12 +1882,12 @@ actor T3CodeBackend {
     /// 把收藏模型列表直接写回 T3 服务端配置（`server.updateSettings`），与桌面/网页端保持同一份数据。
     func updateFavoriteModels(_ favorites: [CodeFavoriteModel]) async throws -> [CodeFavoriteModel] {
         try await ensureConnected()
-        let encodedFavorites = encodeFavoriteModelsForServer(favorites)
+        let (patchKey, encodedFavorites) = encodeFavoriteModelsForServer(favorites)
         let updatedSettings = try await call(
             "server.updateSettings",
             payload: .object([
                 "patch": .object([
-                    "favoriteModels": encodedFavorites,
+                    patchKey: encodedFavorites,
                 ]),
             ])
         )
@@ -1904,32 +1904,40 @@ actor T3CodeBackend {
         return synced.isEmpty && !favorites.isEmpty ? favorites : synced
     }
 
-    /// 按 T3 服务端当前 `settings.favoriteModels` 的实际格式编码；默认使用 T3 规范的 `instanceId:slug` 字符串数组。
-    private func encodeFavoriteModelsForServer(_ favorites: [CodeFavoriteModel]) -> CodeJSONValue {
-        let existing = config?.field("settings")?.field("favoriteModels")
+    /// 按 T3 服务端当前 settings 的实际字段与格式编码：优先原生 `settings.favorites` (`[{"provider", "model"}]`)，兼容旧 `favoriteModels`。
+    private func encodeFavoriteModelsForServer(_ favorites: [CodeFavoriteModel]) -> (key: String, value: CodeJSONValue) {
+        let settings = config?.field("settings")
+        let usesLegacyKey = settings?.field("favorites") == nil && settings?.field("favoriteModels") != nil
+        let key = usesLegacyKey ? "favoriteModels" : "favorites"
+        let existing = settings?.field(key)
         if case .array(let items) = existing, let sample = items.first {
             switch sample {
             case .object(let dict):
-                let engineKey = dict["instanceId"] != nil ? "instanceId"
-                    : (dict["providerInstanceId"] != nil ? "providerInstanceId"
-                    : (dict["provider"] != nil ? "provider" : "instanceId"))
+                let engineKey = dict["provider"] != nil ? "provider"
+                    : (dict["instanceId"] != nil ? "instanceId"
+                    : (dict["providerInstanceId"] != nil ? "providerInstanceId" : "provider"))
                 let modelKey = dict["model"] != nil ? "model"
                     : (dict["slug"] != nil ? "slug"
                     : (dict["modelId"] != nil ? "modelId" : "model"))
-                return .array(favorites.map { fav in
+                return (key, .array(favorites.map { fav in
                     .object([
                         engineKey: .string(fav.engine),
                         modelKey: .string(fav.modelId),
                     ])
-                })
+                }))
             case .string(let raw):
                 let separator = (!raw.contains(":") && raw.contains("/")) ? "/" : ":"
-                return .array(favorites.map { .string("\($0.engine)\(separator)\($0.modelId)") })
+                return (key, .array(favorites.map { .string("\($0.engine)\(separator)\($0.modelId)") }))
             default:
                 break
             }
         }
-        return .array(favorites.map { .string("\($0.engine):\($0.modelId)") })
+        return (key, .array(favorites.map { fav in
+            .object([
+                "provider": .string(fav.engine),
+                "model": .string(fav.modelId),
+            ])
+        }))
     }
 
     func fetchWorkspaces(browse: String?) async throws -> CodeWorkspacesResponse {
