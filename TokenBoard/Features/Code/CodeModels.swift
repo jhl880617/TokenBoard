@@ -892,6 +892,9 @@ struct CodeDiffResponse: Codable, Hashable, Sendable {
     let files: [CodeGitFileChange]
     let selectedPath: String?
     let diffText: String
+    var title: String? = nil
+    var baseRef: String? = nil
+    var headRef: String? = nil
 }
 
 struct CodeSessionDetailResponse: Codable, Sendable {

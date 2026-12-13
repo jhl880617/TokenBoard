@@ -2316,26 +2316,50 @@ actor T3CodeBackend {
 
     func fetchDiff(sessionId: String, path: String? = nil) async throws -> CodeDiffResponse {
         try await ensureConnected()
-        try await ensureThread(sessionId)
-        let branch = threadRow(sessionId)?.t3String("branch")
-        guard let turnCount = latestCheckpointTurnCount(sessionId) else {
-            return T3Mapping.diffResponse(branch: branch, value: .object([:]), path: path)
+        let row = threadRow(sessionId)
+        let branch = row?.t3String("branch")
+        let projectId = row?.t3String("projectId") ?? ""
+        let cwd = row?.t3String("worktreePath")
+            ?? projectsById[projectId]?.t3String("workspaceRoot")
+            ?? threadStreams[sessionId]?.projection?.field("thread")?.t3String("worktreePath")
+            ?? ""
+        guard !cwd.isEmpty else {
+            return CodeDiffResponse(
+                isGitRepo: false,
+                branch: branch,
+                totalAdded: 0,
+                totalRemoved: 0,
+                files: [],
+                selectedPath: nil,
+                diffText: ""
+            )
         }
-        let result = try await call(
-            "orchestration.getFullThreadDiff",
-            payload: .object([
-                "threadId": .string(sessionId),
-                "toTurnCount": .int(turnCount),
-            ])
-        )
-        return T3Mapping.diffResponse(branch: branch, value: result, path: path)
-    }
-
-    private func latestCheckpointTurnCount(_ threadId: String) -> Int? {
-        threadStreams[threadId]?.projection?.t3Array("checkpoints")
-            .filter { $0.t3String("status") != "stale" && $0.t3String("runId") != nil }
-            .compactMap { $0.t3Int("appRunOrdinal") }
-            .max()
+        do {
+            let result = try await call(
+                "review.getDiffPreview",
+                payload: .object([
+                    "cwd": .string(cwd),
+                    "sourceKind": .string("branch-range"),
+                ])
+            )
+            return T3Mapping.reviewDiffResponse(branch: branch, value: result, path: path)
+        } catch {
+            let detail = error.localizedDescription.lowercased()
+            if detail.contains("not a git repository")
+                || detail.contains("no git repository")
+                || detail.contains("not_a_repo") {
+                return CodeDiffResponse(
+                    isGitRepo: false,
+                    branch: branch,
+                    totalAdded: 0,
+                    totalRemoved: 0,
+                    files: [],
+                    selectedPath: nil,
+                    diffText: ""
+                )
+            }
+            throw error
+        }
     }
 
     nonisolated func streamEvents(sessionId: String, afterSeq: Int) -> AsyncThrowingStream<CodeSSEEvent, Error> {

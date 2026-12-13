@@ -499,8 +499,13 @@ struct CodeSessionView: View {
     }
 
     private var diffMenuTitle: String {
-        if let s = session, (s.gitAdded + s.gitRemoved) > 0 {
-            return "工作区 Diff 变更 (+\(s.gitAdded) −\(s.gitRemoved))"
+        if let s = session {
+            let stats = store.workingTreeStats[s.cwd]
+            let added = stats?.added ?? s.gitAdded
+            let removed = stats?.removed ?? s.gitRemoved
+            if (added + removed) > 0 {
+                return "工作区 Diff 变更 (+\(added) −\(removed))"
+            }
         }
         return "工作区 Diff 变更"
     }

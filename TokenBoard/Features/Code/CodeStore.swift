@@ -2145,6 +2145,8 @@ final class CodeStore {
             let diff = try await T3CodeBackend.shared.fetchDiff(sessionId: sid, path: path)
             guard activeSession?.id == sid else { return }
             currentDiff = diff
+            activeSession?.gitAdded = diff.totalAdded
+            activeSession?.gitRemoved = diff.totalRemoved
         } catch {
             if activeSession?.id == sid { diffError = error.localizedDescription }
         }

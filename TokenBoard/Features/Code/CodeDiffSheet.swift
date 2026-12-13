@@ -20,7 +20,7 @@ struct CodeDiffSheet: View {
                     if !diff.isGitRepo {
                         emptyMessage("当前目录不是 Git 仓库")
                     } else if diff.files.isEmpty {
-                        emptyMessage("当前工作区干净，暂无未提交改动")
+                        emptyMessage("无更改", subtitle: comparisonSubtitle(for: diff))
                     } else {
                         diffContent(diff)
                     }
@@ -31,7 +31,7 @@ struct CodeDiffSheet: View {
                 }
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
-            .appTitledHeader("代码变更", leadingLabel: "关闭变更") {
+            .appTitledHeader(store.currentDiff?.title ?? "代码变更", leadingLabel: "关闭变更") {
                 AppHeaderCircleButton(glyph: .regenerate, label: "刷新 Diff") {
                     Task { await store.loadDiff(path: selectedFile) }
                 }
@@ -39,21 +39,30 @@ struct CodeDiffSheet: View {
         }
         .presentationBackground(ClaudePalette.canvas)
         .task {
-            if store.currentDiff == nil {
-                await store.loadDiff()
-            }
+            await store.loadDiff(path: selectedFile)
             selectedFile = store.currentDiff?.selectedPath
         }
+    }
+
+    private func comparisonSubtitle(for diff: CodeDiffResponse) -> String? {
+        if let base = diff.baseRef, !base.isEmpty, let head = diff.headRef ?? diff.branch, !head.isEmpty {
+            return "\(base) … \(head)"
+        }
+        if let branch = diff.branch, !branch.isEmpty {
+            return branch
+        }
+        return nil
     }
 
     private func diffContent(_ diff: CodeDiffResponse) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
-                    if let branch = diff.branch, !branch.isEmpty {
-                        Label { Text(branch) } icon: { ClaudeGlyph.branch.sized(15) }
+                    if let refLabel = comparisonSubtitle(for: diff) {
+                        Label { Text(refLabel) } icon: { ClaudeGlyph.branch.sized(15) }
                             .font(BoardFont.mono(12.5, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(ClaudePalette.composerPlusFill, in: Capsule())
@@ -130,14 +139,20 @@ struct CodeDiffSheet: View {
         }
     }
 
-    private func emptyMessage(_ message: String) -> some View {
+    private func emptyMessage(_ message: String, subtitle: String? = nil) -> some View {
         VStack(spacing: 10) {
             ClaudeGlyph.check.sized(32)
                 .foregroundStyle(ClaudePalette.secondaryInk)
             Text(message)
-                .font(BoardFont.sans(15))
-                .foregroundStyle(ClaudePalette.secondaryInk)
+                .font(BoardFont.sans(15, weight: .medium))
+                .foregroundStyle(ClaudePalette.ink)
                 .multilineTextAlignment(.center)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(BoardFont.mono(12.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

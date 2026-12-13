@@ -1310,6 +1310,62 @@ enum T3Mapping {
 
     // MARK: - Diff
 
+    /// 解析 T3 原生 `review.getDiffPreview` 返回的实时 Git 差异（与 T3 App / 桌面端一致，默认取 `branch-range`）。
+    static func reviewDiffResponse(branch: String?, value: CodeJSONValue, path: String?) -> CodeDiffResponse {
+        let sources = value.t3Array("sources")
+        guard let source = sources.first(where: { $0.t3String("kind") == "branch-range" }) ?? sources.first else {
+            return CodeDiffResponse(
+                isGitRepo: true,
+                branch: branch,
+                totalAdded: 0,
+                totalRemoved: 0,
+                files: [],
+                selectedPath: nil,
+                diffText: ""
+            )
+        }
+        let text = source.t3String("diff") ?? ""
+        let title = source.t3String("title")
+        let baseRef = source.t3String("baseRef")
+        let headRef = source.t3String("headRef") ?? branch
+        let rawFiles = source.t3Array("files")
+        let files: [CodeGitFileChange]
+        if !rawFiles.isEmpty {
+            files = rawFiles.compactMap { entry in
+                guard let filePath = entry.t3String("path"), !filePath.isEmpty else { return nil }
+                let status: String
+                switch (entry.t3String("changeType") ?? "").lowercased() {
+                case "added", "untracked": status = "A"
+                case "deleted": status = "D"
+                case "renamed": status = "R"
+                default: status = "M"
+                }
+                return CodeGitFileChange(
+                    path: filePath,
+                    status: status,
+                    added: entry.t3Int("additions") ?? 0,
+                    removed: entry.t3Int("deletions") ?? 0
+                )
+            }
+        } else {
+            files = diffFiles(text)
+        }
+        let selected = path.flatMap { wanted in files.first { $0.path == wanted }?.path } ?? files.first?.path
+        let diffText = selected.flatMap { chunk(text: text, path: $0) } ?? text
+        return CodeDiffResponse(
+            isGitRepo: true,
+            branch: headRef,
+            totalAdded: files.reduce(0) { $0 + $1.added },
+            totalRemoved: files.reduce(0) { $0 + $1.removed },
+            files: files,
+            selectedPath: selected,
+            diffText: diffText,
+            title: title,
+            baseRef: baseRef,
+            headRef: headRef
+        )
+    }
+
     static func diffResponse(branch: String?, value: CodeJSONValue, path: String?) -> CodeDiffResponse {
         var text = value.t3String("diff") ?? ""
         let repositories = value.t3Array("repositories")
