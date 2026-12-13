@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 extension CodeJSONValue {
     var isNull: Bool {
@@ -53,6 +54,41 @@ enum T3Mapping {
         let decisions: [String: String]
         let questionId: String?
         let answerValues: [String: String]
+    }
+
+    // T3 增量包含完整实例顺序，仅省略三个未变化的数组。先展开本批次的能力引用。
+    static func configuration(_ incoming: CodeJSONValue, previous: CodeJSONValue? = nil,
+                              delta: Bool = false) -> CodeJSONValue {
+        var result = previous?.objectValue ?? [:]
+        for (key, value) in incoming.objectValue ?? [:] { result[key] = value }
+        if let settings = incoming.field("settings") ?? incoming.field("sparseSettings") {
+            result["settings"] = settings
+            result.removeValue(forKey: "sparseSettings")
+        }
+        guard let providers = incoming.field("providers")?.arrayValue else { return .object(result) }
+        let profiles = incoming.t3Object("modelCapabilityProfiles")
+        let prior = previous?.t3Array("providers") ?? []
+        result["providers"] = .array(providers.map { row in
+            var provider = row.objectValue ?? [:]
+            if let models = row.field("models")?.arrayValue, !profiles.isEmpty {
+                provider["models"] = .array(models.map { model in
+                    var caps = model.t3Object("capabilities")
+                    guard let id = caps["optionProfileId"]?.stringValue, let options = profiles[id],
+                          var fields = model.objectValue else { return model }
+                    caps["optionDescriptors"] = options
+                    fields["capabilities"] = .object(caps)
+                    return .object(fields)
+                })
+            }
+            if delta, let id = row.t3String("instanceId"),
+               let old = prior.first(where: { $0.t3String("instanceId") == id }) {
+                for key in ["models", "slashCommands", "skills"] where provider[key] == nil {
+                    provider[key] = old.field(key)
+                }
+            }
+            return .object(provider)
+        })
+        return .object(result)
     }
 
     static let activeStatuses: Set<String> = ["preparing", "starting", "running"]
@@ -671,6 +707,7 @@ enum T3Mapping {
                 .sorted()
                 .compactMap { $0 >= 0 && $0 < 7 ? names[$0] : nil }
             return weekdays.isEmpty ? "每天 \(time)" : "\(weekdays.joined(separator: "、")) \(time)"
+        case "webhook": return "Webhook 触发"
         case "once":
             return "执行一次 \(value.t3String("runAt") ?? "")"
         default:
@@ -686,6 +723,9 @@ enum T3Mapping {
             prompt: row.t3String("prompt") ?? "",
             enabled: row.t3Bool("enabled") ?? false,
             scheduleText: scheduleText(row.field("schedule")),
+            definition: .object(row.objectValue?.filter {
+                ["id","schedule","projectId","workspaceStrategy","modelSelection","runtimeMode","interactionMode","updatedAt"].contains($0.key)
+            } ?? [:]),
             nextRunAt: row.t3String("nextRunAt"),
             lastRunStatus: row.t3String("lastRunStatus"),
             lastRunError: row.t3String("lastRunError"),
@@ -833,15 +873,30 @@ enum T3Mapping {
             )
         }
 
-        let optionValues = item?.t3Array("options") ?? []
+        let optionValues = item?.field("options")?.arrayValue ?? request.t3Array("options")
+        let names = ["accept": "允许一次", "acceptForSession": "本会话允许",
+                     "acceptAlways": "始终允许", "decline": "拒绝", "cancel": "取消"]
         var decisions: [String: String] = [:]
+        var warnings: [String: String] = [:]
         var labels: [String] = []
         for option in optionValues {
-            guard let label = option.t3String("label") ?? option.t3String("decision") else { continue }
+            guard let decision = option.t3String("decision"), let name = names[decision] else { continue }
+            let raw = option.t3String("label") ?? name
+            let label = raw == name ? name : "\(name) · \(raw)"
+            guard decisions[label] == nil else { continue }
             labels.append(label)
-            if let decision = option.t3String("decision") { decisions[label] = decision }
+            decisions[label] = decision
+            warnings[label] = option.t3String("warning")
         }
-        let isConfirm = labels.isEmpty || (decisions.values.contains("accept") && decisions.values.contains("decline"))
+        // 无显式选项时沿用桌面默认动作。未知选项不能降级成普通确认。
+        if item?.t3String("type") == "approval_request",
+           item?.objectValue?["options"] == nil, request.objectValue?["options"] == nil,
+           let action = item?.t3String("requestKind") ?? request.t3String("kind"),
+           ["command", "file-read", "file-change", "mcp-elicitation", "permission"].contains(action) {
+            for key in ["decline", "acceptForSession", "accept", "cancel"] {
+                if let name = names[key] { labels.append(name); decisions[name] = key }
+            }
+        }
         let title = item?.t3String("title")
             ?? item?.t3String("prompt")
             ?? kindLabel(kind)
@@ -849,13 +904,14 @@ enum T3Mapping {
             request: CodeApprovalRequest(
                 id: id,
                 sessionId: threadId,
-                method: isConfirm ? "confirm" : "select",
+                method: "select",
                 title: title,
                 message: item?.t3String("prompt") ?? item?.t3String("reason") ?? "",
-                options: isConfirm ? [] : labels,
+                options: labels,
                 placeholder: "",
                 prefill: "",
-                createdAt: createdAt
+                createdAt: createdAt,
+                optionWarnings: warnings
             ),
             kind: kind,
             decisions: decisions,
@@ -1247,8 +1303,19 @@ enum T3Mapping {
             guard let limits = provider.field("usageLimits") else { continue }
             let driver = provider.t3String("driver")
             let resolved = normalizedUsageProvider(instanceId: instanceId, driver: driver, displayName: provider.t3String("displayName"))
+            let aliases = ["claudeagent": "claude", "claude-code": "claude", "claude_code": "claude",
+                           "openai-codex": "codex", "muse": "museai", "agy": "antigravity",
+                           "opencode-v2": "opencode", "kiro-cli": "kiro", "grokbuild": "grok-build"]
+            let custom = (aliases[instanceId.lowercased()] ?? instanceId.lowercased()) != resolved.id
+            let suffix = instanceId.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: "#", with: "%23")
+            let accountID = custom ? resolved.id + "@" + suffix : resolved.id
+            let label = provider.t3String("displayName") ?? instanceId
             let windows = parseUsageLimitWindows(limits)
-            guard !windows.isEmpty else { continue }
+            let unavailable = limits.field("unavailable")
+            let needsAccess = limits.t3Bool("needsUsageAccess") == true
+            let zeroCap = limits.t3Bool("zeroSpendCap") == true
+            guard !windows.isEmpty || unavailable != nil || needsAccess || zeroCap else { continue }
+            let status = needsAccess ? "需要在 T3 中允许读取用量" : (zeroCap ? "月度支出上限为 0" : nil)
             let plan = limits.t3String("plan")
                 ?? limits.t3String("tier")
                 ?? limits.t3String("planType")
@@ -1258,16 +1325,40 @@ enum T3Mapping {
             let observedAt = date(limits.t3String("observedAt") ?? limits.t3String("checkedAt") ?? provider.t3String("checkedAt"))
             accounts.append(
                 ProviderAccount(
-                    id: resolved.id,
-                    name: resolved.name,
+                    id: accountID,
+                    name: custom ? resolved.name + " · " + (label == resolved.name ? instanceId : label) : resolved.name,
                     plan: plan,
                     symbol: resolved.symbol,
                     windows: windows,
                     observedAt: observedAt,
-                    statusCode: limits.t3String("statusCode") ?? limits.t3String("status"),
-                    statusMessage: limits.t3String("statusMessage") ?? limits.t3String("message")
+                    resetCredits: limits.field("resetCredits")?.t3Int("availableCount"),
+                    statusCode: unavailable?.t3String("reason") ?? limits.t3String("statusCode") ?? limits.t3String("status"),
+                    statusMessage: status ?? unavailable?.t3String("message") ?? limits.t3String("statusMessage") ?? limits.t3String("message")
                 )
             )
+        }
+        // 额外来源中的账户 ID 可能含个人信息，只将稳定摘要用于卡片和小组件。
+        for source in config.t3Array("usageLimitSources") {
+            guard let sourceID = source.t3String("id") else { continue }
+            let name = source.t3String("label") ?? "T3"
+            for key in ["accounts", "quotaAccounts"] {
+                for row in source.t3Array(key) {
+                    guard let id = row.t3String("id") else { continue }
+                    let limits = row.field("usageLimits") ?? row
+                    let windows = parseUsageLimitWindows(limits)
+                    guard !windows.isEmpty else { continue }
+                    let raw = [sourceID, key, id].joined(separator: "\u{0}")
+                    let tag = SHA256.hash(data: Data(raw.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+                    let title = row.t3String("label") ?? row.t3String("driver") ?? "账户"
+                    accounts.append(ProviderAccount(
+                        id: "t3@" + tag, name: name + " · " + title + " " + tag.prefix(4),
+                        plan: row.t3String("plan") ?? "", symbol: "gauge.with.dots.needle.67percent",
+                        windows: windows, observedAt: date(limits.t3String("checkedAt") ?? source.t3String("checkedAt")),
+                        resetCredits: limits.field("resetCredits")?.t3Int("availableCount"),
+                        statusMessage: source.t3String("error")
+                    ))
+                }
+            }
         }
         return accounts
     }
@@ -1277,12 +1368,14 @@ enum T3Mapping {
         if key.contains("codex") { return ("codex", "Codex", "terminal") }
         if key.contains("claude") { return ("claude", "Claude", "sparkles") }
         if key.contains("antigravity") || key == "agy" || key.hasPrefix("agy-") { return ("antigravity", "Antigravity", "globe") }
-        if key.contains("cursor") || key.contains("grok-build") || key.contains("grokbuild") { return ("cursor", "Grok Build", "chevron.left.forwardslash.chevron.right") }
+        if key == "cursor" { return ("cursor", "Cursor", "chevron.left.forwardslash.chevron.right") }
+        if key.contains("grok-build") || key.contains("grokbuild") { return ("grok-build", "Grok Build", "chevron.left.forwardslash.chevron.right") }
         if key.contains("grok") { return ("grok", "Grok", "bolt") }
         if key.contains("kiro") { return ("kiro", "Kiro", "cpu") }
         if key.contains("muse") { return ("museai", "Muse", "wand.and.stars") }
+        if key == "opencode-v2" || key == "opencode" { return ("opencode", "OpenCode", "terminal") }
         let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (instanceId.lowercased(), (name?.isEmpty == false ? name! : CodeHarnessIconAsset.displayName(engine: instanceId, driver: driver)), "gauge.with.dots.needle.67percent")
+        return (key, (name?.isEmpty == false ? name! : CodeHarnessIconAsset.displayName(engine: instanceId, driver: driver)), "gauge.with.dots.needle.67percent")
     }
 
     private static func parseUsageLimitWindows(_ limits: CodeJSONValue) -> [QuotaWindow] {

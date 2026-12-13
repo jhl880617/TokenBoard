@@ -69,6 +69,53 @@ struct T3ModelPreferencesChecks {
             .replacingOccurrences(of: #""hiddenModels":["b"]"#, with: #""hiddenModels":["a","b"]"#))
         precondition(empty.favorites.isEmpty && empty.preferred("other") == nil)
         precondition(empty.allHidden("other") && !empty.allHidden("codex"))
+        func decode(_ raw: String) throws -> CodeJSONValue {
+            try JSONDecoder().decode(CodeJSONValue.self, from: Data(raw.utf8))
+        }
+        let full = try decode(#"""
+        {"providers":[
+            {"instanceId":"codex","driver":"codex","models":[{"slug":"a","capabilities":{"optionProfileId":"p0"}}],
+             "usageLimits":{"windows":[{"label":"周","usedPercent":100}],"resetCredits":{"availableCount":0}}},
+            {"instanceId":"work","driver":"codex","usageLimits":{"windows":[{"usedPercent":1}]}}
+        ],"modelCapabilityProfiles":{"p0":[{"id":"reasoningEffort"}]}}
+        """#)
+        let config = T3Mapping.configuration(full)
+        let quotas = T3Mapping.usageLimitAccounts(config: config)
+        precondition(quotas.map(\.id) == ["codex","codex@work"])
+        precondition(quotas.first?.windows.first?.remaining == 0 && quotas.first?.resetCredits == 0)
+        precondition(quotas.last?.windows.first?.remaining == 0.99)
+        let delta = try decode(#"{"providers":[{"instanceId":"codex","driver":"codex"}]}"#)
+        let changedConfig = T3Mapping.configuration(delta, previous: config, delta: true)
+        let providers = changedConfig.t3Array("providers")
+        precondition(providers.count == 1)
+        precondition(providers[0].t3Array("models").first?.field("capabilities")?.t3Array("optionDescriptors").count == 1)
+        precondition(T3Mapping.usageLimitAccounts(config: changedConfig).isEmpty)
+        let cleared = T3Mapping.configuration(.object(["providers": .array([])]), previous: config, delta: true)
+        precondition(cleared.t3Array("providers").isEmpty)
+        precondition(T3Mapping.configuration(delta).t3Array("providers")[0].t3Array("models").isEmpty)
+        let extra = try decode(#"""
+        {"usageLimitSources":[{"id":"gateway","label":"额度池","quotaAccounts":[
+          {"id":"one","label":"甲","windows":[{"usedPercent":60}]},
+          {"id":"two","label":"乙","windows":[{"usedPercent":80}]}]}]}
+        """#)
+        let extras = T3Mapping.usageLimitAccounts(config: extra)
+        precondition(extras.count == 2 && extras[0].id != extras[1].id)
+        precondition(extras == T3Mapping.usageLimitAccounts(config: extra))
+        let request = try decode(#"{"id":"r","kind":"permission","status":"pending"}"#)
+        let approval = try decode(#"""
+        {"type":"approval_request","options":[{"decision":"accept"},{"decision":"acceptAlways","warning":"谨慎"},
+        {"decision":"acceptForSession"},{"decision":"decline"},{"decision":"other"}]}
+        """#)
+        let context = T3Mapping.approval(request: request, item: approval, threadId: "t")!
+        precondition(context.request.options.count == 4 && context.decisions["other"] == nil)
+        precondition(context.request.optionWarnings?.values.first == "谨慎")
+        let unknown = try decode(#"{"type":"approval_request","options":[{"decision":"future"}]}"#)
+        precondition(T3Mapping.approval(request: request, item: unknown, threadId: "t")?.decisions.isEmpty == true)
+        let task = try decode(#"{"id":"task","title":"测试","projectId":"p","schedule":{"type":"interval","everyMs":60000},"webhook":{}}"#)
+        let parsed = T3Mapping.scheduledTask(task)
+        precondition(parsed?.definition?.field("webhook") == nil && parsed?.scheduleText == "每 1 分钟")
+        precondition(parsed?.definition?.t3String("projectId") == "p")
+        print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批与任务定义检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
     }
 }

@@ -9,6 +9,7 @@ enum T3CodeError: LocalizedError, Sendable {
     case disconnected
     case timeout
     case modelUnavailable
+    case invalidApproval
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +24,7 @@ enum T3CodeError: LocalizedError, Sendable {
             return "T3 返回格式异常"
         case .disconnected:
             return "T3 连接已断开，正在重连。"
+        case .invalidApproval: return "审批选项已变更或不可用，请刷新后重试。"
         case .modelUnavailable:
             return "当前模型已隐藏或不可用，请重新选择模型。"
         case .timeout:
@@ -218,12 +220,16 @@ actor T3CodeBackend {
 
     private func addUsageAccountsObserver(token: UUID, continuation: AsyncStream<[ProviderAccount]>.Continuation) {
         usageAccountsConsumers[token] = continuation
-        if config != nil {
-            let accounts = T3Mapping.usageLimitAccounts(config: config)
-            if !accounts.isEmpty {
-                continuation.yield(accounts)
-            }
+        if config?.field("providers")?.arrayValue != nil {
+            continuation.yield(T3Mapping.usageLimitAccounts(config: config))
         }
+    }
+
+    func usageConfiguration() async throws -> CodeJSONValue {
+        try await ensureConnected()
+        await waitForInitialConfig()
+        guard let config, config.field("providers")?.arrayValue != nil else { throw T3CodeError.disconnected }
+        return config
     }
 
     private func removeUsageAccountsObserver(token: UUID) {
@@ -231,7 +237,7 @@ actor T3CodeBackend {
     }
 
     private func notifyUsageAccountsObservers() {
-        guard !usageAccountsConsumers.isEmpty else { return }
+        guard !usageAccountsConsumers.isEmpty, config?.field("providers")?.arrayValue != nil else { return }
         let accounts = T3Mapping.usageLimitAccounts(config: config)
         for continuation in usageAccountsConsumers.values {
             continuation.yield(accounts)
@@ -967,7 +973,11 @@ actor T3CodeBackend {
 
     private func call(_ method: String, payload: CodeJSONValue = .object([:])) async throws -> CodeJSONValue {
         guard let client else { throw T3CodeError.disconnected }
-        do { return try await client.call(method, payload: payload) }
+        do {
+            let response = try await client.call(method, payload: payload)
+            guard client === self.client else { throw T3CodeError.disconnected }
+            return response
+        }
         catch { throw mapped(error) }
     }
 
@@ -992,7 +1002,10 @@ actor T3CodeBackend {
             guard let activeClient else { return }
             let stream = await activeClient.subscribe("orchestration.subscribeShell")
             do {
-                for try await value in stream { await self.handleShellValue(value) }
+                for try await value in stream {
+                    guard !Task.isCancelled else { return }
+                    await self.handleShellValue(value, from: activeClient)
+                }
                 if !Task.isCancelled {
                     await self.handleUnexpectedDrop(for: activeClient)
                 }
@@ -1015,9 +1028,15 @@ actor T3CodeBackend {
                 activeClient = await self.client
             }
             guard let activeClient else { return }
-            let stream = await activeClient.subscribe("subscribeServerConfig")
+            let stream = await activeClient.subscribe("subscribeServerConfig", payload: .object([
+                "omitKeybindings": .bool(true), "usageLimitSources": .bool(true),
+                "providerStatusDeltas": .bool(true), "modelCapabilityProfiles": .bool(true)
+            ]))
             do {
-                for try await value in stream { await self.handleConfigValue(value) }
+                for try await value in stream {
+                    guard !Task.isCancelled else { return }
+                    await self.handleConfigValue(value, from: activeClient)
+                }
                 if !Task.isCancelled {
                     await self.handleUnexpectedDrop(for: activeClient)
                 }
@@ -1029,7 +1048,8 @@ actor T3CodeBackend {
         }
     }
 
-    private func handleShellValue(_ value: CodeJSONValue) {
+    private func handleShellValue(_ value: CodeJSONValue, from source: T3Client) {
+        guard client === source else { return }
         switch value.t3String("kind") {
         case "snapshot":
             // 带 resolvedRepositoryIdentityRoots 的快照只刷新仓库身份，会话与项目结构以第一份为准。
@@ -1082,13 +1102,10 @@ actor T3CodeBackend {
         }
     }
 
-    private func handleConfigValue(_ value: CodeJSONValue) {
+    private func handleConfigValue(_ value: CodeJSONValue, from source: T3Client) {
+        guard client === source else { return }
         if let incoming = value.field("config") {
-            if config == nil || value.t3String("type") == "snapshot" {
-                config = incoming
-            } else {
-                config = mergedConfig(base: config, incoming: incoming)
-            }
+            config = T3Mapping.configuration(incoming)
             resumeConfigWaiters()
             persistRoutes()
             notifyShellObservers()
@@ -1096,39 +1113,20 @@ actor T3CodeBackend {
             return
         }
         guard let payload = value.field("payload") else { return }
+        if value.t3String("type") == "usageLimitSourcesUpdated",
+           let sources = payload.field("sources")?.arrayValue, var fields = config?.objectValue {
+            fields["usageLimitSources"] = .array(sources)
+            config = .object(fields)
+            notifyUsageAccountsObservers()
+            return
+        }
+        // 时间戳补丁只有本轮检查过的实例，不能作为完整列表。
+        if value.t3String("type") == "checkStampsUpdated" { return }
         guard config != nil, payload.field("settings") != nil || payload.field("sparseSettings") != nil
                 || payload.field("providers") != nil else { return }
-        config = mergedConfig(base: config, incoming: payload)
+        config = T3Mapping.configuration(payload, previous: config, delta: value.t3String("type") == "providerStatusDeltas")
         notifyShellObservers()
         notifyUsageAccountsObservers()
-    }
-
-    private func mergedConfig(base: CodeJSONValue?, incoming: CodeJSONValue) -> CodeJSONValue {
-        guard var current = base?.objectValue else { return incoming }
-        if let settings = incoming.field("settings") ?? incoming.field("sparseSettings") {
-            current["settings"] = settings
-        }
-        let incomingProviders = incoming.t3Array("providers")
-        if !incomingProviders.isEmpty {
-            var existing = current["providers"]?.arrayValue ?? []
-            for update in incomingProviders {
-                guard let id = update.t3String("instanceId"),
-                      let index = existing.firstIndex(where: { $0.t3String("instanceId") == id }) else {
-                    existing.append(update)
-                    continue
-                }
-                var provider = existing[index].objectValue ?? [:]
-                for (key, value) in update.objectValue ?? [:] {
-                    provider[key] = value
-                }
-                existing[index] = .object(provider)
-            }
-            current["providers"] = .array(existing)
-        }
-        for (key, value) in incoming.objectValue ?? [:] where current[key] == nil {
-            current[key] = value
-        }
-        return .object(current)
     }
 
     private func shellValue() -> CodeJSONValue {
@@ -1186,7 +1184,7 @@ actor T3CodeBackend {
                 ])
             )
             do {
-                for try await value in stream { await self.handleThreadValue(threadId: threadId, value: value) }
+                for try await value in stream { await self.handleThreadValue(threadId: threadId, subscription: subscription, value: value) }
             } catch {
                 // 线程流结束（断线或线程被删）时整体重连，由上层重试。
             }
@@ -1210,15 +1208,17 @@ actor T3CodeBackend {
         state.items[id] = item
         guard isNew else { return }
         let ordinal = item.t3Int("ordinal") ?? Int.max
-        if let index = state.order.firstIndex(where: { (state.items[$0]?.t3Int("ordinal") ?? Int.max) > ordinal }) {
-            state.order.insert(id, at: index)
+        // 常规增量按序到达，只有补历史或乱序事件才需要查找插入点。
+        if let last = state.order.last, (state.items[last]?.t3Int("ordinal") ?? Int.max) > ordinal {
+            let index = state.order.firstIndex { (state.items[$0]?.t3Int("ordinal") ?? Int.max) > ordinal }
+            state.order.insert(id, at: index ?? state.order.endIndex)
         } else {
             state.order.append(id)
         }
     }
 
-    private func handleThreadValue(threadId: String, value: CodeJSONValue) {
-        guard var state = threadStreams[threadId] else { return }
+    private func handleThreadValue(threadId: String, subscription: UUID, value: CodeJSONValue) {
+        guard var state = threadStreams[threadId], state.subscription == subscription else { return }
         var pending: [(String, [String: CodeJSONValue])] = []
 
         switch value.t3String("kind") {
@@ -1717,18 +1717,16 @@ actor T3CodeBackend {
             try? await ensureConnected()
             await waitForInitialConfig()
         }
-        if forceRefresh, client != nil {
+        if forceRefresh, let source = client {
             _ = try? await call(
                 "server.refreshProviders",
                 payload: .object(["limitsOnly": .bool(true), "fresh": .bool(true)])
             )
-            if let fresh = try? await call("server.getConfig", payload: .object([:])) {
+            if let fresh = try? await call("server.getConfig", payload: .object([:])), client === source {
                 let nextConfig = fresh.field("config") ?? fresh
-                if config == nil {
-                    config = nextConfig
-                } else {
-                    config = mergedConfig(base: config, incoming: nextConfig)
-                }
+                // getConfig 不含订阅专属的额外额度来源。
+                let streamFields: CodeJSONValue = .object(["usageLimitSources": config?.field("usageLimitSources") ?? .array([])])
+                config = T3Mapping.configuration(nextConfig, previous: streamFields)
                 notifyShellObservers()
                 notifyUsageAccountsObservers()
             }
@@ -2559,17 +2557,48 @@ actor T3CodeBackend {
 
     // MARK: - 定时任务
 
-    func scheduledTasks() async throws -> [CodeScheduledTask] {
+    func scheduledTaskStream() async throws -> AsyncThrowingStream<CodeJSONValue, Error> {
         try await ensureConnected()
         guard let client else { throw T3CodeError.disconnected }
-        do {
-            for try await value in await client.subscribe("scheduledTasks.subscribe") {
-                return value.t3Array("tasks").compactMap { T3Mapping.scheduledTask($0) }
+        return await client.subscribe("scheduledTasks.subscribe")
+    }
+
+    func saveScheduledTask(original: CodeScheduledTask?, title: String, prompt: String,
+                           projectID: String, schedule: CodeJSONValue) async throws {
+        try await ensureConnected()
+        var data: [String: CodeJSONValue] = [
+            "commandId": .string(UUID().uuidString), "title": .string(title), "prompt": .string(prompt),
+            "schedule": schedule, "enabled": .bool(original?.enabled ?? true),
+            "projectId": .string(projectID), "creationSource": .string("mobile")
+        ]
+        if let original {
+            guard let definition = original.definition, definition.t3String("projectId") == projectID,
+                  definition.field("schedule")?.t3String("type") != "webhook" else { throw T3CodeError.invalidResponse }
+            data["id"] = .string(original.id)
+            data["requireExisting"] = .bool(true)
+            // 不改绑定会话、工作区策略、权限和模型参数。
+            for key in ["workspaceStrategy", "modelSelection", "runtimeMode", "interactionMode"] {
+                guard let value = definition.field(key) else { throw T3CodeError.invalidResponse }
+                data[key] = value
             }
-        } catch {
-            throw mapped(error)
+        } else {
+            await waitForInitialConfig()
+            guard let catalog, projectsById[projectID] != nil else { throw T3CodeError.invalidResponse }
+            let ready = catalog.readyEngines(T3Mapping.engines(config: config), project: projectID)
+            let preferred = catalog.selection(for: projectID)
+            if let preferred, ready.contains(where: { $0.engine == preferred.t3String("instanceId") }) {
+                data["modelSelection"] = preferred
+            } else {
+                guard let engine = ready.first(where: { catalog.preferred($0.engine) != nil })?.engine else {
+                    throw T3CodeError.modelUnavailable
+                }
+                data["modelSelection"] = try modelSelection(engine: engine, model: nil, thinkingLevel: nil).json
+            }
+            data["workspaceStrategy"] = .object(["type": .string("root")])
+            data["runtimeMode"] = .string("approval-required")
+            data["interactionMode"] = .string("default")
         }
-        return []
+        _ = try await call("scheduledTasks.upsert", payload: .object(data))
     }
 
     func setScheduledTask(id: String, enabled: Bool) async throws {
@@ -2705,30 +2734,31 @@ actor T3CodeBackend {
 
     func respondApproval(
         sessionId: String,
-        requestId: String,
+        request: CodeApprovalRequest,
+        feedback: String?,
         confirmed: Bool?,
         value: String?,
         cancelled: Bool
     ) async throws {
         try await ensureConnected()
-        let context = approvalContexts[requestId]
+        let requestId = request.id
+        guard let context = approvalContexts[requestId], context.request == request,
+              request.sessionId == sessionId else { throw T3CodeError.invalidApproval }
         var command: [String: CodeJSONValue] = [
             "commandId": .string(UUID().uuidString),
             "type": .string("runtime-request.respond"),
             "threadId": .string(sessionId),
             "requestId": .string(requestId),
         ]
-        if cancelled {
-            command["decision"] = .string("cancel")
-        } else if let context, context.kind == "user_input", let questionId = context.questionId {
+        if context.kind == "user_input", let questionId = context.questionId {
             let answer = value.flatMap { context.answerValues[$0] ?? $0 } ?? ""
             command["answers"] = .object([questionId: .string(answer)])
-        } else if let confirmed {
-            command["decision"] = .string(confirmed ? "accept" : "decline")
-        } else if let value {
-            command["decision"] = .string(context?.decisions[value] ?? "accept")
         } else {
-            command["decision"] = .string("decline")
+            let selected = cancelled ? "cancel" : confirmed.map { $0 ? "accept" : "decline" }
+            guard let decision = selected ?? value.flatMap({ context.decisions[$0] }),
+                  context.decisions.values.contains(decision) else { throw T3CodeError.invalidApproval }
+            command["decision"] = .string(decision)
+            if let feedback, !feedback.isEmpty { command["feedback"] = .string(feedback) }
         }
         _ = try await call("orchestration.dispatchCommand", payload: .object(command))
         approvalContexts.removeValue(forKey: requestId)

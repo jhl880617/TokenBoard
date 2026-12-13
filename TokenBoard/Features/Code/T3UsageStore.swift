@@ -1,227 +1,638 @@
+import CryptoKit
 import Foundation
 import Observation
 
-/// T3 用量：直接读 Mac 上 T3 的 server.getUsageSummary，按实际 CLI 细分合并进用量页。
+private func usageDigest(_ value: String) -> String {
+    SHA256.hash(data: Data(value.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+}
+
+/// 手机的自然日与 T3 的滚动 24 小时有不同的起点。两者都用左闭右开的绝对时间区间。
+struct T3UsagePlan: Sendable {
+    let now: Date
+    let calendar: Calendar
+    let filter: CodeJSONValue?
+    let force: Bool
+
+    init(now: Date, zone: TimeZone, config: CodeJSONValue, force: Bool) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        calendar.firstWeekday = 2
+        self.calendar = calendar
+        self.now = now
+        self.force = force
+        let settings = config.field("settings") ?? config.field("sparseSettings")
+        // Nightly 在合并模型别名之前应用 include/exclude，不能在手机对返回的别名再筛一次。
+        filter = settings?.field("usageModelFilter")
+    }
+
+    func day(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+    }
+
+    var midnight: Date { calendar.startOfDay(for: now) }
+    var firstDay: Date { calendar.date(byAdding: .day, value: -181, to: midnight)! }
+    var rollingEnd: Date { Date(timeIntervalSince1970: floor(now.timeIntervalSince1970 / 60) * 60) }
+    var rollingStart: Date { rollingEnd.addingTimeInterval(-86_400) }
+
+    var daily: CodeJSONValue { payload(from: firstDay, to: now, hourly: false) }
+    var rolling: CodeJSONValue { payload(from: rollingStart, to: rollingEnd, hourly: true) }
+    var today: [CodeJSONValue] {
+        // 夏令时回拨日可能超过 24 小时，Nightly 单次只接受至多 24 小时。
+        var start = midnight
+        var requests: [CodeJSONValue] = []
+        while start < now {
+            let end = min(now, start.addingTimeInterval(86_400))
+            requests.append(payload(from: start, to: end, hourly: true))
+            start = end
+        }
+        return requests
+    }
+
+    private func payload(from start: Date, to end: Date, hourly: Bool) -> CodeJSONValue {
+        var fields: [String: CodeJSONValue] = [
+            "sinceDay": .string(day(start)), "untilDay": .string(day(end)),
+            "timeZone": .string(calendar.timeZone.identifier), "resolution": .string(hourly ? "hour" : "day")
+        ]
+        if hourly {
+            let format = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            fields["sinceTime"] = .string(start.formatted(format))
+            fields["untilTime"] = .string(end.formatted(format))
+        }
+        if force { fields["awaitRefresh"] = .bool(true) }
+        if let filter { fields["modelFilter"] = filter }
+        return .object(fields)
+    }
+}
+
+private struct UsageIdentity: Sendable {
+    let id: String
+    let name: String
+
+    static func driver(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "openai-codex": "codex"
+        case "claude-code", "claude_code", "claudeagent": "claude"
+        case "agy": "antigravity"
+        case "grokbuild": "grok-build"
+        case "kiro-cli": "kiro"
+        case "opencode-v2": "opencode"
+        case "muse": "museai"
+        default: raw.lowercased()
+        }
+    }
+
+    static func resolve(driver: String, instance: String?, label: String? = nil) -> Self {
+        let name = switch driver {
+        case "cursor": "Cursor"
+        case "claude": "Claude Code"
+        case "museai": "Muse"
+        default: CodeHarnessIconAsset.displayName(engine: driver)
+        }
+        guard let instance, !instance.isEmpty, self.driver(instance) != driver else {
+            return Self(id: driver, name: name)
+        }
+        let escaped = instance.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: "#", with: "%23")
+        return Self(id: driver + "@" + escaped, name: name + " · " + (label == name ? instance : label ?? instance))
+    }
+}
+
+/// 一个实例可能报告多个目录，多个实例也可能共用一个目录。只为能确认的映射使用账号名称。
+private struct UsageSources {
+    struct Source {
+        let driver: String
+        let path: String
+        let instance: String?
+        let rank: Int
+    }
+
+    private var owners: [String: Source] = [:]
+    private let providers: [CodeJSONValue]
+    private let instances: [String: CodeJSONValue]
+    private let hasSources: Bool
+    private(set) var drivers = Set<String>()
+    private(set) var origins = Set<String>()
+
+    init(summary: CodeJSONValue, config: CodeJSONValue) {
+        providers = config.t3Array("providers")
+        instances = (config.field("settings") ?? config.field("sparseSettings"))?.t3Object("providerInstances") ?? [:]
+        let sources = summary.t3Array("sources")
+        hasSources = !sources.isEmpty
+        for source in sources {
+            guard let fp = source.field("fingerprint"), let raw = fp.t3String("provider"),
+                  let rank = ["ok", "partial", "failed"].firstIndex(of: source.t3String("status") ?? "ok") else { continue }
+            let driver = UsageIdentity.driver(raw)
+            let path = fp.t3String("resolvedHomePath") ?? ""
+            let identity = fp.t3String("physicalSourceId") ?? [fp.t3String("hostId") ?? "", path, fp.t3String("volumeId") ?? ""].joined(separator: "\0")
+            let key = driver + "\0" + identity
+            if let existing = owners[key], existing.rank <= rank { continue }
+            owners[key] = Source(driver: driver, path: path,
+                                 instance: source.t3String("instanceId") ?? fp.t3String("instanceId"), rank: rank)
+        }
+        for source in owners.values where source.rank == 0 {
+            drivers.insert(source.driver)
+            if !source.path.isEmpty { origins.insert(source.driver + ":" + usageDigest(source.path)) }
+        }
+    }
+
+    mutating func identity(for bucket: CodeJSONValue) -> UsageIdentity? {
+        guard let raw = bucket.t3String("provider") else { return nil }
+        let driver = UsageIdentity.driver(raw)
+        let path = bucket.t3String("sourcePath")
+        let matches = owners.values.filter { $0.driver == driver && (path == nil || $0.path == path) }
+        guard !hasSources || !matches.isEmpty else { return nil }
+        // 即使扫描不完整，已返回的桶仍是 T3 的统计结果。
+        drivers.insert(driver)
+        if let path { origins.insert(driver + ":" + usageDigest(path)) }
+        let providerRows = providers.filter {
+            UsageIdentity.driver($0.t3String("driver") ?? $0.t3String("instanceId") ?? "") == driver
+        }
+        let explicit = bucket.t3String("instanceId") ?? bucket.t3String("providerInstanceId")
+            ?? (matches.count == 1 ? matches.first?.instance : nil)
+        let matching = providerRows.filter { provider in
+            guard let id = provider.t3String("instanceId") else { return false }
+            if let explicit { return id == explicit }
+            guard let path else { return providerRows.count == 1 }
+            let cfg = instances[id]?.field("config") ?? provider.field("config")
+            guard let home = cfg?.t3String("homePath")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !home.isEmpty else { return false }
+            let suffix = home.hasPrefix("~/") ? String(home.dropFirst()) : home
+            let parent = (path as NSString).deletingLastPathComponent
+            return [path, parent].contains { home.hasPrefix("~/") ? $0.hasSuffix(suffix) : $0 == suffix }
+        }
+        let paths = Set(owners.values.filter { $0.driver == driver }.map(\.path)).sorted()
+        let provider = matching.count == 1 ? matching.first : (providerRows.count == 1 && paths.count <= 1 && explicit == nil ? providerRows.first : nil)
+        if let instance = explicit ?? provider?.t3String("instanceId") {
+            return UsageIdentity.resolve(driver: driver, instance: instance, label: provider?.t3String("displayName"))
+        }
+        if let path, paths.count > 1, let index = paths.firstIndex(of: path) {
+            return UsageIdentity.resolve(driver: driver, instance: "source-" + usageDigest(path), label: "来源 \(index + 1)")
+        }
+        return UsageIdentity.resolve(driver: driver, instance: nil)
+    }
+}
+
+private struct UsageRow: Sendable {
+    let day: String
+    let hourStart: Date?
+    let provider: UsageIdentity
+    let model: String
+    let input: Int
+    let output: Int
+    let read: Int
+    let write: Int
+    let reasoning: Int
+    let records: Int
+    let unpriced: Int
+    let cost: Double?
+    var key: String { "t3:" + provider.id + ":" + model }
+    var tokens: Int { input + output }
+
+    init?(_ bucket: CodeJSONValue, sources: inout UsageSources) {
+        guard let day = bucket.t3String("day"), let model = bucket.t3String("model"),
+              let totals = bucket.field("totals"), let provider = sources.identity(for: bucket) else { return nil }
+        self.provider = provider
+        self.day = day
+        self.model = model
+        if let instant = bucket.t3String("hourStart") {
+            guard let parsed = (try? Date(instant, strategy: .iso8601))
+                ?? (try? Date(instant, strategy: .iso8601.time(includingFractionalSeconds: true))) else { return nil }
+            hourStart = parsed
+        } else {
+            hourStart = nil
+        }
+        func count(_ field: String) -> Int { max(0, totals.t3Int(field) ?? 0) }
+        read = count("cachedInputTokens")
+        write = count("cacheCreationTokens")
+        input = count("uncachedInputTokens") + read + write
+        output = count("outputTokens")
+        reasoning = min(output, count("reasoningTokens"))
+        records = max(0, bucket.t3Int("records") ?? 0)
+        let missing = bucket.t3String("costSource") == "unpriced"
+        unpriced = missing ? max(1, records) : max(0, bucket.t3Int("unpricedRecords") ?? 0)
+        let usd = bucket.field("costUsd")?.numberValue
+        cost = !missing && (records == 0 || unpriced < records) && usd?.isFinite == true ? usd : nil
+    }
+}
+
+/// 缓存只含归并后的数值与不可逆的来源标识，不保存配置、会话内容或 Mac 目录。
+struct T3UsageLedger: Codable, Sendable {
+    let asOf: Date
+    let zone: String
+    let daily: DailyActivity
+    let periods: [UsageSummary]
+    let windows: [UsageSummary]
+    let drivers: Set<String>
+    let origins: Set<String>
+    let incomplete: Bool
+
+    init(plan: T3UsagePlan, config: CodeJSONValue, day: CodeJSONValue,
+         today: [CodeJSONValue]?, rolling: CodeJSONValue?) {
+        asOf = plan.now
+        zone = plan.calendar.timeZone.identifier
+        var sources = UsageSources(summary: day, config: config)
+        let firstDay = plan.day(plan.firstDay), lastDay = plan.day(plan.now)
+        let days = day.t3Array("buckets").compactMap { UsageRow($0, sources: &sources) }
+            .filter { $0.day >= firstDay && $0.day <= lastDay }
+        drivers = sources.drivers
+        origins = sources.origins
+        let responses = [day] + (today ?? []) + [rolling].compactMap { $0 }
+        incomplete = today == nil || rolling == nil || responses.contains { response in
+            response.t3Array("sources").contains { $0.t3Bool("refreshing") == true || ["partial", "failed"].contains($0.t3String("status")) }
+        }
+        let calendar = plan.calendar
+        func rows(_ summaries: [CodeJSONValue]) -> [UsageRow] {
+            summaries.flatMap { summary in
+                var sources = UsageSources(summary: summary, config: config)
+                return summary.t3Array("buckets").compactMap { UsageRow($0, sources: &sources) }
+            }
+        }
+        let todayHours = rows(today ?? []).filter {
+            guard let hour = $0.hourStart else { return false }
+            return hour >= plan.midnight && hour < plan.now
+        }
+        let rollingHours = rows([rolling].compactMap { $0 }).filter {
+            guard let hour = $0.hourStart else { return false }
+            return hour >= plan.rollingStart && hour < plan.rollingEnd
+        }
+        let byDate = Dictionary(grouping: days, by: \.day)
+        daily = DailyActivity(startDate: firstDay, endDate: lastDay, days: byDate.keys.sorted().map { date in
+            let models = Dictionary(grouping: byDate[date] ?? [], by: \.key).map { key, items -> DailyModel in
+                let costs = items.compactMap(\.cost)
+                return DailyModel(id: key, name: items[0].model, providerID: items[0].provider.id,
+                                  source: items[0].provider.name, tokenCount: items.reduce(0) { $0 + $1.tokens },
+                                  requestCount: items.reduce(0) { $0 + $1.records },
+                                  estimatedCostUSD: costs.isEmpty ? nil : costs.reduce(0, +),
+                                  unpricedRecords: items.reduce(0) { $0 + $1.unpriced })
+            }.sorted { $0.id < $1.id }
+            return ActivityDay(date: date, models: models)
+        })
+
+        func summary(period: UsagePeriod, start: Date, count: Int, window: T3UsageWindow? = nil,
+                     previousStart: Date? = nil) -> UsageSummary {
+            let hourly = period == .today
+            let startDay = plan.day(start)
+            let current = window == .hours ? rollingHours : days.filter { $0.day >= startDay }
+            var priorModels: [String: Int] = [:]
+            var priorProviders: [String: Int] = [:]
+            if let previousStart {
+                let priorDay = plan.day(previousStart)
+                let elapsed = calendar.dateComponents([.day], from: start, to: plan.midnight).day ?? 0
+                let endDay = plan.day(calendar.date(byAdding: .day, value: elapsed, to: previousStart)!)
+                for row in days where row.day >= priorDay && row.day < startDay && row.day <= endDay {
+                    priorModels[row.key, default: 0] += row.tokens
+                    priorProviders[row.provider.id, default: 0] += row.tokens
+                }
+            }
+            var indices: [String: Int] = [:]
+            if !hourly {
+                for offset in 0..<count {
+                    indices[plan.day(calendar.date(byAdding: .day, value: offset, to: start)!)] = offset
+                }
+            }
+            let hours = window == .hours ? rollingHours : todayHours
+            let groupedHours = hourly ? Dictionary(grouping: hours, by: \.key) : [:]
+            let grouped = Dictionary(grouping: current, by: \.key)
+            var models: [ModelUsage] = []
+            for (key, items) in grouped {
+                let first = items[0]
+                var buckets = Array(repeating: 0, count: count)
+                let distribution = hourly ? groupedHours[key, default: []] : items
+                for row in distribution {
+                    let index = hourly ? row.hourStart.map { Int($0.timeIntervalSince(start) / 3600) } : indices[row.day]
+                    if let index, buckets.indices.contains(index) { buckets[index] += row.tokens }
+                }
+                let costs = items.compactMap(\.cost)
+                let tokens = items.reduce(0) { $0 + $1.tokens }
+                // 两次扫描之间有新记录时，不能把不完整的小时分布冒充全天账本。
+                if hourly && buckets.reduce(0, +) != tokens { buckets = [] }
+                let model = ModelUsage(
+                    id: key, name: first.model, providerID: first.provider.id, source: first.provider.name,
+                    tokenCount: tokens, estimatedCostUSD: costs.isEmpty ? nil : costs.reduce(0, +),
+                    requestCount: items.reduce(0) { $0 + $1.records }, bucketTokens: buckets,
+                    inputTokens: items.reduce(0) { $0 + $1.input }, outputTokens: items.reduce(0) { $0 + $1.output },
+                    cacheReadTokens: items.reduce(0) { $0 + $1.read }, cacheWriteTokens: items.reduce(0) { $0 + $1.write },
+                    reasoningTokens: items.reduce(0) { $0 + $1.reasoning },
+                    previousTokenCount: previousStart == nil ? nil : priorModels[key, default: 0],
+                    unpricedRecords: items.reduce(0) { $0 + $1.unpriced }
+                )
+                models.append(model)
+            }
+            models.sort { $0.tokenCount == $1.tokenCount ? $0.id < $1.id : $0.tokenCount > $1.tokenCount }
+            return UsageSummary(period: period, models: models,
+                                previousTokenCount: previousStart == nil ? nil : priorProviders.values.reduce(0, +),
+                                previousByProvider: previousStart == nil ? nil : priorProviders,
+                                window: window, bucketStart: start, timeZone: calendar.timeZone.identifier)
+        }
+        periods = UsagePeriod.allCases.map { period in
+            let unit: Calendar.Component = switch period {
+            case .today: .day
+            case .week: .weekOfYear
+            case .month: .month
+            }
+            let interval = calendar.dateInterval(of: unit, for: plan.now)!
+            let count = period == .today ? Int(ceil(interval.duration / 3600)) :
+                calendar.dateComponents([.day], from: interval.start, to: interval.end).day!
+            return summary(period: period, start: interval.start, count: count,
+                           previousStart: calendar.date(byAdding: unit, value: -1, to: interval.start))
+        }
+        windows = T3UsageWindow.allCases.compactMap { window in
+            if window == .hours {
+                guard rolling != nil else { return nil }
+                return summary(period: .today, start: plan.rollingStart, count: 24, window: window)
+            }
+            let start = calendar.date(byAdding: .day, value: 1 - window.rawValue, to: plan.midnight)!
+            return summary(period: .month, start: start, count: window.rawValue, window: window)
+        }
+    }
+
+    private func overlaps(id: String, provider: String, origin: String?) -> Bool {
+        if id.hasPrefix("t3:") { return true }
+        if let origin {
+            let driver = String(origin.prefix { $0 != ":" })
+            if origin.contains(":"), origins.contains(where: { $0.hasPrefix(driver + ":") }) {
+                return origins.contains(origin)
+            }
+            return drivers.contains(driver)
+        }
+        // 老版 tbcode 没有采集源指纹，按规范驱动名兼容。独立 Chat 与余额来源不会按模型名误删。
+        return drivers.contains(UsageIdentity.driver(provider))
+    }
+
+    func merge(_ base: DashboardSnapshot?, accounts: [ProviderAccount]) -> DashboardSnapshot {
+        let usage = periods.map { t3 in
+            guard let local = base?.usage.first(where: { $0.period == t3.period }) else { return t3 }
+            let extra = local.models.filter { !overlaps(id: $0.id, provider: $0.providerID, origin: $0.usageOrigin) }
+            var previous = t3.previousByProvider ?? [:]
+            let included = Set(extra.map(\.providerID))
+            let dropped = Set(local.models.map(\.providerID)).subtracting(included)
+            for (key, value) in local.previousByProvider ?? [:] where !dropped.contains(key) {
+                if included.contains(key) || !drivers.contains(UsageIdentity.driver(key)) {
+                    previous[key, default: 0] += value
+                }
+            }
+            var result = t3
+            result.models += extra
+            result.previousByProvider = previous
+            result.previousTokenCount = previous.values.reduce(0, +)
+            return result
+        }
+        func independent(_ activity: DailyActivity?) -> DailyActivity? {
+            guard let activity else { return nil }
+            let days = activity.days.compactMap { day -> ActivityDay? in
+                let models = day.models.filter {
+                    day.date < daily.startDate || day.date > daily.endDate ||
+                        !overlaps(id: $0.id, provider: $0.providerID, origin: $0.usageOrigin)
+                }
+                return models.isEmpty ? nil : ActivityDay(date: day.date, models: models)
+            }
+            return DailyActivity(startDate: activity.startDate, endDate: activity.endDate, days: days)
+        }
+        let activity = daily.retainingHistory(from: independent(base?.dailyActivity))
+        let history = activity.retainingHistory(from: independent(base?.monthlyActivity))
+        return DashboardSnapshot(generatedAt: max(asOf, base?.generatedAt ?? .distantPast), isDemo: false,
+                                 accounts: accounts, balances: base?.balances ?? [], usage: usage, dailyActivity: activity,
+                                 isStale: base?.isStale, kiroUsage: base?.kiroUsage, matchKeys: base?.matchKeys,
+                                 monthlyActivity: history, timeZone: zone, refreshingSources: base?.refreshingSources,
+                                 staleSources: base?.staleSources, t3Windows: windows)
+    }
+}
+
 @MainActor @Observable
 final class T3UsageStore {
     static let shared = T3UsageStore()
     nonisolated static let providerID = "t3"
-    private nonisolated static let source = "T3"
-
-    private struct Row {
-        let day: String
-        let hour: Int?
-        let key: String
-        let providerID: String
-        let source: String
-        let model: String
-        let tokens: Int
-        let input: Int
-        let output: Int
-        let cacheRead: Int
-        let cacheWrite: Int
-        let reasoning: Int
-        let cost: Double?
-        let records: Int
-    }
 
     private struct Cache: Codable, Sendable {
-        var day: [CodeJSONValue]
-        var hour: [CodeJSONValue]
-        var accounts: [ProviderAccount]? = nil
-        var savedAt: Date
+        var ledger: T3UsageLedger?
+        var accounts: [ProviderAccount]
+        var savedAt: Date?
     }
 
-    private let file = URL.applicationSupportDirectory.appending(path: "t3-usage.json")
-    private var dayBuckets: [CodeJSONValue] = []
-    private var hourBuckets: [CodeJSONValue] = []
-    private var dayRows: [Row] = []
-    private var hourRows: [Row] = []
+    private let directory: URL
+    private var activeHost: String
+    private var ledger: T3UsageLedger?
     private var providerAccounts: [ProviderAccount] = []
     private var lastRefresh: Date?
+    private var failed = false
     @ObservationIgnored private let cacheQueue = DispatchQueue(label: "TokenBoard.usage.cache", qos: .utility)
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var forceRequested = false
+    @ObservationIgnored private var forcing = false
     @ObservationIgnored private var quotaTask: Task<Void, Never>?
+    @ObservationIgnored private var usageAccountsTask: Task<Void, Never>?
+    @ObservationIgnored private var followUp: Task<Void, Never>?
     @ObservationIgnored var onAccountsChanged: (() -> Void)?
-    private var refreshing = false
-    private var usageAccountsTask: Task<Void, Never>?
 
-    private var calendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.firstWeekday = 2
-        return calendar
+    private static var host: String {
+        let environment = T3Settings.environmentId
+        return environment.isEmpty ? T3Settings.baseURLText : environment
     }
 
-    private var dayFormatter: DateFormatter {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
+    private var file: URL {
+        directory.appending(path: "t3-usage-" + usageDigest(activeHost) + ".json")
     }
 
-    init() {
+    init(directory: URL = .applicationSupportDirectory) {
+        self.directory = directory
+        activeHost = Self.host
+        restore()
+    }
+
+    private func restore() {
+        guard !activeHost.isEmpty else { return }
         if let data = try? Data(contentsOf: file), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
-            apply(day: cache.day, hour: cache.hour, accounts: cache.accounts)
-            lastRefresh = cache.day.isEmpty || cache.savedAt == .distantPast ? nil : cache.savedAt
+            ledger = cache.ledger
+            providerAccounts = cache.accounts
+            lastRefresh = cache.savedAt
         }
-        startObservingUsageAccounts()
-    }
-
-    private func startObservingUsageAccounts() {
-        usageAccountsTask?.cancel()
+        let current = generation
         usageAccountsTask = Task { [weak self] in
             let stream = T3CodeBackend.shared.observeUsageAccounts()
             for await accounts in stream {
-                guard !Task.isCancelled, let self else { break }
-                guard !accounts.isEmpty else { continue }
+                guard let self, self.isCurrent(current) else { break }
+                // 仅完整、有效的 providers 列表会发送事件，空数组表示额度已移除。
                 self.updateAccounts(accounts)
             }
         }
     }
 
+    private func isCurrent(_ current: Int) -> Bool {
+        generation == current && activeHost == Self.host && !Task.isCancelled
+    }
+
     private func updateAccounts(_ accounts: [ProviderAccount]) {
-        guard !accounts.isEmpty, providerAccounts != accounts else { return }
+        guard providerAccounts != accounts else { return }
         providerAccounts = accounts
-        // 额度推送不代表用量已刷新，不能延长账本缓存有效期。
         save()
         onAccountsChanged?()
     }
 
-    private func refreshAccounts(force: Bool) {
+    private func refreshQuota(_ current: Int) {
         guard quotaTask == nil else { return }
-        let current = generation
         quotaTask = Task { [weak self] in
-            let accounts = await T3CodeBackend.shared.fetchProviderUsageAccounts(forceRefresh: force)
-            guard let self, self.generation == current, !Task.isCancelled else { return }
+            // 失败或断线不等于服务端清空额度。强刷结束后只接受已确认的配置。
+            _ = await T3CodeBackend.shared.fetchProviderUsageAccounts(forceRefresh: true)
+            let config = try? await T3CodeBackend.shared.usageConfiguration()
+            guard let self, self.isCurrent(current) else { return }
             self.quotaTask = nil
-            self.updateAccounts(accounts)
+            if let config { self.updateAccounts(T3Mapping.usageLimitAccounts(config: config)) }
         }
     }
 
-    private func apply(day: [CodeJSONValue], hour: [CodeJSONValue], accounts: [ProviderAccount]? = nil) {
-        dayBuckets = day
-        hourBuckets = hour
-        dayRows = day.compactMap(row)
-        hourRows = hour.compactMap(row)
-        if let accounts {
-            providerAccounts = accounts
+    func refresh(force: Bool = false, zone: TimeZone = .current) async {
+        if activeHost != Self.host {
+            reset()
+            activeHost = Self.host
+            restore()
         }
-    }
-
-    // MARK: - 读取
-
-    func refresh(force: Bool = false) async {
-        guard T3Settings.isConfigured, !refreshing else { return }
-        if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
+        guard !activeHost.isEmpty, T3Settings.isConfigured else { return }
+        if let refreshTask {
+            if force && !forcing { forceRequested = true }
+            await refreshTask.value
+            return
+        }
+        if !force, !failed, ledger?.zone == zone.identifier, let lastRefresh,
+           Date().timeIntervalSince(lastRefresh) < 60, Date() >= lastRefresh {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            if calendar.isDateInToday(lastRefresh) { return }
+        }
         let current = generation
-        refreshAccounts(force: force)
-        refreshing = true
-        defer { refreshing = false }
-        let now = Date()
-        let today = dayFormatter.string(from: now)
-        let since = dayFormatter.string(from: calendar.date(byAdding: .day, value: -181, to: now) ?? now)
-        let timeZone = TimeZone.current.identifier
-        let sinceTime = Self.plainISO.string(from: calendar.startOfDay(for: now))
-        let untilTime = Self.plainISO.string(from: now)
+        forcing = force
+        forceRequested = false
+        followUp?.cancel()
+        let task = Task { [self] in
+            await load(current, force: force, zone: zone)
+            guard isCurrent(current) else { return }
+            if forceRequested {
+                forcing = true
+                followUp?.cancel()
+                await load(current, force: true, zone: zone)
+            }
+            if generation == current { refreshTask = nil }
+        }
+        refreshTask = task
+        await task.value
+    }
 
-        let dayPayload = summaryPayload(
-            since: since,
-            until: today,
-            timeZone: timeZone,
-            resolution: "day",
-            awaitRefresh: force
-        )
-        let hourPayload = summaryPayload(
-            since: today,
-            until: today,
-            timeZone: timeZone,
-            resolution: "hour",
-            sinceTime: sinceTime,
-            untilTime: untilTime,
-            awaitRefresh: force
-        )
-
-        // 额度查询独立进行。日、小时汇总可用时立即发布，小时查询失败保留当天已知数据。
+    private func load(_ current: Int, force: Bool, zone: TimeZone) async {
         do {
-            async let dayCall = T3CodeBackend.shared.fetchUsageSummary(payload: dayPayload)
-            async let hourCall = T3CodeBackend.shared.fetchUsageSummary(payload: hourPayload)
-            let day = try await dayCall.t3Array("buckets")
-            let hour = try? await hourCall.t3Array("buckets")
-            guard generation == current, !Task.isCancelled else { return }
-            apply(day: day, hour: hour ?? hourBuckets.filter { $0.t3String("day") == today })
-            lastRefresh = hour == nil ? nil : Date()
-            save()
+            let config = try await T3CodeBackend.shared.usageConfiguration()
+            guard isCurrent(current) else { return }
+            updateAccounts(T3Mapping.usageLimitAccounts(config: config))
+            if force { refreshQuota(current) }
+            try await read(current, config: config, force: force, zone: zone) { payload in
+                try await T3CodeBackend.shared.fetchUsageSummary(payload: payload)
+            }
             return
         } catch {
-            guard generation == current, !Task.isCancelled else { return }
+            guard isCurrent(current) else { return }
         }
 
-        guard let token = try? T3Settings.token() else { return }
-        for candidate in T3Settings.candidateURLs {
-            guard generation == current, !Task.isCancelled else { return }
-            guard let url = URL(string: candidate) else { continue }
-            let client = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token))
-            do {
-                try await client.connect()
-                async let dayCall = client.call("server.getUsageSummary", payload: dayPayload)
-                async let hourCall = client.call("server.getUsageSummary", payload: hourPayload)
-                async let configCall = client.call("server.getConfig", payload: .object([:]))
-                let day = try await dayCall.t3Array("buckets")
-                let hour = try? await hourCall.t3Array("buckets")
-                let configValue = try? await configCall
-                let accounts = T3Mapping.usageLimitAccounts(config: configValue?.field("config") ?? configValue)
-                await client.disconnect()
-                guard generation == current, !Task.isCancelled else { return }
-                apply(day: day, hour: hour ?? hourBuckets.filter { $0.t3String("day") == today },
-                      accounts: accounts.isEmpty ? nil : accounts)
-                lastRefresh = hour == nil ? nil : Date()
-                save()
-                return
-            } catch {
-                await client.disconnect()
+        // 保留仅能用单次连接读取的旧主机路径，仍先取同一台主机的筛选配置。
+        if let token = try? T3Settings.token() {
+            for candidate in T3Settings.candidateURLs {
+                guard isCurrent(current) else { return }
+                guard let url = URL(string: candidate) else { continue }
+                let client = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token))
+                do {
+                    try await client.connect()
+                    let raw = try await client.call("server.getConfig", payload: .object([:]))
+                    let config = raw.field("config") ?? raw
+                    if isCurrent(current), config.field("providers")?.arrayValue != nil {
+                        updateAccounts(T3Mapping.usageLimitAccounts(config: config))
+                    }
+                    try await read(current, config: config, force: force, zone: zone) { payload in
+                        try await client.call("server.getUsageSummary", payload: payload)
+                    }
+                    await client.disconnect()
+                    return
+                } catch {
+                    await client.disconnect()
+                }
+            }
+        }
+        if isCurrent(current) { failed = true }
+    }
+
+    private typealias Fetch = @Sendable (CodeJSONValue) async throws -> CodeJSONValue
+
+    private nonisolated static func checked(_ request: CodeJSONValue, fetch: Fetch) async throws -> CodeJSONValue {
+        let response = try await fetch(request)
+        guard response.field("buckets")?.arrayValue != nil, response.t3Bool("notModified") != true,
+              response.t3String("timeZone").map({ $0 == request.t3String("timeZone") }) ?? true,
+              response.t3String("sinceDay").map({ $0 == request.t3String("sinceDay") }) ?? true,
+              response.t3String("untilDay").map({ $0 == request.t3String("untilDay") }) ?? true else {
+            throw ConnectionError.invalidData
+        }
+        return response
+    }
+
+    private nonisolated static func hourly(_ requests: [CodeJSONValue], fetch: Fetch) async throws -> [CodeJSONValue] {
+        var responses: [CodeJSONValue] = []
+        for request in requests { responses.append(try await checked(request, fetch: fetch)) }
+        return responses
+    }
+
+    private func read(_ current: Int, config: CodeJSONValue, force: Bool, zone: TimeZone,
+                      fetch: @escaping Fetch) async throws {
+        let plan = T3UsagePlan(now: .now, zone: zone, config: config, force: force)
+        async let daily = Self.checked(plan.daily, fetch: fetch)
+        async let hourly = Self.hourly(plan.today, fetch: fetch)
+        async let rolling = Self.checked(plan.rolling, fetch: fetch)
+        let day = try await daily
+        let today = try? await hourly
+        let last24 = try? await rolling
+        guard isCurrent(current) else { return }
+        let result = await Task.detached(priority: .userInitiated) {
+            T3UsageLedger(plan: plan, config: config, day: day, today: today, rolling: last24)
+        }.value
+        guard isCurrent(current) else { return }
+        ledger = result
+        lastRefresh = result.incomplete ? nil : plan.now
+        failed = result.incomplete
+        save()
+        onAccountsChanged?()
+        if !force, ([day] + (today ?? []) + [last24].compactMap { $0 }).contains(where: {
+            $0.t3Array("sources").contains { $0.t3Bool("refreshing") == true }
+        }) {
+            followUp = Task { [weak self] in
+                // 有来源仍在采集时仅补一次等待完成的查询。
+                try? await self?.read(current, config: config, force: true, zone: zone, fetch: { payload in
+                    try await T3CodeBackend.shared.fetchUsageSummary(payload: payload)
+                })
             }
         }
     }
 
-    private func summaryPayload(
-        since: String,
-        until: String,
-        timeZone: String,
-        resolution: String,
-        sinceTime: String? = nil,
-        untilTime: String? = nil,
-        awaitRefresh: Bool = false
-    ) -> CodeJSONValue {
-        var payload: [String: CodeJSONValue] = [
-            "sinceDay": .string(since),
-            "untilDay": .string(until),
-            "timeZone": .string(timeZone),
-            "resolution": .string(resolution),
-        ]
-        // 按小时查必须同时给出具体时刻，否则 T3 直接报错。
-        if let sinceTime { payload["sinceTime"] = .string(sinceTime) }
-        if let untilTime { payload["untilTime"] = .string(untilTime) }
-        if awaitRefresh { payload["awaitRefresh"] = .bool(true) }
-        return .object(payload)
-    }
-
-    func clear() {
+    private func reset() {
         generation += 1
         quotaTask?.cancel()
         quotaTask = nil
-        dayBuckets = []
-        hourBuckets = []
-        dayRows = []
-        hourRows = []
+        refreshTask?.cancel()
+        refreshTask = nil
+        followUp?.cancel()
+        followUp = nil
+        usageAccountsTask?.cancel()
+        usageAccountsTask = nil
+        ledger = nil
         providerAccounts = []
         lastRefresh = nil
-        cacheQueue.async { [file] in try? FileManager.default.removeItem(at: file) }
+        failed = false
+    }
+
+    func clear() {
+        let oldFile = file
+        reset()
+        activeHost = ""
+        cacheQueue.async { try? FileManager.default.removeItem(at: oldFile) }
+        onAccountsChanged?()
     }
 
     private func save() {
-        let cache = Cache(day: dayBuckets, hour: hourBuckets, accounts: providerAccounts,
-                          savedAt: lastRefresh ?? .distantPast)
+        let cache = Cache(ledger: ledger, accounts: providerAccounts, savedAt: lastRefresh)
         cacheQueue.async { [file] in
             guard let data = try? JSONEncoder().encode(cache) else { return }
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -229,246 +640,58 @@ final class T3UsageStore {
         }
     }
 
-    // MARK: - 合并
+    static func mergedAccounts(_ local: [ProviderAccount], _ incoming: [ProviderAccount], now: Date) -> [ProviderAccount] {
+        func valid(_ value: ProviderAccount) -> ProviderAccount {
+            let windows = value.windows.filter {
+                (0...1).contains($0.remaining) && ($0.resetAt.map { $0 > now } ?? true)
+            }
+            guard windows.count != value.windows.count else { return value }
+            return ProviderAccount(id: value.id, name: value.name, plan: value.plan, symbol: value.symbol,
+                                   windows: windows, observedAt: value.observedAt, resetCredits: value.resetCredits,
+                                   statusCode: windows.isEmpty ? "upstream_expired" : value.statusCode,
+                                   statusMessage: windows.isEmpty ? "额度窗口已过期，等待更新" : value.statusMessage)
+        }
+        var output: [ProviderAccount] = []
+        for account in (local + incoming).map(valid) {
+            guard let index = output.firstIndex(where: { $0.id == account.id }) else {
+                output.append(account)
+                continue
+            }
+            let old = output[index]
+            if account.windows.isEmpty != old.windows.isEmpty {
+                if !account.windows.isEmpty { output[index] = account }
+                continue
+            }
+            if (account.observedAt ?? .distantPast) >= (old.observedAt ?? .distantPast) {
+                var newer = account
+                newer.resetCredits = newer.resetCredits ?? old.resetCredits
+                output[index] = newer
+            }
+        }
+        return output
+    }
 
     func merge(with remote: DashboardSnapshot?, now: Date = .now) -> DashboardSnapshot? {
         guard remote?.isDemo != true else { return remote }
-        guard !dayRows.isEmpty || !providerAccounts.isEmpty else { return remote }
-        let resolvedGeneratedAt = remote?.generatedAt ?? lastRefresh ?? providerAccounts.compactMap(\.observedAt).max() ?? now
-        var mergedAccounts = remote?.accounts ?? []
-        for account in providerAccounts {
-            if let index = mergedAccounts.firstIndex(where: { $0.id.caseInsensitiveCompare(account.id) == .orderedSame }) {
-                let old = mergedAccounts[index]
-                if !account.windows.isEmpty && (old.windows.isEmpty || (remote?.isStale == true && (account.observedAt ?? .distantPast) > (old.observedAt ?? .distantPast))) {
-                    mergedAccounts[index] = account
-                }
-            } else {
-                mergedAccounts.append(account)
+        let current = activeHost == Self.host && !activeHost.isEmpty
+        let accounts = Self.mergedAccounts(remote?.accounts ?? [], current ? providerAccounts : [], now: now)
+        if current, let ledger {
+            var result = ledger.merge(remote, accounts: accounts)
+            if failed || now.timeIntervalSince(ledger.asOf) > 300 {
+                result.staleSources = (result.staleSources ?? []) + ["t3"]
             }
+            return result
         }
-        // 当 tbcode 与 T3 同时配对时，按 providerID 去重，避免 Codex / Claude Code 等被双重累计。
-        var remoteProviders = Set<String>()
-        if let remote {
-            for model in remote.usage.flatMap(\.models) {
-                remoteProviders.insert(model.providerID.lowercased())
-            }
-            for model in remote.dailyActivity?.days.flatMap(\.models) ?? [] {
-                remoteProviders.insert(model.providerID.lowercased())
-            }
+        guard let base = remote else {
+            guard !accounts.isEmpty else { return nil }
+            return DashboardSnapshot(generatedAt: accounts.compactMap(\.observedAt).max() ?? now,
+                                     isDemo: false, accounts: accounts, balances: [], usage: [])
         }
-        let uniqueDayRows = remoteProviders.isEmpty
-            ? dayRows
-            : dayRows.filter { !remoteProviders.contains($0.providerID.lowercased()) }
-        let uniqueHourRows = remoteProviders.isEmpty
-            ? hourRows
-            : hourRows.filter { !remoteProviders.contains($0.providerID.lowercased()) }
-        guard !uniqueDayRows.isEmpty else {
-            return DashboardSnapshot(
-                generatedAt: resolvedGeneratedAt,
-                isDemo: false,
-                accounts: mergedAccounts,
-                balances: remote?.balances ?? [],
-                usage: remote?.usage ?? [],
-                dailyActivity: remote?.dailyActivity,
-                isStale: remote?.isStale,
-                kiroUsage: remote?.kiroUsage,
-                matchKeys: remote?.matchKeys,
-                monthlyActivity: remote?.monthlyActivity
-            )
-        }
-        let formatter = dayFormatter
-        let today = formatter.string(from: now)
-
-        let usage = UsagePeriod.allCases.map { period in
-            let base = remote?.usage.first { $0.period == period }
-            let unit: Calendar.Component = switch period {
-            case .today: .day
-            case .week: .weekOfYear
-            case .month: .month
-            }
-            let start = calendar.dateInterval(of: unit, for: now)?.start ?? now
-            let previousStart = calendar.date(byAdding: unit, value: -1, to: start) ?? start
-            let previousEnd = min(start, previousStart.addingTimeInterval(now.timeIntervalSince(start)))
-            let startDay = formatter.string(from: start)
-            let previousStartDay = formatter.string(from: previousStart)
-            let previousEndDay = formatter.string(from: previousEnd)
-            let count = switch period {
-            case .today: 24
-            case .week: 7
-            case .month: calendar.range(of: .day, in: .month, for: now)?.count ?? 31
-            }
-            let days = (0..<count).compactMap { offset -> String? in
-                guard period != .today else { return nil }
-                return formatter.string(from: calendar.date(byAdding: .day, value: offset, to: start) ?? start)
-            }
-            let current = uniqueDayRows.filter { $0.day >= startDay && $0.day <= today }
-            var previousLocal = 0
-            var previousByCLI: [String: Int] = [:]
-            let models: [ModelUsage] = Dictionary(grouping: current, by: \.key)
-                .keys.sorted()
-                .compactMap { key in
-                    let rows = current.filter { $0.key == key }
-                    guard let first = rows.first else { return nil }
-                    let previous = uniqueDayRows
-                        .filter { $0.key == key && $0.day >= previousStartDay && $0.day <= previousEndDay }
-                        .reduce(0) { $0 + $1.tokens }
-                    previousLocal += previous
-                    previousByCLI[first.providerID, default: 0] += previous
-                    var buckets = Array(repeating: 0, count: count)
-                    if period == .today {
-                        for item in uniqueHourRows where item.key == key {
-                            if let hour = item.hour, buckets.indices.contains(hour) { buckets[hour] += item.tokens }
-                        }
-                    } else {
-                        for item in rows {
-                            if let index = days.firstIndex(of: item.day), buckets.indices.contains(index) {
-                                buckets[index] += item.tokens
-                            }
-                        }
-                    }
-                    let costs = rows.compactMap(\.cost)
-                    return ModelUsage(
-                        id: Self.providerID + ":" + key,
-                        name: first.model,
-                        providerID: first.providerID,
-                        source: first.source,
-                        tokenCount: rows.reduce(0) { $0 + $1.tokens },
-                        estimatedCostUSD: costs.count == rows.count ? costs.reduce(0, +) : nil,
-                        requestCount: rows.reduce(0) { $0 + $1.records },
-                        bucketTokens: buckets,
-                        inputTokens: rows.reduce(0) { $0 + $1.input },
-                        outputTokens: rows.reduce(0) { $0 + $1.output },
-                        cacheReadTokens: rows.reduce(0) { $0 + $1.cacheRead },
-                        cacheWriteTokens: rows.reduce(0) { $0 + $1.cacheWrite },
-                        reasoningTokens: rows.reduce(0) { $0 + $1.reasoning },
-                        previousTokenCount: previous
-                    )
-                }
-            var previous = base?.previousByProvider ?? [:]
-            for (pid, count) in previousByCLI {
-                previous[pid, default: 0] += count
-            }
-            return UsageSummary(
-                period: period,
-                models: (base?.models ?? []) + models,
-                previousTokenCount: (base?.previousTokenCount ?? 0) + previousLocal,
-                previousByProvider: previous
-            )
-        }
-
-        let firstDay = formatter.string(from: calendar.date(byAdding: .day, value: -181, to: now) ?? now)
-        let activity = remote?.dailyActivity
-        var days = Dictionary(grouping: activity?.days ?? [], by: \.date).mapValues { $0.flatMap(\.models) }
-        for (date, rows) in Dictionary(grouping: uniqueDayRows, by: \.day) where date >= firstDay && date <= today {
-            let models = Dictionary(grouping: rows, by: \.key).map { key, items -> DailyModel in
-                let costs = items.compactMap(\.cost)
-                return DailyModel(
-                    id: Self.providerID + ":" + key,
-                    name: items[0].model,
-                    providerID: items[0].providerID,
-                    source: items[0].source,
-                    tokenCount: items.reduce(0) { $0 + $1.tokens },
-                    requestCount: items.reduce(0) { $0 + $1.records },
-                    estimatedCostUSD: costs.count == items.count ? costs.reduce(0, +) : nil
-                )
-            }
-            days[date, default: []].append(contentsOf: models)
-        }
-        let dailyActivity = DailyActivity(
-            startDate: min(activity?.startDate ?? firstDay, firstDay),
-            endDate: max(activity?.endDate ?? today, today),
-            days: days.keys.sorted().map { ActivityDay(date: $0, models: days[$0, default: []]) }
-        )
-        return DashboardSnapshot(
-            generatedAt: resolvedGeneratedAt,
-            isDemo: false,
-            accounts: mergedAccounts,
-            balances: remote?.balances ?? [],
-            usage: usage,
-            dailyActivity: dailyActivity,
-            isStale: remote?.isStale,
-            kiroUsage: remote?.kiroUsage,
-            matchKeys: remote?.matchKeys,
-            monthlyActivity: dailyActivity.retainingHistory(from: remote?.monthlyActivity)
-        )
-    }
-
-    // MARK: - 解析
-
-    private func row(_ value: CodeJSONValue) -> Row? {
-        guard let day = value.t3String("day"), let model = value.t3String("model") else { return nil }
-        let totals = value.field("totals")
-        let uncached = totals?.t3Int("uncachedInputTokens") ?? 0
-        let cached = totals?.t3Int("cachedInputTokens") ?? 0
-        let creation = totals?.t3Int("cacheCreationTokens") ?? 0
-        let output = totals?.t3Int("outputTokens") ?? 0
-        let rawProvider = value.t3String("provider")
-        let resolved = Self.normalizedProvider(rawProvider)
-        let priced = value.t3String("costSource") != "unpriced"
-        return Row(
-            day: day,
-            hour: value.t3String("hourStart").flatMap(hour),
-            key: resolved.id + ":" + model,
-            providerID: resolved.id,
-            source: resolved.source,
-            model: model,
-            tokens: uncached + cached + creation + output,
-            input: uncached,
-            output: output,
-            cacheRead: cached,
-            cacheWrite: creation,
-            reasoning: totals?.t3Int("reasoningTokens") ?? 0,
-            cost: priced ? (value.field("costUsd")?.numberValue ?? 0) : nil,
-            records: value.t3Int("records") ?? 0
-        )
-    }
-
-    private static func normalizedProvider(_ raw: String?) -> (id: String, source: String) {
-        let key = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch key {
-        case "codex", "openai-codex": return ("codex", "Codex")
-        case "claude", "claude-code", "claude_code", "claudeagent": return ("claude-code", "Claude Code")
-        case "pi": return ("pi", "Pi")
-        case "antigravity", "agy": return ("antigravity", "Antigravity")
-        case "grok": return ("grok", "Grok")
-        case "cursor", "grok-build", "grokbuild": return ("cursor", "Grok Build")
-        case "kiro", "kiro-cli": return ("kiro", "Kiro")
-        case "opencode", "opencode-v2": return ("opencode", "OpenCode")
-        case "muse": return ("muse", "Muse Code")
-        case "fx": return ("fx", "fx")
-        case "workbuddy": return ("workbuddy", "WorkBuddy")
-        case "deepseek": return ("deepseek", "DeepSeek")
-        case "kimi", "moonshot": return ("kimi", "Kimi")
-        case "openrouter": return ("openrouter", "OpenRouter")
-        case "": return (Self.providerID, Self.source)
-        default:
-            if key.contains("codex") { return ("codex", "Codex") }
-            if key.contains("claude") { return ("claude-code", "Claude Code") }
-            if key.contains("antigravity") || key.hasPrefix("agy-") || key.hasPrefix("agy_") { return ("antigravity", "Antigravity") }
-            if key.contains("grok-build") || key.contains("grokbuild") || key.contains("cursor") { return ("cursor", "Grok Build") }
-            if key.contains("grok") { return ("grok", "Grok") }
-            if key.contains("opencode") { return ("opencode", "OpenCode") }
-            if key.contains("kiro") { return ("kiro", "Kiro") }
-            if key.contains("muse") { return ("muse", "Muse Code") }
-            if key.hasPrefix("pi-") || key.hasPrefix("pi_") || key.hasSuffix("-pi") { return ("pi", "Pi") }
-            return (key, CodeHarnessIconAsset.displayName(engine: key))
-        }
-    }
-
-    private static let plainISO: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
-    private static let fractionalISO: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-
-    private func hour(_ raw: String) -> Int? {
-        guard let date = Self.plainISO.date(from: raw) ?? Self.fractionalISO.date(from: raw) else { return nil }
-        return calendar.component(.hour, from: date)
+        guard base.accounts != accounts else { return base }
+        return DashboardSnapshot(generatedAt: base.generatedAt, isDemo: base.isDemo, accounts: accounts,
+                                 balances: base.balances, usage: base.usage, dailyActivity: base.dailyActivity,
+                                 isStale: base.isStale, kiroUsage: base.kiroUsage, matchKeys: base.matchKeys,
+                                 monthlyActivity: base.monthlyActivity, timeZone: base.timeZone,
+                                 refreshingSources: base.refreshingSources, staleSources: base.staleSources)
     }
 }

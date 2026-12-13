@@ -56,15 +56,19 @@ class NativeServerChecks(unittest.TestCase):
                 return []
         with tempfile.TemporaryDirectory() as directory:
             source = SnapshotSource(reader=Reader(), config_dir=Path(directory))
-            def accounts(**kwargs):
+            def account():
                 barrier.wait()
-                return [], [], None
-            def balances():
+                return None
+            def balance():
                 barrier.wait()
-                return []
-            with patch('native_server.collect_native_accounts', side_effect=accounts), patch.object(
-                    source.source_store, 'fetch_all', side_effect=balances):
-                self.assertEqual(source.read()["accounts"], [])
+                return {"id": "test", "remainingAmount": 0}
+            with patch('native_server.native_account_sources', return_value={"test": (account, 10, 4)}), patch.object(
+                    source.source_store, 'fetchers', return_value={"test": balance}), patch.object(
+                    source.source_store, "local_proxy_enabled", return_value=False):
+                snapshot = source.read()
+                self.assertEqual(snapshot["accounts"], [])
+                self.assertEqual(snapshot["balances"][0]["remainingAmount"], 0)
+                self.assertNotIn("staleSources", snapshot)
 
 
     def test_kiro_usage_counts_unique_turns_without_inventing_models(self):
@@ -109,8 +113,9 @@ class NativeServerChecks(unittest.TestCase):
             (conf / "code-config.json").write_text(json.dumps({"hiddenAccounts": ["Codex"]}), encoding="utf-8")
             source = SnapshotSource(reader=None, config_dir=conf)
             self.assertEqual(source._hidden_account_ids(), {"codex"})
-            with patch.object(sys.modules["native_server"], "collect_native_accounts",
-                              return_value=([{"id": "codex"}, {"id": "grok"}], [], None)):
+            with patch("native_server.native_account_sources", return_value={
+                    "codex": (lambda: {"id": "codex"}, 0, 1), "grok": (lambda: {"id": "grok"}, 0, 1)
+            }), patch.object(source.source_store, "local_proxy_enabled", return_value=False):
                 accounts = source._refresh()["accounts"]
             self.assertEqual([a["id"] for a in accounts], ["grok"])
 

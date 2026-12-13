@@ -1153,9 +1153,9 @@ enum DirectChatClient {
             if (200..<300).contains(http.statusCode) {
                 return .success(HealthSummary(ok: true, model: trimmedModel, titleUpdates: true))
             }
+            // 模型目录不可用时保持未知，不自动发送可能计费的生成请求。
             if http.statusCode == 404 || http.statusCode == 405 {
-                try await probeCompletion(config: cfg)
-                return .success(HealthSummary(ok: true, model: trimmedModel, titleUpdates: true))
+                throw DirectChatError.httpStatus(http.statusCode, "该接口不支持模型目录，未自动测试生成。")
             }
             throw DirectChatError.httpStatus(http.statusCode, DirectChatParsers.extractErrorMessage(from: data))
         } catch {
@@ -1536,10 +1536,6 @@ enum DirectChatClient {
             }
         }
         return result
-    }
-
-    private static func probeCompletion(config: DirectChatConfig) async throws {
-        _ = try await singleCompletionText(prompt: "hi", config: config, timeout: 12, maxTokens: 4)
     }
 
     private static func singleCompletionText(

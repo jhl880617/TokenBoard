@@ -150,7 +150,8 @@ enum SharedStorage {
         guard !snapshot.isDemo else { return }
         let compact = DashboardSnapshot(generatedAt: snapshot.generatedAt, isDemo: false,
                                        accounts: snapshot.accounts, balances: snapshot.balances, usage: [],
-                                       isStale: snapshot.isStale)
+                                       isStale: snapshot.isStale, refreshingSources: snapshot.refreshingSources,
+                                       staleSources: snapshot.staleSources)
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try write(encoder.encode(compact), account: "snapshot")
     }

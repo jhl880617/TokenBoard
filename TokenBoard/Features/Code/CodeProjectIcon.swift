@@ -285,7 +285,7 @@ final class CodeProjectIconCache {
     @ObservationIgnored private var failedProjects: Set<String> = []
     @ObservationIgnored private var failedGlyphs: Set<String> = []
 
-    private static let diskDirectory: URL = {
+    nonisolated private static let diskDirectory: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = caches.appendingPathComponent("CodeProjectIcons", isDirectory: true)
@@ -314,8 +314,13 @@ final class CodeProjectIconCache {
         try? data.write(to: diskURL(for: cacheKey), options: .atomic)
     }
 
+    private func scopedKey(_ project: CodeProject) -> String {
+        let host = T3Settings.environmentId
+        return (host.isEmpty ? T3Settings.baseURLText : host) + "|" + project.iconCacheKey
+    }
+
     func image(for project: CodeProject) -> UIImage? {
-        projectImages[project.iconCacheKey]
+        projectImages[scopedKey(project)]
     }
 
     func glyph(named name: String, color: String?) -> UIImage? {
@@ -323,7 +328,7 @@ final class CodeProjectIconCache {
     }
 
     func loadIfNeeded(project: CodeProject) {
-        let key = project.iconCacheKey
+        let key = scopedKey(project)
         guard projectImages[key] == nil, !loadingProjects.contains(key), !failedProjects.contains(key) else { return }
         if let faviconPath = project.faviconPath, !faviconPath.isEmpty {
             loadingProjects.insert(key)
@@ -337,6 +342,7 @@ final class CodeProjectIconCache {
                     return
                 }
                 do {
+                    guard key == scopedKey(project) else { return }
                     let data = try await T3CodeBackend.shared.projectFaviconData(
                         workspaceRoot: project.workspaceRoot,
                         faviconPath: faviconPath

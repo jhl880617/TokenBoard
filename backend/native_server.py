@@ -2,7 +2,7 @@
 """Authenticated loopback JSON service for TokenBoard's iPhone client."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 import base64
 import binascii
 import hmac
@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -28,6 +29,7 @@ if __package__:
     from . import chat_service
     from .daemon_config import DaemonConfigStore
     from .native_usage import (
+        TZ,
         AntigravityUsageReader,
         CodexUsageReader,
         GrokUsageReader,
@@ -40,7 +42,8 @@ if __package__:
     )
     from .pricing import PriceBook, _num
     from .fx_rates import FxRateStore
-    from .quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
+    from .quota_collectors import native_account_sources, collect_workbuddy_status, kiro_credits, parse_kiro_credits
+    from .source_refresh import Source, SourceCache
     from .remote_prices import RemotePriceCatalog
     from . import t3_pairing
     from .workbuddy_points import WorkBuddyPoints
@@ -49,6 +52,7 @@ else:
     import chat_service
     from daemon_config import DaemonConfigStore
     from native_usage import (
+        TZ,
         AntigravityUsageReader,
         CodexUsageReader,
         GrokUsageReader,
@@ -61,7 +65,8 @@ else:
     )
     from pricing import PriceBook, _num
     from fx_rates import FxRateStore
-    from quota_collectors import collect_native_accounts, kiro_credits, parse_kiro_credits
+    from quota_collectors import native_account_sources, collect_workbuddy_status, kiro_credits, parse_kiro_credits
+    from source_refresh import Source, SourceCache
     from remote_prices import RemotePriceCatalog
     import t3_pairing
     from workbuddy_points import WorkBuddyPoints
@@ -80,7 +85,7 @@ def kiro_usage(now, root=None):
     root = Path(root) if root is not None else HOME / ".kiro/sessions"
     if not root.is_dir():
         return None
-    tz = datetime.now().astimezone().tzinfo or timezone(timedelta(hours=8))
+    tz = TZ
     current = now.astimezone(tz)
     today = current.replace(hour=0, minute=0, second=0, microsecond=0)
     week = today - timedelta(days=today.weekday())
@@ -311,6 +316,7 @@ def dashboard(data, records, now, book, balance, points=None, reset_credits=None
             provider_id = item["provider"]
             models.append({"id": provider_id + ":" + item["model"], "name": item["model"].split("/", 1)[-1],
                 "providerID": provider_id, "source": channel_label(item["channel"], provider_id), "tokenCount": item["total"],
+                "usageOrigin": item["origin"],
                 "estimatedCostUSD": item["cost_usd"] if item["priced"] else None,
                 "requestCount": item["requests"], "bucketTokens": item["buckets"],
                 "inputTokens": item["input"], "outputTokens": item["output"],
@@ -326,6 +332,7 @@ def dashboard(data, records, now, book, balance, points=None, reset_credits=None
                       "previousByProvider": previous})
     return {"generatedAt": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "isDemo": False, "accounts": accounts, "balances": balances, "usage": usage,
+            "timeZone": getattr(TZ, "key", str(TZ)),
             "dailyActivity": daily_activity(records, now, book)}
 
 
@@ -364,6 +371,13 @@ def widget_snapshot(snapshot):
             "isStale": bool(snapshot.get("isStale", False)), "accounts": accounts, "balances": balances}
 
 
+class _Refresh:
+    def __init__(self, force):
+        self.force = force
+        self.first = Future()
+        self.complete = Future()
+
+
 class SnapshotSource:
     def __init__(self, reader, config_dir=CONF, points=None, claude_reader=None, extra_readers=()):
         self.reader, self.config_dir = reader, Path(config_dir)
@@ -375,78 +389,104 @@ class SnapshotSource:
         self._lock = threading.Lock()
         self._price_lock = threading.Lock()
         self.fx_store = FxRateStore(self.config_dir, lock=self._price_lock)
-        self._warming = threading.Lock()
-        self._last_force = float("-inf")
+        self._collect_lock = threading.Lock()
+        self._sources = SourceCache()
+        self._active = None
+        self._queued = None
         self._published = None
         self._last = None
         self._last_at = 0
         self._retry_at = 0
-        self._balances = None
-        self._balances_at = 0
 
-    def read_cached(self):
-        # 单次读取不可变的发布记录，不与采集、余额请求争锁。
-        published = self._published
-        if published is None:
-            return self.read()
-        value, saved_at, retry_at = published
-        now = time.monotonic()
-        age = now - saved_at
-        if age > 90:
-            return self.read()
-        if age >= 10 and now >= retry_at and self._warming.acquire(blocking=False):
-            def warm():
-                try:
-                    self.read()
-                finally:
-                    self._warming.release()
-            threading.Thread(target=warm, name="tbcode-snapshot", daemon=True).start()
-        return {**value, "isStale": True} if retry_at else value
+    def read_cached(self, *, force=False):
+        return self._request(force, partial=True)
 
-    def read(self, *, force: bool = False):
-        requested = time.monotonic()
+    def read_partial(self, *, force=False):
+        return self._request(force, partial=True, follow=True)
+
+    def read_settled(self):
+        # 补拉重用已经启动的采集，即使线路慢、首包到达时已经越过普通读缓存期。
+        with self._lock:
+            flight = self._queued or self._active
+            if flight is None and self._published is not None:
+                return self._published
+        return flight.complete.result() if flight is not None else self.read()
+
+    def read(self, *, force=False):
+        return self._request(force, partial=False)
+
+    def _request(self, force, partial, follow=False):
         with self._lock:
             now = time.monotonic()
-            if force and self._last and self._last_force >= requested:
-                return self._last
             if not force:
-                if self._last and now < self._retry_at:
-                    return {**self._last, "isStale": True}
-                if self._last and now - self._last_at < 3:
-                    return self._last
-            try:
-                value = self._refresh(force=force)
-            except Exception:
-                if self._last is None:
-                    raise
-                # Preserve the original timestamp so clients can identify stale data.
-                self._retry_at = time.monotonic() + 3
-                self._published = (self._last, self._last_at, self._retry_at)
-                return {**self._last, "isStale": True}
-            self._last, self._last_at = value, time.monotonic()
-            self._retry_at = 0
-            if force:
-                self._last_force = self._last_at
-            self._published = (value, self._last_at, 0)
-            return value
+                if partial and self._published is not None and self._active is not None:
+                    if follow and not self._published.get("refreshingSources"):
+                        return {**self._published, "refreshingSources": ["snapshot"]}
+                    return self._published
+                if self._active is None and self._last is not None:
+                    if now < self._retry_at:
+                        return {**self._last, "isStale": True}
+                    if now - self._last_at < (10 if partial else 3):
+                        return self._last
+            if self._active is None:
+                self._active = _Refresh(force)
+                threading.Thread(target=self._drive, name="tbcode-snapshot", daemon=True).start()
+            elif force and not self._active.force and self._queued is None:
+                self._queued = _Refresh(True)
+            flight = self._queued or self._active
+            if partial and not force and self._published is not None:
+                return {**self._published, "refreshingSources": ["snapshot"]}
+            result = flight.first if partial else flight.complete
+        return result.result()
+
+    def _drive(self):
+        # 同一轮请求共享 Future。普通刷新期间至多追加一次强刷，不占用 HTTP 线程的锁。
+        while True:
+            with self._collect_lock:
+                flight = self._active
+                error = None
+                try:
+                    value = self._refresh(force=flight.force)
+                except Exception as exc:
+                    error = exc
+                with self._lock:
+                    if error is None:
+                        self._last, self._last_at = value, time.monotonic()
+                        self._retry_at = 0
+                    elif self._last is not None:
+                        self._retry_at = time.monotonic() + 3
+                        value = {**self._last, "isStale": True}
+                        error = None
+                    self._published = value if error is None else None
+                    self._active, self._queued = self._queued, None
+                    for result in (flight.first, flight.complete):
+                        if not result.done():
+                            if error is None:
+                                result.set_result(value)
+                            else:
+                                result.set_exception(error)
+                    if self._active is None:
+                        return
+
+    def _publish_partial(self, value):
+        with self._lock:
+            if self._active is None:
+                return
+            self._published = value
+            if not self._active.first.done():
+                self._active.first.set_result(value)
 
     def invalidate_cache(self):
-        with self._lock:
-            self._published = None
-            self._last_force = float("-inf")
-            self._last = None
-            self._last_at = 0
-            self._retry_at = 0
+        self._invalidate("usage:")
 
     def invalidate_sources_cache(self):
-        with self._lock:
-            self._balances = None
-            self._balances_at = 0
-            self._published = None
-            self._last_force = float("-inf")
-            self._last = None
-            self._last_at = 0
-            self._retry_at = 0
+        self._invalidate("balance:")
+
+    def _invalidate(self, prefix):
+        with self._collect_lock, self._lock:
+            self._sources.invalidate(prefix)
+            self._last = self._published = None
+            self._last_at = self._retry_at = 0
 
     def _custom_prices_path(self):
         return self.config_dir / "custom_prices.json"
@@ -759,56 +799,100 @@ class SnapshotSource:
         items = cfg.get("hiddenAccounts") if isinstance(cfg, dict) else None
         return {str(item).strip().casefold() for item in items if str(item).strip()} if isinstance(items, list) else set()
 
-    def _refresh(self, *, force: bool = False):
-        has_valid_bal = isinstance(self._balances, list) and any(
-            isinstance(item, dict) and item.get("remainingAmount") is not None for item in self._balances
-        )
-        ttl = 300 if has_valid_bal else 60
-        refresh_balances = force or self._balances is None or time.monotonic() - self._balances_at >= ttl
-        # 账本按原顺序读取，避免并发写同一个 SQLite。独立的网络等待与扫描重叠。
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            accounts = pool.submit(collect_native_accounts,
-                                   include_workbuddy=self.source_store.local_proxy_enabled(), force=force)
-            balances = pool.submit(self.source_store.fetch_all) if refresh_balances else None
-            _, _, prices = self._load_price_tables()
-            book = PriceBook(prices)
-            now = datetime.now(timezone.utc)
-            rows = list(self.reader.records(now)) if self.reader is not None else []
-            if self.claude_reader is not None:
-                try:
-                    rows = rows + list(self.claude_reader.records(now))
-                except (OSError, RuntimeError):
-                    pass
-            for extra in self.extra_readers:
-                try:
-                    rows = rows + list(extra.records(now))
-                except (OSError, RuntimeError):
-                    pass
-            native_accounts, proxy_balances, wb_snapshot = accounts.result()
-            if balances is not None:
-                self._balances = balances.result()
-                self._balances_at = time.monotonic()
+    def _jobs(self, now):
+        jobs = {}
         hidden = self._hidden_account_ids()
-        if hidden:
-            native_accounts = [a for a in native_accounts if str(a.get("id", "")).casefold() not in hidden]
-        points = self.points.calculate(rows, wb_snapshot, now) if self.points else None
-        data = {
-            "nativeAccounts": native_accounts,
-            "nativeBalances": proxy_balances,
-        }
-        result = dashboard(data, rows, now, book, self._balances, points)
-        match_keys = []
-        for balance in result["balances"]:
-            match_key = balance.pop("matchKey", None)
-            if match_key and match_key not in match_keys:
-                match_keys.append(match_key)
-        if match_keys:
-            result["matchKeys"] = match_keys
-        if any(a.get("id") == "kiro" for a in native_accounts):
-            ku = kiro_usage(now)
-            if ku is not None:
-                result["kiroUsage"] = ku
-        return result
+        for name, (fetch, ttl, timeout) in native_account_sources().items():
+            if name.casefold() not in hidden:
+                if name == "kiro":
+                    def collect_kiro(read=fetch):
+                        account = read()
+                        return {**account, "kiroUsage": kiro_usage(now)} if account else None
+
+                    fetch = collect_kiro
+                jobs["quota:" + name] = Source(fetch, ttl, timeout,
+                    lambda account: account is None or bool(account.get("windows")))
+        if self.source_store.local_proxy_enabled():
+            jobs["balance:workbuddy"] = Source(collect_workbuddy_status, 10, 3)
+        for name, fetch in self.source_store.fetchers().items():
+            jobs["balance:" + name] = Source(fetch, 300, 12,
+                lambda item: item.get("remainingAmount") is not None or item.get("observedAt") is not None)
+        readers = [("codex", self.reader), ("claude", self.claude_reader)]
+        for index, reader in enumerate(self.extra_readers):
+            name = {PiUsageReader: "pi", GrokUsageReader: "grok", AntigravityUsageReader: "antigravity",
+                    WorkBuddyGatewayUsageReader: "workbuddy"}.get(type(reader), str(index))
+            readers.append((name, reader))
+        for name, reader in readers:
+            if reader is not None:
+                jobs["usage:" + name] = Source(lambda reader=reader: list(reader.records(now)), 3, 12)
+        return jobs
+
+    def _refresh(self, *, force: bool = False):
+        now = datetime.now(timezone.utc)
+        jobs = self._jobs(now)
+        _, _, prices = self._load_price_tables()
+        book = PriceBook(prices)
+        usage_keys = [key for key in jobs if key.startswith("usage:")]
+        last_inputs = None
+        ledger = None
+        points_failed = False
+        for values, pending, stale in self._sources.collect(jobs, force=force):
+            # 只在账本本身变化时重算日历和费用。额度、余额发布复用同一份不可变统计。
+            inputs = tuple(id(values[key]) for key in usage_keys)
+            wb_balance, wb_snapshot = values.get("balance:workbuddy") or (None, None)
+            settle_points = self.points and not any(
+                key in pending or key in stale for key in [*usage_keys, "balance:workbuddy"])
+            inputs += (bool(settle_points),)
+            if last_inputs != inputs:
+                rows = [row for key in usage_keys for row in (values[key] or [])]
+                points = None
+                if settle_points:
+                    try:
+                        points = self.points.calculate(rows, wb_snapshot, now)
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                        points_failed = True
+                ledger = dashboard({"nativeAccounts": []}, rows, now, book, [], points)
+                last_inputs = inputs
+
+            accounts, balances, match_keys = [], [], []
+            kiro = None
+            for key, value in values.items():
+                if value is None:
+                    continue
+                if key.startswith("quota:"):
+                    account = dict(value)
+                    if key == "quota:kiro":
+                        kiro = account.pop("kiroUsage", None)
+                    if key in stale and account.get("windows"):
+                        account.update(statusCode="upstream_stale", statusMessage="显示上次成功的额度")
+                    accounts.append(account)
+                elif key.startswith("balance:"):
+                    item = wb_balance if key == "balance:workbuddy" else value
+                    if item is None:
+                        continue
+                    balance = dict(item)
+                    match_key = balance.pop("matchKey", None)
+                    if match_key and match_key not in match_keys:
+                        match_keys.append(match_key)
+                    if key in stale and balance.get("observedAt"):
+                        balance["caption"] = balance.get("caption", "") + " · 上次成功"
+                    balances.append(balance)
+            result = {**ledger, "accounts": accounts, "balances": balances}
+            if match_keys:
+                result["matchKeys"] = match_keys
+            if kiro is not None:
+                result["kiroUsage"] = kiro
+            if points_failed:
+                stale.append("usage:points")
+            if stale:
+                result["staleSources"] = stale
+            if not pending:
+                return result
+            if not accounts and not balances and not any(period["models"] for period in ledger["usage"]):
+                # 空目录、未安装的 CLI 可能最先结束，不把空壳当首个可用结果。
+                continue
+            result["refreshingSources"] = pending
+            self._publish_partial(result)
 
 
 _FS_MAX_READ = 24 * 1024 * 1024
@@ -1071,13 +1155,14 @@ def make_handler(source, secret, chat_store=None):
                 qs = parse_qs(parts.query)
                 force_raw = (qs.get("force") or [""])[0].strip().lower()
                 force = force_raw in ("1", "true", "yes")
-                try:
-                    if not force and self.headers.get("X-TokenBoard-Stale-OK") == "1" and hasattr(source, "read_cached"):
-                        snapshot = source.read_cached()
-                    else:
-                        snapshot = source.read(force=force) if force else source.read()
-                except TypeError:
-                    snapshot = source.read()
+                partial = self.headers.get("X-TokenBoard-Partial")
+                allows_cache = self.headers.get("X-TokenBoard-Stale-OK") == "1"
+                if partial == "1" and allows_cache and hasattr(source, "read_partial"):
+                    snapshot = source.read_partial(force=force)
+                elif partial == "0" and not force and hasattr(source, "read_settled"):
+                    snapshot = source.read_settled()
+                else:
+                    snapshot = source.read(force=True) if force else source.read()
                 if snapshot.get("isStale") and self.headers.get("X-TokenBoard-Stale-OK") != "1":
                     return self._send(503, b"{}")
                 if path == "/api/v1/widget":

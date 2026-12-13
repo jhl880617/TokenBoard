@@ -82,6 +82,7 @@ struct WidgetServiceTarget {
         case "kiro": "Kiro"
         case "devin": "Devin"
         case "cursor": "Cursor"
+        case "grok-build": "Grok Build"
         case "windsurf": "Windsurf"
         default: id.hasPrefix("vpn") ? "机场订阅" : id
         }
@@ -173,8 +174,8 @@ struct TokenWidgetView: View {
         return formatter
     }()
     private var updateTime: String { observedAt.map { Self.clockFormatter.string(from: $0) } ?? "—" }
-    private var updateText: String { (entry.isOffline ? "离线 · " : "") + "更新于 " + updateTime }
-    private var compactUpdateText: String { (entry.isOffline ? "离线 " : "") + updateTime }
+    private var updateText: String { (entry.isOffline ? "缓存 · " : "") + "更新于 " + updateTime }
+    private var compactUpdateText: String { (entry.isOffline ? "缓存 " : "") + updateTime }
     private func timestampAtBottom(width: CGFloat) -> Bool {
         if usesCompactHeader { return false }
         let nameWidth = (providerName as NSString).size(withAttributes: [.font: BoardFont.uiFont(12, weight: .semibold)]).width

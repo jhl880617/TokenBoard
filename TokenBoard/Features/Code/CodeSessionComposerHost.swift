@@ -94,16 +94,13 @@ struct CodeSessionComposerHost: View {
                         onConfirm: { ok in Task { await store.resolveApproval(req, confirmed: ok) } },
                         onRejectWithReason: supportsTextReply ? { reason in
                             Task {
-                                let subject = req.title.isEmpty ? "操作" : "操作（\(req.title)）"
-                                await store.resolveApproval(req, confirmed: false, followUp: "已拒绝\(subject)，原因：\(reason)")
+                                await store.resolveApproval(req, confirmed: false, feedback: reason)
                             }
                         } : nil,
                         allowsSelectionNote: supportsTextReply,
                         onSelect: { choice, note in
                             Task {
-                                let selection = choice.map { "已选择「\($0)」。" } ?? ""
-                                let followUp = note.isEmpty ? nil : "\(selection)补充说明：\(note)"
-                                await store.resolveApproval(req, value: choice, cancelled: choice == nil, followUp: followUp)
+                                await store.resolveApproval(req, value: choice, cancelled: choice == nil, feedback: note)
                             }
                         },
                         onInput: { val in Task { await store.resolveApproval(req, value: val) } },

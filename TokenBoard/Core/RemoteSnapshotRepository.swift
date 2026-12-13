@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import Security
 #if !WIDGET_EXTENSION
@@ -703,8 +704,10 @@ actor RemoteSnapshotRepository: SnapshotRepository {
     private let session = ConnectionRouter.gatewaySession
     private var lastCacheWarning: String?
     private var cacheURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("last-snapshot.json")
+        let host = ConnectionSettings.resolvedCandidateURLs().sorted().joined(separator: "\n")
+        let scope = SHA256.hash(data: Data(host.utf8)).map { String(format: "%02x", $0) }.joined()
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("last-snapshot-\(scope).json")
     }
 
     func fetchSnapshot() async throws -> DashboardSnapshot {
@@ -712,12 +715,23 @@ actor RemoteSnapshotRepository: SnapshotRepository {
     }
 
     func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot {
+        try await fetchSnapshot(force: force, partial: true)
+    }
+
+    func fetchSettledSnapshot() async throws -> DashboardSnapshot {
+        try await fetchSnapshot(force: false, partial: false)
+    }
+
+    private func fetchSnapshot(force: Bool, partial: Bool) async throws -> DashboardSnapshot {
         try ConnectionSettings.importProvisionIfPresent()
+        let destination = cacheURL
         let candidates = await ConnectionRouter.shared.candidates()
+        guard destination == cacheURL else { throw CancellationError() }
         let token = try ConnectionSettings.token()
         var lastError: Error = ConnectionError.invalid
         var loaded: Data?
-        for candidate in candidates {
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
             guard let base = URL(string: candidate) else { continue }
             var endpoint = base.appending(path: "api/v1/snapshot")
             #if WIDGET_EXTENSION
@@ -727,14 +741,22 @@ actor RemoteSnapshotRepository: SnapshotRepository {
                 comps.queryItems = [URLQueryItem(name: "force", value: "1")]
                 if let forcedURL = comps.url { endpoint = forcedURL }
             }
+            // 普通读请求有备用线路时快速切换。强刷和等待采集结束的请求保留完整预算。
+            let fastFallback = partial && !force && index + 1 < candidates.count
             var request = URLRequest(url: endpoint,
-                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: fastFallback ? 5 : 25)
+            request.setValue(partial ? "1" : "0", forHTTPHeaderField: "X-TokenBoard-Partial")
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("TokenBoard/1.0", forHTTPHeaderField: "User-Agent")
             request.setValue("1", forHTTPHeaderField: "X-TokenBoard-Stale-OK")
             let session = self.session
             do {
-                loaded = try await SnapshotRequest.load(perform: { try await session.data(for: request) })
+                loaded = try await SnapshotRequest.load(perform: { try await session.data(for: request) },
+                    waitBeforeRetry: {
+                        // 有备用线路时直接切换，强刷不能因超时反复触发采集。
+                        if fastFallback || force { throw URLError(.timedOut) }
+                        try await Task.sleep(for: .milliseconds(800))
+                    })
                 break
             } catch {
                 if Task.isCancelled { throw error }
@@ -743,8 +765,11 @@ actor RemoteSnapshotRepository: SnapshotRepository {
                 if case ConnectionError.server(let status) = error, status < 500 { throw error }
                 lastError = error
                 await ConnectionRouter.shared.invalidate()
+                if force, !ConnectionRouter.canRepeatRequest("POST", after: error) { throw error }
             }
         }
+        try Task.checkCancellation()
+        guard destination == cacheURL else { throw CancellationError() }
         guard let data = loaded else { throw lastError }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -759,8 +784,8 @@ actor RemoteSnapshotRepository: SnapshotRepository {
             try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(snapshot).write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            var storedURL = cacheURL
+            try encoder.encode(snapshot).write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            var storedURL = destination
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? storedURL.setResourceValues(values)

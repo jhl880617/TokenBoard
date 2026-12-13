@@ -909,39 +909,46 @@ class BalanceSourceStore:
                 return bool(item.get("enabled", True))
         return True
 
+    def fetchers(self, *, opener=None):
+        """一个配置对应一个采集任务，便于分别缓存、超时和重试。"""
+        return {
+            str(src["id"]): (lambda src=src: self._fetch_one(src, opener=opener))
+            for src in self.load().get("sources") or []
+            if isinstance(src, dict) and src.get("id") and src.get("enabled", True)
+            and src.get("kind") in ("vpn_subscription", "api_balance")
+        }
+
     def fetch_all(self, *, opener=None) -> list[dict]:
-        doc = self.load()
-        out = []
-        for src in doc.get("sources") or []:
-            if not isinstance(src, dict) or not src.get("enabled", True):
-                continue
-            kind = src.get("kind")
-            if kind == "vpn_subscription":
-                try:
-                    out.append(fetch_vpn_subscription(
-                        src.get("url", ""),
-                        source_id=str(src.get("id") or "vpn"),
-                        name=str(src.get("name") or "订阅流量"),
-                        opener=opener,
-                    ))
-                except Exception as exc:
-                    out.append({
-                        "id": str(src.get("id") or "vpn"),
-                        "name": str(src.get("name") or "订阅流量"),
-                        "symbol": "cloud",
-                        "value": "—",
-                        "unit": "GB",
-                        "caption": f"剩余流量 · {_describe_fetch_error(exc)}",
-                        "usedCaption": "已用流量",
-                        "remainingAmount": None,
-                        "totalAmount": None,
-                    })
-            elif kind == "api_balance":
-                balance = fetch_api_balance(src, opener=opener)
-                if balance.get("remainingAmount") is not None:
-                    balance["matchKey"] = balance_match_key(src.get("baseUrl", ""), src.get("apiKey", ""))
-                out.append(balance)
-        return out
+        return [fetch() for fetch in self.fetchers(opener=opener).values()]
+
+    @staticmethod
+    def _fetch_one(src, *, opener=None):
+        kind = src.get("kind")
+        if kind == "vpn_subscription":
+            try:
+                return fetch_vpn_subscription(
+                    src.get("url", ""),
+                    source_id=str(src.get("id") or "vpn"),
+                    name=str(src.get("name") or "订阅流量"),
+                    opener=opener,
+                )
+            except Exception as exc:
+                return {
+                    "id": str(src.get("id") or "vpn"),
+                    "name": str(src.get("name") or "订阅流量"),
+                    "symbol": "cloud",
+                    "value": "—",
+                    "unit": "GB",
+                    "caption": f"剩余流量 · {_describe_fetch_error(exc)}",
+                    "usedCaption": "已用流量",
+                    "remainingAmount": None,
+                    "totalAmount": None,
+                }
+        elif kind == "api_balance":
+            balance = fetch_api_balance(src, opener=opener)
+            if balance.get("remainingAmount") is not None:
+                balance["matchKey"] = balance_match_key(src.get("baseUrl", ""), src.get("apiKey", ""))
+            return balance
 
 
 def probe_source(payload: dict, *, opener=None) -> dict:

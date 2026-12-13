@@ -9,12 +9,14 @@ import WidgetKit
 protocol SnapshotRepository: Sendable {
     func fetchSnapshot() async throws -> DashboardSnapshot
     func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot
+    func fetchSettledSnapshot() async throws -> DashboardSnapshot
     func cachedSnapshot() async -> DashboardSnapshot?
     func cacheWarning() async -> String?
 }
 
 extension SnapshotRepository {
     func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot { try await fetchSnapshot() }
+    func fetchSettledSnapshot() async throws -> DashboardSnapshot { try await fetchSnapshot() }
     func cachedSnapshot() async -> DashboardSnapshot? { nil }
     func cacheWarning() async -> String? { nil }
 }
@@ -113,18 +115,25 @@ struct DashboardSnapshot: Codable, Sendable {
     var kiroUsage: [KiroUsage]? = nil
     var matchKeys: [UsageMatchKey]? = nil
     var monthlyActivity: DailyActivity? = nil
+    var timeZone: String? = nil
+    var refreshingSources: [String]? = nil
+    var staleSources: [String]? = nil
+    var t3Windows: [UsageSummary]? = nil
 
-    func usageSummary(for period: UsagePeriod, providerID: String? = nil) -> UsageSummary? {
-        guard let summary = usage.first(where: { $0.period == period }) else { return nil }
-        let models = summary.models.filter {
-            UsageSourcePolicy.isVisible($0.providerID) && ($0.tokenCount > 0 || $0.requestCount > 0) && (providerID == nil || $0.providerID == providerID)
-        }
-        let previous = summary.previousByProvider.map { values in
-            values.reduce(0) { total, entry in
-                total + (UsageSourcePolicy.isVisible(entry.key) && (providerID == nil || entry.key == providerID) ? entry.value : 0)
-            }
-        }
-        return UsageSummary(period: period, models: models, previousTokenCount: previous)
+    func usageSummary(for period: UsagePeriod, providerID: String? = nil, model: String? = nil) -> UsageSummary? {
+        usage.first { $0.period == period }?.filtered(providerID: providerID, model: model)
+    }
+
+    func t3Summary(for window: T3UsageWindow, providerID: String? = nil, model: String? = nil) -> UsageSummary? {
+        t3Windows?.first { $0.window == window }?.filtered(providerID: providerID, model: model)
+    }
+
+    func usageOutsideT3(for period: UsagePeriod, providerID: String? = nil) -> UsageSummary? {
+        guard var summary = usageSummary(for: period, providerID: providerID) else { return nil }
+        summary.models.removeAll { $0.id.hasPrefix("t3:") }
+        let previous = summary.models.compactMap(\.previousTokenCount)
+        summary.previousTokenCount = previous.isEmpty ? nil : previous.reduce(0, +)
+        return summary
     }
 
     var availableUsageProviders: [(id: String, name: String)] {
@@ -133,6 +142,9 @@ struct DashboardSnapshot: Codable, Sendable {
             for model in day.matching(nil) { names[model.providerID] = model.source }
         }
         for model in usage.flatMap(\.models) where UsageSourcePolicy.isVisible(model.providerID) && (model.tokenCount > 0 || model.requestCount > 0) {
+            names[model.providerID] = model.source
+        }
+        for model in (t3Windows ?? []).flatMap(\.models) where UsageSourcePolicy.isVisible(model.providerID) {
             names[model.providerID] = model.source
         }
         for account in accounts where names[account.id] != nil { names[account.id] = account.displayName }
@@ -144,7 +156,8 @@ struct DashboardSnapshot: Codable, Sendable {
     func replacingBalances(_ balances: [BalanceAccount]) -> DashboardSnapshot {
         DashboardSnapshot(generatedAt: generatedAt, isDemo: isDemo, accounts: accounts, balances: balances,
                           usage: usage, dailyActivity: dailyActivity, isStale: isStale,
-                          kiroUsage: kiroUsage, matchKeys: matchKeys, monthlyActivity: monthlyActivity)
+                          kiroUsage: kiroUsage, matchKeys: matchKeys, monthlyActivity: monthlyActivity,
+                          timeZone: timeZone, refreshingSources: refreshingSources, staleSources: staleSources, t3Windows: t3Windows)
     }
 }
 
@@ -170,6 +183,9 @@ struct DailyModel: Identifiable, Codable, Sendable {
     let tokenCount: Int
     let requestCount: Int
     let estimatedCostUSD: Double?
+    var unpricedRecords: Int? = nil
+    var usageOrigin: String? = nil
+    var isPartlyUnpriced: Bool { estimatedCostUSD == nil || (unpricedRecords ?? 0) > 0 }
 }
 
 struct ActivityDay: Identifiable, Codable, Sendable {
@@ -182,7 +198,7 @@ struct ActivityDay: Identifiable, Codable, Sendable {
         let known = models.compactMap(\.estimatedCostUSD)
         return known.isEmpty ? nil : known.reduce(0, +)
     }
-    var hasUnpricedModels: Bool { models.contains { $0.estimatedCostUSD == nil } }
+    var hasUnpricedModels: Bool { models.contains { $0.isPartlyUnpriced } }
 
     func matching(_ providerID: String?) -> [DailyModel] {
         models.filter { UsageSourcePolicy.isVisible($0.providerID) && (providerID == nil || $0.providerID == providerID) }
@@ -326,7 +342,7 @@ struct DailyActivity: Codable, Sendable {
                 let groupRequests = entries.reduce(0) { $0 + $1.requestCount }
                 let knownCosts = entries.compactMap(\.estimatedCostUSD)
                 let groupCost = knownCosts.isEmpty ? nil : knownCosts.reduce(0, +)
-                let hasUnpriced = entries.contains { $0.estimatedCostUSD == nil }
+                let hasUnpriced = entries.contains { $0.isPartlyUnpriced }
                 let modelCount = Set(entries.map(\.id)).count
                 let primarySource = entries
                     .sorted { lhs, rhs in
@@ -389,9 +405,8 @@ struct DailyActivity: Codable, Sendable {
                     if let cost = model.estimatedCostUSD {
                         acc.knownCost += cost
                         acc.hasKnownCost = true
-                    } else {
-                        acc.hasUnpricedDays = true
                     }
+                    if model.isPartlyUnpriced { acc.hasUnpricedDays = true }
                     map[model.id] = acc
                 }
             }
@@ -846,16 +861,47 @@ struct ModelUsage: Identifiable, Codable, Sendable {
     var reasoningTokens: Int? = nil
     var previousTokenCount: Int? = nil
     var estimatedPoints: Double? = nil
+    var unpricedRecords: Int? = nil
+    var usageOrigin: String? = nil
+    var isPartlyUnpriced: Bool { estimatedCostUSD == nil || (unpricedRecords ?? 0) > 0 }
 
     var tokens: String { UsageFormat.tokens(tokenCount) }
     var cost: String { estimatedCostUSD.map(UsageFormat.currency) ?? "价格待填写" }
 }
 
+enum T3UsageWindow: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case hours = 1, week = 7, month = 30, quarter = 90
+    var id: Int { rawValue }
+    var title: String { self == .hours ? "24 小时" : "\(rawValue) 天" }
+}
+
 struct UsageSummary: Codable, Sendable {
     let period: UsagePeriod
-    let models: [ModelUsage]
+    var models: [ModelUsage]
     var previousTokenCount: Int? = nil
     var previousByProvider: [String: Int]? = nil
+    var window: T3UsageWindow? = nil
+    var bucketStart: Date? = nil
+    var timeZone: String? = nil
+
+    func filtered(providerID: String?, model: String? = nil) -> UsageSummary {
+        func matches(_ id: String) -> Bool {
+            UsageSourcePolicy.isVisible(id) && (providerID == nil || providerID == id)
+        }
+        var result = self
+        result.models = models.filter {
+            matches($0.providerID) && ($0.tokenCount > 0 || $0.requestCount > 0) && (model == nil || model == $0.name)
+        }
+        if model == nil {
+            result.previousTokenCount = previousByProvider.map { counts in
+                counts.reduce(0) { $0 + (matches($1.key) ? $1.value : 0) }
+            }
+        } else {
+            let previous = result.models.compactMap(\.previousTokenCount)
+            result.previousTokenCount = previous.isEmpty ? nil : previous.reduce(0, +)
+        }
+        return result
+    }
 
     var tokenCount: Int { models.reduce(0) { $0 + $1.tokenCount } }
     var requestCount: Int { models.reduce(0) { $0 + $1.requestCount } }
@@ -867,7 +913,7 @@ struct UsageSummary: Codable, Sendable {
     var cost: String {
         estimatedCost.map(UsageFormat.currency) ?? "价格待填写"
     }
-    var hasUnpricedModels: Bool { models.contains { $0.estimatedCostUSD == nil } }
+    var hasUnpricedModels: Bool { models.contains { $0.isPartlyUnpriced } }
     var requests: String { requestCount.formatted(.number.grouping(.automatic)) }
     var hasWorkBuddyModels: Bool { models.contains { $0.providerID == "workbuddy" } }
     var estimatedPoints: Double? {
@@ -951,10 +997,12 @@ final class DashboardStore {
         #if WIDGET_EXTENSION || TOKENBOARD_SNAPSHOT_CHECKS
         return remoteSnapshot
         #else
-        return T3UsageStore.shared.merge(
-            with: DirectChatUsageStore.shared.merge(with: snapshotApplyingVPN(remoteSnapshot),
-                                                   includeLocal: DirectChatSettings.isConfigured)
-        )
+        var base = DirectChatUsageStore.shared.merge(with: snapshotApplyingVPN(remoteSnapshot),
+                                                    includeLocal: DirectChatSettings.isConfigured)
+        base?.timeZone = remoteSnapshot?.timeZone
+        base?.refreshingSources = remoteSnapshot?.refreshingSources
+        base?.staleSources = remoteSnapshot?.staleSources
+        return T3UsageStore.shared.merge(with: base)
         #endif
     }
 
@@ -1013,35 +1061,86 @@ final class DashboardStore {
 
     init(repository: any SnapshotRepository) { self.repository = repository }
 
+    @ObservationIgnored private var loadingTask: Task<Void, Never>?
+    @ObservationIgnored private var settlingTask: Task<Void, Never>?
+    @ObservationIgnored private var loadingForced = false
+    @ObservationIgnored private var forceRequested = false
     @ObservationIgnored private var manualRefreshPending = false
 
     func refresh() async {
         guard !manualRefreshPending else { return }
         manualRefreshPending = true
         defer { manualRefreshPending = false }
-        while isLoading {
-            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-        }
         await load(force: true)
         manualRefreshCount += 1
     }
 
     func reloadNow() async {
-        while isLoading {
-            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-        }
         await load(force: true)
     }
 
     func load(force: Bool = false) async {
-        guard !isLoading else { return }
+        if let loadingTask {
+            if force && !loadingForced { forceRequested = true }
+            await loadingTask.value
+            return
+        }
         isLoading = true
-        defer { isLoading = false }
+        loadingForced = force
+        forceRequested = false
+        let work = Task { [self] in
+            settlingTask?.cancel()
+            await loadOnce(force: loadingForced)
+            if forceRequested {
+                loadingForced = true
+                settlingTask?.cancel()
+                await loadOnce(force: true)
+            }
+            loadingTask = nil
+            isLoading = false
+        }
+        loadingTask = work
+        await work.value
+    }
+
+    private func accept(_ snapshot: DashboardSnapshot) {
+        remoteSnapshot = snapshot
+        if snapshot.isStale == true {
+            errorMessage = "后台暂时无法刷新，仍显示上次快照。"
+        } else if let stale = snapshot.staleSources, !stale.isEmpty {
+            errorMessage = "有 \(stale.count) 个来源暂时无法更新，已保留可用数据。"
+        } else {
+            errorMessage = nil
+        }
+    }
+
+    private func settleIfNeeded(_ snapshot: DashboardSnapshot) {
+        guard snapshot.refreshingSources?.isEmpty == false else { return }
+        // 初次响应先上屏。只再等待本轮完成一次，新一轮开始后丢弃旧响应。
+        settlingTask = Task { [weak self, repository] in
+            do {
+                let complete = try await repository.fetchSettledSnapshot()
+                let warning = await repository.cacheWarning()
+                guard let self, !Task.isCancelled else { return }
+                self.accept(complete)
+                self.cacheWarningMessage = warning
+                #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+                self.scheduleWidgetUpdate()
+                #endif
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.errorMessage = "部分来源未能刷新，已显示可用数据。"
+            }
+        }
+    }
+
+    private func loadOnce(force: Bool) async {
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
         if usesGatewayRepository {
             T3UsageStore.shared.onAccountsChanged = { [weak self] in self?.scheduleWidgetUpdate() }
         }
-        async let t3Refresh: Void = T3UsageStore.shared.refresh(force: force)
+        let zone = remoteSnapshot?.timeZone.flatMap(TimeZone.init(identifier:)) ?? .current
+        async let t3Refresh: Void = T3UsageStore.shared.refresh(force: force, zone: zone)
         if usesGatewayRepository, !ConnectionSettings.configured {
             try? ConnectionSettings.importProvisionIfPresent()
         }
@@ -1065,8 +1164,9 @@ final class DashboardStore {
             if remoteSnapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
         }
         do {
-            remoteSnapshot = try await repository.fetchSnapshot(force: force)
-            errorMessage = remoteSnapshot?.isStale == true ? "后台暂时无法刷新，仍显示上次快照。" : nil
+            let first = try await repository.fetchSnapshot(force: force)
+            accept(first)
+            settleIfNeeded(first)
             cacheWarningMessage = await repository.cacheWarning()
         } catch is CancellationError {
             // Keep the last rendered snapshot when a view task is cancelled.
@@ -1081,6 +1181,9 @@ final class DashboardStore {
         }
         vpnBalances = await vpnRefresh
         await t3Refresh
+        if let zoneID = remoteSnapshot?.timeZone, let macZone = TimeZone(identifier: zoneID), macZone != zone {
+            await T3UsageStore.shared.refresh(zone: macZone)
+        }
         publishWidget()
         #endif
     }

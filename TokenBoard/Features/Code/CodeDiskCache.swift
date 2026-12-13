@@ -22,28 +22,31 @@ struct CodeCachedSessionRecord: Codable, Sendable {
 
 /// Code 模块本地持久缓存（200 MB LRU 上限），支持断联离线浏览与后台异步预加载。
 actor CodeDiskCache {
-    static let shared = CodeDiskCache()
+    nonisolated let scope: String
+
+    init(host: String) {
+        scope = Self.hashedKey(host)
+    }
 
     static let maxDiskBytes: Int64 = 200 * 1024 * 1024
     static let trimTargetBytes: Int64 = 160 * 1024 * 1024
     static let maxTimelineItemsPerSession = 600
 
-    private static var rootDirectory: URL {
+    private var rootDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("TokenBoardCodeCache", isDirectory: true)
+        return base.appendingPathComponent("TokenBoardCodeCache", isDirectory: true).appendingPathComponent(scope, isDirectory: true)
     }
 
-    private static var indexURL: URL { rootDirectory.appendingPathComponent("index.json") }
-    private static var manifestURL: URL { rootDirectory.appendingPathComponent("manifest.json") }
-    private static var sessionsDirectory: URL { rootDirectory.appendingPathComponent("sessions", isDirectory: true) }
-    private static var attachmentsDirectory: URL { rootDirectory.appendingPathComponent("attachments", isDirectory: true) }
+    private var indexURL: URL { rootDirectory.appendingPathComponent("index.json") }
+    private var manifestURL: URL { rootDirectory.appendingPathComponent("manifest.json") }
+    private var sessionsDirectory: URL { rootDirectory.appendingPathComponent("sessions", isDirectory: true) }
+    private var attachmentsDirectory: URL { rootDirectory.appendingPathComponent("attachments", isDirectory: true) }
 
     private var directoriesPrepared = false
     private var sessionUpdatedAtManifest: [String: String]?
     private var writesSinceLastTrim = 0
 
-    /// 冷启动阶段同步读取索引快照（约几十 KB），让已缓存在本地的会话与项目列表零白屏立即出现。
-    nonisolated static func loadIndexSync() -> CodeCachedIndexSnapshot? {
+    func loadIndex() -> CodeCachedIndexSnapshot? {
         guard let data = try? Data(contentsOf: indexURL) else { return nil }
         return try? JSONDecoder().decode(CodeCachedIndexSnapshot.self, from: data)
     }
@@ -51,7 +54,7 @@ actor CodeDiskCache {
     func saveIndex(_ snapshot: CodeCachedIndexSnapshot) {
         prepareDirectoriesIfNeeded()
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: Self.indexURL, options: .atomic)
+        try? data.write(to: indexURL, options: .atomic)
     }
 
     func isSessionFresh(id: String, updatedAt: String) -> Bool {
@@ -132,7 +135,7 @@ actor CodeDiskCache {
         var entries: [(url: URL, size: Int64, mtime: Date)] = []
         var totalSize: Int64 = 0
 
-        for directory in [Self.sessionsDirectory, Self.attachmentsDirectory] {
+        for directory in [sessionsDirectory, attachmentsDirectory] {
             guard let urls = try? manager.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: keys,
@@ -162,19 +165,19 @@ actor CodeDiskCache {
     private func prepareDirectoriesIfNeeded() {
         guard !directoriesPrepared else { return }
         let manager = FileManager.default
-        for dir in [Self.rootDirectory, Self.sessionsDirectory, Self.attachmentsDirectory] {
+        for dir in [rootDirectory, sessionsDirectory, attachmentsDirectory] {
             try? manager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         var rootValues = URLResourceValues()
         rootValues.isExcludedFromBackup = true
-        var mutableRoot = Self.rootDirectory
+        var mutableRoot = rootDirectory
         try? mutableRoot.setResourceValues(rootValues)
         directoriesPrepared = true
     }
 
     private func loadManifestIfNeeded() {
         guard sessionUpdatedAtManifest == nil else { return }
-        if let data = try? Data(contentsOf: Self.manifestURL),
+        if let data = try? Data(contentsOf: manifestURL),
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
             sessionUpdatedAtManifest = decoded
         } else {
@@ -185,15 +188,15 @@ actor CodeDiskCache {
     private func persistManifest() {
         guard let manifest = sessionUpdatedAtManifest,
               let data = try? JSONEncoder().encode(manifest) else { return }
-        try? data.write(to: Self.manifestURL, options: .atomic)
+        try? data.write(to: manifestURL, options: .atomic)
     }
 
     private func sessionFileURL(id: String) -> URL {
-        Self.sessionsDirectory.appendingPathComponent("\(Self.hashedKey(id)).json")
+        sessionsDirectory.appendingPathComponent("\(Self.hashedKey(id)).json")
     }
 
     private func attachmentFileURL(id: String) -> URL {
-        Self.attachmentsDirectory.appendingPathComponent("\(Self.hashedKey(id)).bin")
+        attachmentsDirectory.appendingPathComponent("\(Self.hashedKey(id)).bin")
     }
 
     private func touchModificationDate(at url: URL) {

@@ -396,7 +396,7 @@ def collect_codex_account(
         rl, observed_at = _codex_jsonl_rate_limits(sess_dir)
     if rl is None:
         if has_cli and sess_dir.is_dir():
-            return _last_good("codex") or _account_issue("codex", "Codex")
+            return _account_issue("codex", "Codex", status_code="upstream_unavailable", status_message="额度读取失败")
         return None
     account = _normalize_codex_rate_limits(rl, reset_credits=reset_credits, observed_at=observed_at)
     if account is not None:
@@ -494,7 +494,7 @@ def collect_grok_account(grok_cli: str | None = None, timeout: float = 8.0, *, f
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return _last_good("grok")
+        return _account_issue("grok", "Grok", status_code="upstream_unavailable", status_message="额度读取失败")
     if result.returncode != 0:
         # 官方 CLI 尚未开放 shell 路线（"can't show your plan's usage here yet"）或未登录 → 静默跳过
         return _store("grok", None)
@@ -693,9 +693,9 @@ def _agy_usage_cached(refresh_interval: float = 180.0, *, force: bool = False) -
     return value
 
 
-def collect_antigravity_account(*, force: bool = False) -> dict | None:
+def collect_antigravity_account(*, force: bool = False, blocking: bool = False) -> dict | None:
     """只调用官方 `agy --output-format json -p /usage`，不触碰本地凭据文件或私有端点。"""
-    cli_account = _agy_usage_cached(force=force)
+    cli_account = _agy_usage_blocking(timeout=12) if blocking else _agy_usage_cached(force=force)
     if cli_account is not None:
         return cli_account
     if _agy_cli_path() is not None:
@@ -855,6 +855,16 @@ def collect_workbuddy_status(
         "total": total_f,
     }
     return balance, snapshot
+
+
+def native_account_sources():
+    """服务端已有后台工作线程，直接等待本次 CLI 结果，避免把上次结果当成刷新成功。"""
+    return {
+        "codex": (lambda: collect_codex_account(), _cache_ttl(), 9.0),
+        "grok": (lambda: collect_grok_account(force=True), _cache_ttl(), 9.0),
+        "antigravity": (lambda: collect_antigravity_account(blocking=True), 180.0, 13.0),
+        "kiro": (lambda: collect_kiro_account(), _cache_ttl(), 13.0),
+    }
 
 
 def collect_native_accounts(

@@ -1,0 +1,218 @@
+"""只用内存采集器和临时目录验证分源刷新。"""
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+import native_server as server
+from source_refresh import Source, SourceCache
+
+
+def account(name, amount):
+    return {"id": name, "name": name, "plan": "", "symbol": "circle",
+            "observedAt": "2026-12-13T12:00:00Z",
+            "windows": [{"id": "5h", "title": "额度", "remaining": amount, "resetDescription": ""}]}
+
+
+class RefreshChecks(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(root.cleanup)
+        self.source = server.SnapshotSource(None, config_dir=Path(root.name))
+        self.jobs = {}
+        self.source._jobs = lambda now: self.jobs
+
+    def test_fast_source_visible_before_slow_and_first_snapshot_immutable(self):
+        release = threading.Event()
+
+        def slow():
+            release.wait(2)
+            return account("slow", 0.8)
+
+        self.jobs["quota:slow"] = Source(slow, 60, 1)
+        self.jobs["quota:fast"] = Source(lambda: account("fast", 0), 60, 1)
+        try:
+            first = self.source.read_cached()
+            self.assertEqual(first["accounts"], [account("fast", 0)])
+            self.assertEqual(first["refreshingSources"], ["quota:slow"])
+            self.assertEqual(first, self.source.read_cached())
+        finally:
+            release.set()
+        final = self.source.read()
+        self.assertNotIn("refreshingSources", final)
+        self.assertEqual(final["accounts"], [account("slow", 0.8), account("fast", 0)])
+        self.assertEqual(first["accounts"], [account("fast", 0)])
+
+    def test_timeout_preserves_last_value_then_forced_recovery_discards_late_result(self):
+        release = threading.Event()
+        slow_started = threading.Event()
+        calls = []
+
+        def slow():
+            calls.append(1)
+            if len(calls) == 2:
+                slow_started.set()
+                release.wait(2)
+                return account("slow", 0.1)
+            return account("slow", 0.6 if len(calls) == 1 else 0.9)
+
+        self.jobs["quota:slow"] = Source(slow, 90, 0.09)
+        self.jobs["quota:fast"] = Source(lambda: account("fast", 0), 90, 0.1)
+        initial = self.source.read()
+        start = time.monotonic()
+        try:
+            failed = self.source.read(force=True)
+            self.assertTrue(slow_started.is_set())
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual(failed["staleSources"], ["quota:slow"])
+            self.assertEqual(failed["accounts"][0]["statusCode"], "upstream_stale")
+            self.assertEqual(failed["accounts"][0]["windows"][0]["remaining"], 0.6)
+            self.assertEqual(failed["accounts"][1], account("fast", 0))
+            self.assertNotIn("statusCode", initial["accounts"][0])
+            self.assertNotIn("isStale", failed)
+            self.assertEqual(self.source._refresh()["staleSources"], ["quota:slow"])
+            self.assertEqual(len(calls), 2)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                recovery = pool.submit(self.source.read, force=True)
+                release.set()
+                final = recovery.result(timeout=1)
+        finally:
+            release.set()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(final["accounts"][0], account("slow", 0.9))
+        self.assertNotIn("staleSources", final)
+
+    def test_cache_backoff_expiration_and_independent_balances(self):
+        cache = SourceCache()
+        fast = Mock(return_value=0)
+        flaky = Mock(side_effect=[OSError(), TimeoutError(), 1])
+        sources = {"a": Source(fast, 60, 1), "b": Source(flaky, 60, 1)}
+
+        def collect(at):
+            with patch("source_refresh.time.monotonic", return_value=at):
+                return list(cache.collect(sources))[-1]
+
+        self.assertEqual(collect(100), ({"a": 0, "b": None}, [], ["b"]))
+        collect(102)
+        self.assertEqual(flaky.call_count, 1)
+        collect(103)
+        collect(108)
+        self.assertEqual(flaky.call_count, 2)
+        self.assertEqual(collect(109), ({"a": 0, "b": 1}, [], []))
+        self.assertEqual(fast.call_count, 1)
+        collect(160)
+        self.assertEqual(fast.call_count, 2)
+        self.assertEqual(flaky.call_count, 3)
+        del sources["b"]
+        self.assertEqual(collect(161), ({"a": 0}, [], []))
+
+    def test_failed_balance_keeps_last_success_and_configuration_removal_clears_it(self):
+        good = {"id": "a", "remainingAmount": 0, "observedAt": "2026-12-13T12:00:00Z",
+                "caption": "账户余额", "matchKey": {"normalizedHost": "sample", "keyHashPrefix": "demo"}}
+        fetch = Mock(side_effect=[good, {"id": "a", "remainingAmount": None}, {**good, "remainingAmount": 9}])
+        other = Mock(return_value={"id": "b", "remainingAmount": 1})
+        store = server.SnapshotSource(None, config_dir=self.source.config_dir)
+        with patch("native_server.native_account_sources", return_value={}), \
+                patch.object(store.source_store, "local_proxy_enabled", return_value=False), \
+                patch.object(store.source_store, "fetchers", return_value={"a": fetch, "b": other}) as jobs:
+            first = store.read()
+            self.assertEqual(first["matchKeys"], [good["matchKey"]])
+            self.assertNotIn("matchKey", first["balances"][0])
+            second = store.read(force=True)
+            self.assertEqual(second["balances"][0]["remainingAmount"], 0)
+            self.assertIn("上次成功", second["balances"][0]["caption"])
+            self.assertEqual(second["staleSources"], ["balance:a"])
+            self.assertEqual(first["balances"][0]["caption"], "账户余额")
+            final = store.read(force=True)
+            self.assertEqual(final["balances"][0]["remainingAmount"], 9)
+            self.assertNotIn("staleSources", final)
+            jobs.return_value = {"b": other}
+            store.invalidate_sources_cache()
+            cleared = store.read()
+            self.assertEqual([b["id"] for b in cleared["balances"]], ["b"])
+            self.assertNotIn("matchKeys", cleared)
+
+    def test_force_queued_during_normal_read_and_all_forced_callers_share_one_round(self):
+        entered, release, queued, forced, finish = (threading.Event() for _ in range(5))
+        calls = []
+        original = server._Refresh
+
+        def capture(force):
+            if force:
+                queued.set()
+            return original(force)
+
+        def refresh(*, force):
+            calls.append(force)
+            (forced if force else entered).set()
+            (finish if force else release).wait(2)
+            return {"force": force}
+
+        with patch.object(self.source, "_refresh", side_effect=refresh), patch("native_server._Refresh", side_effect=capture), \
+                ThreadPoolExecutor(max_workers=5) as pool:
+            try:
+                normal = pool.submit(self.source.read)
+                self.assertTrue(entered.wait(1))
+                first = pool.submit(self.source.read, force=True)
+                self.assertTrue(queued.wait(1))
+                release.set()
+                self.assertTrue(forced.wait(1))
+                self.assertFalse(normal.result(timeout=1)["force"])
+                joined = threading.Event()
+                original_result = self.source._active.complete.result
+
+                def join(*args, **kwargs):
+                    joined.set()
+                    return original_result(*args, **kwargs)
+
+                with patch.object(self.source._active.complete, "result", side_effect=join):
+                    second = pool.submit(self.source.read, force=True)
+                    self.assertTrue(joined.wait(1))
+                    finish.set()
+                    self.assertTrue(first.result(timeout=1)["force"])
+                    self.assertTrue(second.result(timeout=1)["force"])
+            finally:
+                release.set()
+                finish.set()
+        self.assertEqual(calls, [False, True])
+
+    def test_http_opt_in_first_response_and_single_settled_read(self):
+        release = threading.Event()
+        slow = Mock(side_effect=lambda: (release.wait(2), account("slow", 0.8))[1])
+        self.jobs = {"quota:slow": Source(slow, 60, 1), "quota:fast": Source(lambda: account("fast", 0.9), 60, 1)}
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.source, "sample"))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def load(partial, force):
+            url = f"http://127.0.0.1:{httpd.server_port}/api/v1/snapshot?force={force}"
+            headers = {"Authorization": "Bearer sample", "X-TokenBoard-Stale-OK": "1", "X-TokenBoard-Partial": partial}
+            with urlopen(Request(url, headers=headers), timeout=2) as response:
+                return json.load(response)
+
+        try:
+            first = load("1", "1")
+            self.assertEqual(first["refreshingSources"], ["quota:slow"])
+            self.assertEqual([a["id"] for a in first["accounts"]], ["fast"])
+            release.set()
+            final = load("0", "0")
+            self.assertEqual(len(final["accounts"]), 2)
+            self.assertNotIn("refreshingSources", final)
+            self.assertEqual(slow.call_count, 1)
+        finally:
+            release.set()
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(2)
+
+
+if __name__ == "__main__":
+    unittest.main()

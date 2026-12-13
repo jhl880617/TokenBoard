@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -14,13 +15,23 @@ import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if __package__:
     from . import tokenboard_snapshot
 else:
     import tokenboard_snapshot
 
-TZ = datetime.now().astimezone().tzinfo or timezone(timedelta(hours=8))
+def _local_zone():
+    # astimezone().tzinfo 仅保存当前偏移量，不能据此回算夏令时切换前的日期。
+    zone = os.environ.get("TZ", "").lstrip(":") or os.path.realpath("/etc/localtime")
+    try:
+        return ZoneInfo(zone.split("/zoneinfo/")[-1])
+    except (ValueError, ZoneInfoNotFoundError):
+        return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+TZ = _local_zone()
 
 
 def _epoch(value):
@@ -46,7 +57,8 @@ def _counts(usage):
                 usage.get("cacheCreationInputTokens", usage.get("cache_creation_input_tokens", 0)))))
     raw_reasoning = usage.get("reasoning_output_tokens", usage.get("reasoningOutputTokens"))
     reasoning = min(out, _integer(raw_reasoning)) if raw_reasoning is not None else None
-    total = max(inp + out, _integer(usage.get("total_tokens", usage.get("totalTokens"))))
+    # 缓存属于输入，推理属于输出，汇总字段可能重复包含它们。
+    total = inp + out
     return {"input": inp, "output": out, "cache_read": read, "cache_write": write,
             "reasoning": reasoning, "total": total}
 
@@ -91,9 +103,20 @@ def _row_provider(row):
     return "codex" if channel == "OpenAI" else channel.casefold()
 
 
+def _origin(driver, path):
+    # 与手机端对 T3 sourcePath 的摘要方式一致，不发送本地目录名称。
+    return driver + ":" + hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:24]
+
+
+def model_usage_id(item):
+    key = item["provider"] + ":" + item["model"]
+    return key + "|" + item["origin"] if item.get("origin") else key
+
+
 class CodexUsageReader:
     def __init__(self, sessions_dir, snapshot_path=None, native_snapshot_path=None):
         self.sessions_dir = Path(sessions_dir)
+        self.origin = _origin("codex", self.sessions_dir)
         self.snapshot_path = Path(snapshot_path) if snapshot_path else None
         self.native_snapshot_path = Path(native_snapshot_path) if native_snapshot_path else None
         self._files = {}
@@ -115,11 +138,17 @@ class CodexUsageReader:
 
     def _read_file(self, path):
         before = path.stat()
-        contexts, events = {}, []
+        contexts, events, legacy = {}, [], []
+        session = str(path.relative_to(self.sessions_dir))
+        session_id, current_turn, current_model = session, "", "unknown"
+        fork_time = last_counter = None
+        request_turns = set()
+        seen_responses = set()
         with path.open("rb") as source:
             for line in source:
                 # 大段对话和工具输出与用量无关。转义字段及宽字符编码仍交给 JSON 解码器。
                 if (b"turn_context" not in line and b"token_usage_record" not in line
+                        and b"token_count" not in line and b"session_meta" not in line
                         and b"\\u" not in line and b"\x00" not in line):
                     continue
                 try:
@@ -129,28 +158,62 @@ class CodexUsageReader:
                 if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
                     continue
                 payload = event["payload"]
-                if event.get("type") == "turn_context":
-                    if payload.get("turn_id") and payload.get("model"):
-                        contexts[str(payload["turn_id"])] = str(payload["model"])
+                if event.get("type") == "session_meta":
+                    session_id = str(payload.get("id") or payload.get("session_id") or session_id)
+                    if payload.get("forked_from_id"):
+                        fork_time = _epoch(event.get("timestamp"))
+                elif event.get("type") == "turn_context":
+                    current_turn = str(payload.get("turn_id") or "")
+                    current_model = str(payload.get("model") or current_model)
+                    if current_turn:
+                        contexts[current_turn] = current_model
                 elif event.get("type") == "token_usage_record":
                     at = _epoch(event.get("timestamp"))
                     usage = payload.get("usage")
-                    if at is not None and isinstance(usage, dict):
-                        events.append((at, str(payload.get("turn_id") or ""), _counts(usage)))
+                    if at is None or not isinstance(usage, dict) or (fork_time is not None and at < fork_time):
+                        continue
+                    turn = str(payload.get("turn_id") or current_turn)
+                    counts = _counts(usage)
+                    if not counts["total"]:
+                        continue
+                    response = payload.get("response_id")
+                    if isinstance(response, str) and response:
+                        if (session_id, response) in seen_responses:
+                            continue
+                        seen_responses.add((session_id, response))
+                    request_turns.add(turn)
+                    events.append((at, turn, counts, current_model))
+                elif payload.get("type") == "token_count":
+                    info = payload.get("info")
+                    at = _epoch(event.get("timestamp"))
+                    if not isinstance(info, dict) or at is None or (fork_time is not None and at < fork_time):
+                        continue
+                    last = info.get("last_token_usage")
+                    if not isinstance(last, dict) or current_model == "unknown":
+                        continue
+                    counts = _counts(last)
+                    if not counts["total"] or last.get("total_tokens", counts["total"]) != counts["total"]:
+                        continue
+                    counter = info.get("total_token_usage")
+                    signature = (counter is not None, _counts(counter) if isinstance(counter, dict) else counts)
+                    if signature != last_counter:
+                        legacy.append((at, current_turn, counts, current_model))
+                    last_counter = signature
         after = path.stat()
         if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
             raise RuntimeError("Codex 会话在读取期间发生变化，请重试")
-        session = str(path.relative_to(self.sessions_dir))
+        # 新旧协议可能在同一轮中同时写入。优先逐请求记录，仅缺失的轮次使用旧计数。
+        events.extend(row for row in legacy if row[1] not in request_turns)
         occurrences = {}
         rows = []
-        for at, turn, counts in events:
+        for at, turn, counts, model in events:
             identity = json.dumps([at, turn], ensure_ascii=False, separators=(",", ":"), default=str)
             digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
             occurrence = occurrences.get(digest, 0)
             occurrences[digest] = occurrence + 1
             record_id = hashlib.sha256((digest + ":" + str(occurrence)).encode("ascii")).hexdigest()
-            rows.append({"at": at, "model": contexts.get(turn, "unknown"),
-                         "session": session, "record_id": record_id, **counts})
+            rows.append({"at": at, "model": contexts.get(turn, model),
+                         "session": session, "record_id": record_id, "origin": self.origin, **counts})
         return (after.st_ino, after.st_size, after.st_mtime_ns), rows
 
     def _read_stable_file(self, path):
@@ -180,7 +243,7 @@ class CodexUsageReader:
                 except (ValueError, TypeError) as exc:
                     raise RuntimeError("历史用量快照格式错误") from exc
                 out.append({"at": at, "model": str(model or "unknown"), "session": session, "record_id": record_id,
-                            "requests": max(1, _integer(requests)), **_counts(usage)})
+                            "requests": max(1, _integer(requests)), "origin": self.origin, **_counts(usage)})
             return out
 
     def records(self, now=None):
@@ -256,6 +319,7 @@ class NativeClaudeCodeUsageReader:
 
     def __init__(self, projects_dir=None):
         self.projects_dir = Path(projects_dir) if projects_dir is not None else (Path.home() / ".claude/projects")
+        self.origin = _origin("claude", self.projects_dir)
         self._lock = threading.Lock()
         self._cache = {}
 
@@ -270,7 +334,7 @@ class NativeClaudeCodeUsageReader:
                     event = json.loads(raw)
                 except ValueError:
                     continue
-                if not isinstance(event, dict):
+                if not isinstance(event, dict) or event.get("type", "assistant") != "assistant":
                     continue
                 msg = event.get("message") if isinstance(event.get("message"), dict) else None
                 if msg is None:
@@ -293,13 +357,16 @@ class NativeClaudeCodeUsageReader:
                 total = total_input + out
                 if total <= 0:
                     continue
-                dedup_key = str(event.get("requestId") or msg.get("id") or event.get("uuid") or f"{rel_session}:{line_no}")
+                ids = (msg.get("id"), event.get("requestId"))
+                dedup_key = json.dumps(ids) if any(ids) else str(event.get("uuid") or f"{rel_session}:{line_no}")
                 row = {
                     "at": at,
                     "model": f"claude-code/{model}" if "/" not in model else model,
                     "session": f"claude-code:{rel_session}",
                     "record_id": f"claude-code:{dedup_key}",
                     "requests": 1,
+                    "origin": self.origin,
+                    "reported_cost_usd": event.get("costUSD"),
                     "channel": "claude-code",
                     "provider": "claude-code",
                     "price_provider": "claude-code",
@@ -352,7 +419,14 @@ class NativeClaudeCodeUsageReader:
             for stale in list(self._cache.keys()):
                 if stale not in live:
                     del self._cache[stale]
-            return [row for row in all_rows if row["at"] <= now_ts + 60]
+            # 同一请求也可能出现在子代理或分叉的转录副本中。
+            unique = {}
+            for row in all_rows:
+                if row["at"] <= now_ts + 60:
+                    prior = unique.get(row["record_id"])
+                    if prior is None or row["total"] > prior["total"]:
+                        unique[row["record_id"]] = row
+            return list(unique.values())
 
 
 # Compatible symbol name for callers/tests referencing ClaudeCodeUsageReader
@@ -364,6 +438,7 @@ class GrokUsageReader:
 
     def __init__(self, sessions_dir=None):
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else (Path.home() / ".grok/sessions")
+        self.origin = _origin("grok", self.sessions_dir)
         self._lock = threading.Lock()
         self._cache = {}
 
@@ -383,8 +458,8 @@ class GrokUsageReader:
             read = min(inp, _integer(stats.get("cachedReadTokens")))
             write = min(max(0, inp - read), _integer(stats.get("cacheCreationTokens")))
             raw_reasoning = stats.get("reasoningTokens")
-            reasoning = _integer(raw_reasoning) if raw_reasoning is not None else None
-            total = max(inp + out, _integer(stats.get("totalTokens")))
+            reasoning = min(out, _integer(raw_reasoning)) if raw_reasoning is not None else None
+            total = inp + out
             if total <= 0:
                 continue
             requests = max(1, _integer(stats.get("modelCalls", 1)))
@@ -394,6 +469,7 @@ class GrokUsageReader:
                 "session": f"grok:{rel_session}",
                 "record_id": f"grok:{session_id}:{block_key}:{model_id}",
                 "requests": requests,
+                "origin": self.origin,
                 "channel": "grok",
                 "provider": "grok",
                 "price_provider": "grok",
@@ -641,6 +717,7 @@ class AntigravityUsageReader:
                     "session": f"antigravity:{conv_id}",
                     "record_id": f"agy:{conv_id}:{step_idx if step_idx is not None else line_no}",
                     "requests": 1,
+                    "origin": "antigravity",
                     "channel": "antigravity",
                     "provider": "antigravity",
                     "price_provider": "antigravity",
@@ -756,6 +833,7 @@ class WorkBuddyGatewayUsageReader:
                 "session": "workbuddy-gateway",
                 "record_id": f"wb:{idx}:{req.get('at')}:{model}",
                 "requests": 1,
+                "origin": "workbuddy",
                 "channel": "workbuddy",
                 "provider": "workbuddy",
                 "price_provider": "workbuddy",
@@ -790,6 +868,7 @@ class PiUsageReader:
 
     def __init__(self, sessions_dir=None, skip_providers=()):
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else (Path.home() / ".pi/agent/sessions")
+        self.origin = _origin("pi", self.sessions_dir)
         self.skip_providers = {str(p).strip().casefold() for p in skip_providers if str(p).strip()}
         self._lock = threading.Lock()
         self._cache = {}
@@ -814,20 +893,20 @@ class PiUsageReader:
                 if not isinstance(usage, dict):
                     continue
                 prov = str(msg.get("provider") or "").strip().casefold()
-                if prov in ("codex", "openai-codex") or prov in self.skip_providers:
+                if prov in self.skip_providers:
                     continue
                 if not prov:
                     prov = "pi"
-                model = str(msg.get("model") or "unknown").strip() or "unknown"
+                model = str(msg.get("responseModel") or msg.get("model") or "unknown").strip() or "unknown"
                 inp = _integer(usage.get("input", usage.get("inputTokens")))
                 out = _integer(usage.get("output", usage.get("outputTokens")))
                 read = _integer(usage.get("cacheRead", usage.get("cachedInputTokens", 0)))
                 write = _integer(usage.get("cacheWrite", usage.get("cacheCreationTokens", 0)))
                 raw_reasoning = usage.get("reasoning", usage.get("reasoningTokens"))
-                reasoning = _integer(raw_reasoning) if raw_reasoning is not None else None
+                reasoning = min(out, _integer(raw_reasoning)) if raw_reasoning is not None else None
                 # Pi reports input = uncached input, totalTokens = input + output + cacheRead + cacheWrite.
                 total_input = inp + read + write
-                total = max(total_input + out, _integer(usage.get("totalTokens", usage.get("total_tokens"))))
+                total = total_input + out
                 if total <= 0:
                     continue
                 at = _epoch(event.get("timestamp") or msg.get("timestamp"))
@@ -845,6 +924,8 @@ class PiUsageReader:
                     "session": f"pi:{session}",
                     "record_id": f"pi:{session}:{line_no}",
                     "requests": 1,
+                    "origin": self.origin,
+                    "reported_cost_usd": usage["cost"].get("total") if isinstance(usage.get("cost"), dict) else None,
                     "channel": prov,
                     "provider": prov,
                     "price_provider": prov,
@@ -896,8 +977,11 @@ def _cost(row, channel, model, price_book):
     raw_provider = str(row.get("provider") or "")
     price_provider = str(row.get("price_provider") or ("codex" if channel == "OpenAI" else channel))
     bare = model.split("/", 1)[-1]
+    reported = row.get("reported_cost_usd")
     if price_book and raw_provider and price_book.has_custom(raw_provider, bare):
         rate = price_book.resolve(raw_provider, bare, row["at"], row["input"])
+    elif type(reported) in (float, int) and math.isfinite(reported) and reported > 0:
+        return reported
     else:
         rate = price_book.resolve(price_provider, bare, row["at"], row["input"]) if price_book else None
     if not rate and price_book and raw_provider and raw_provider.casefold() != price_provider.casefold():
@@ -924,8 +1008,8 @@ def daily_activity(records, now, price_book=None):
         model = row["model"]
         channel, provider = _row_channel(row), _row_provider(row)
         group = grouped.setdefault(day.isoformat(), {})
-        key = (provider, model)
-        item = group.setdefault(key, {"model": model, "channel": channel, "provider": provider, "total": 0,
+        key = (provider, model, row.get("origin"))
+        item = group.setdefault(key, {"model": model, "channel": channel, "provider": provider, "origin": row.get("origin"), "total": 0,
                                       "requests": 0, "cost": 0.0, "priced": True})
         item["total"] += row["total"]
         item["requests"] += row.get("requests", 1)
@@ -937,9 +1021,9 @@ def daily_activity(records, now, price_book=None):
     days = []
     for day, models in sorted(grouped.items()):
         entries = sorted(models.values(), key=lambda x: -x["total"])
-        days.append({"date": day, "models": [{"id": x["provider"] + ":" + x["model"],
+        days.append({"date": day, "models": [{"id": model_usage_id(x),
                     "name": x["model"].split("/", 1)[-1],
-                    "providerID": x["provider"],
+                    "providerID": x["provider"], "usageOrigin": x["origin"],
                     "source": channel_label(x["channel"], x["provider"]), "tokenCount": x["total"], "requestCount": x["requests"],
                     "estimatedCostUSD": x["cost"] if x["priced"] else None} for x in entries]})
     return {"startDate": start.isoformat(), "endDate": today.isoformat(), "days": days}
@@ -951,7 +1035,9 @@ def summarize(records, now, price_book=None):
     week = today - timedelta(days=today.weekday())
     month = today.replace(day=1)
     previous_month_end = month - timedelta(days=1)
-    periods = {"today": (today, today + timedelta(days=1), 24),
+    tomorrow = today + timedelta(days=1)
+    hour_count = math.ceil((tomorrow.timestamp() - today.timestamp()) / 3600)
+    periods = {"today": (today, tomorrow, hour_count),
                "week": (week, week + timedelta(days=7), 7),
                "month": (month, (month.replace(day=28) + timedelta(days=4)).replace(day=1),
                          ((month.replace(day=28) + timedelta(days=4)).replace(day=1) - month).days)}
@@ -966,18 +1052,18 @@ def summarize(records, now, price_book=None):
         previous_models = {}
         for row in records:
             at = datetime.fromtimestamp(row["at"], TZ)
-            if previous_start <= at <= previous_end:
+            if previous_start <= at < start and row["at"] <= previous_end.timestamp():
                 previous_total += row["total"]
-                previous_key = (_row_provider(row), row["model"])
+                previous_key = (_row_provider(row), row["model"], row.get("origin"))
                 previous_models[previous_key] = previous_models.get(previous_key, 0) + row["total"]
-            if not start <= at < end or at > now:
+            if not start <= at < end or row["at"] > now.timestamp():
                 continue
             model = row["model"]
             channel = _row_channel(row)
             provider = _row_provider(row)
-            key = (provider, model)
+            key = (provider, model, row.get("origin"))
             if key not in models:
-                models[key] = {"model": model, "channel": channel, "provider": provider, "requests": 0,
+                models[key] = {"model": model, "channel": channel, "provider": provider, "origin": row.get("origin"), "requests": 0,
                                "input": 0, "output": 0, "cache_read": 0,
                                "cache_write": 0, "reasoning": 0, "reasoning_complete": True, "total": 0,
                                "buckets": [0] * bucket_count, "cost_usd": 0.0, "priced": True}
@@ -989,7 +1075,8 @@ def summarize(records, now, price_book=None):
                 item["reasoning_complete"] = False
             else:
                 item["reasoning"] += row["reasoning"]
-            index = at.hour if period == "today" else at.weekday() if period == "week" else at.day - 1
+            index = (int((row["at"] - today.timestamp()) // 3600) if period == "today"
+                     else at.weekday() if period == "week" else at.day - 1)
             item["buckets"][index] += row["total"]
             cost = _cost(row, channel, model, price_book)
             if cost is None: item["priced"] = False
@@ -997,7 +1084,7 @@ def summarize(records, now, price_book=None):
         for key, item in models.items():
             item["previous_total"] = previous_models.get(key, 0)
         by_channel = {}
-        for (provider, _), amount in previous_models.items():
+        for (provider, _, _), amount in previous_models.items():
             by_channel[provider] = by_channel.get(provider, 0) + amount
         results[period] = {"previous_total": previous_total, "previous_by_channel": by_channel,
                            "models": sorted(models.values(), key=lambda x: -x["total"])}

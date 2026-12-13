@@ -609,6 +609,7 @@ struct CodeApprovalRequest: Codable, Identifiable, Hashable, Sendable {
     let createdAt: String
     /// 智能体在问用户问题（区别于工具审批）；有值时界面改用提问卡片。
     var questions: [CodeQuestion]? = nil
+    var optionWarnings: [String: String]? = nil
 }
 
 struct CodeQuestionOption: Codable, Hashable, Sendable, Identifiable {
@@ -1021,6 +1022,7 @@ struct CodeScheduledTask: Codable, Identifiable, Hashable, Sendable {
     var prompt: String
     var enabled: Bool
     var scheduleText: String
+    var definition: CodeJSONValue? = nil
     var nextRunAt: String? = nil
     var lastRunStatus: String? = nil
     var lastRunError: String? = nil

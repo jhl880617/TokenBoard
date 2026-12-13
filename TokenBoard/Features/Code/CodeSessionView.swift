@@ -258,9 +258,6 @@ struct CodeSessionView: View {
                 }
             }
             transcriptLanded = true
-            if store.timeline.contains(where: { $0.scheduledTaskId != nil }) && store.scheduledTasks.isEmpty {
-                await store.loadScheduledTasks()
-            }
             #if DEBUG
             if store.presentDiffSheetForDebug {
                 store.presentDiffSheetForDebug = false
@@ -273,6 +270,9 @@ struct CodeSessionView: View {
                 showsModelPicker = true
             }
             #endif
+            if !Task.isCancelled, store.timeline.contains(where: { $0.scheduledTaskId != nil }) {
+                await store.observeScheduledTasks(reportErrors: false)
+            }
         }
         }
     }

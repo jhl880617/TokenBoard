@@ -94,8 +94,12 @@ struct TokenProvider: AppIntentTimelineProvider {
         let fresh = savedAt.map { Date().timeIntervalSince($0) < 90 } == true && cached?.isStale != true
         var result = cached
         var offline = cached?.isStale == true
-        if !fresh, serviceID != nil {
-            let remote = try? await RemoteSnapshotRepository.shared.fetchSnapshot()
+        let balanceID = WidgetServiceTarget.parseBalanceID(serviceID) ?? ""
+        let appOnly = balanceID == "chat-direct" || balanceID.hasPrefix("vpnlocal-")
+            || WidgetServiceTarget.parseQuota(serviceID)?.accountID.contains("@") == true
+            || ConnectionSettings.resolvedCandidateURLs().isEmpty
+        if !fresh, serviceID != nil, !appOnly {
+            let remote = try? await RemoteSnapshotRepository.shared.fetchSettledSnapshot()
             if let updated = observation(remote, serviceID: serviceID), updated >= (savedAt ?? .distantPast) {
                 result = remote
                 offline = remote?.isStale == true
@@ -103,8 +107,22 @@ struct TokenProvider: AppIntentTimelineProvider {
                 result = remote ?? cached
                 offline = remote == nil || remote?.isStale == true
             } else {
-                offline = remote == nil || remote?.isStale == true || observation(remote, serviceID: serviceID) == nil
+                offline = remote == nil || cached?.isStale == true
             }
+        }
+        // App 独有来源继续显示最近快照，不能误报网关离线，也不能伪装成刚更新。
+        let observed = observation(result, serviceID: serviceID)
+        if let observed, Date().timeIntervalSince(observed) > 30 * 60 { offline = true }
+        if let serviceID {
+            let source = String(serviceID.prefix { $0 != "#" })
+            if result?.staleSources?.contains(source) == true || result?.refreshingSources?.contains(source) == true {
+                offline = true
+            }
+        }
+        if let target = WidgetServiceTarget.parseQuota(serviceID),
+           let account = result?.accounts.first(where: { $0.id == target.accountID }),
+           account.statusCode == "upstream_stale" || account.statusMessage?.isEmpty == false {
+            offline = true
         }
         let now = Date.now
         let serviceName = configuration.service?.name

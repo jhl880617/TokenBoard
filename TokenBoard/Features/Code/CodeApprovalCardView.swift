@@ -80,6 +80,9 @@ struct CodeApprovalCardView: View {
             } else if request.method == "select" {
                 VStack(spacing: 8) {
                     ForEach(request.options, id: \.self) { option in
+                        if let warning = request.optionWarnings?[option] {
+                            Text(warning).font(.footnote).foregroundStyle(ClaudePalette.destructive)
+                        }
                         Button {
                             ClaudeHaptics.impact()
                             onSelect(option, selectionNote.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -99,14 +102,11 @@ struct CodeApprovalCardView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    if allowsSelectionNote {
-                        let note = selectionNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                        approvalField("补充说明（可选）", text: $selectionNote, axis: .vertical, lines: 1...3)
-                        if !note.isEmpty {
-                            textButton("仅发送说明") { onSelect(nil, note) }
-                        }
+                    if request.options.isEmpty {
+                        Text("审批选项不可用，请在 T3 中处理。")
+                    } else if allowsSelectionNote {
+                        approvalField("审批反馈（可选）", text: $selectionNote, axis: .vertical, lines: 1...3)
                     }
-                    textButton("取消", action: onCancel)
                 }
             } else {
                 VStack(spacing: 8) {
