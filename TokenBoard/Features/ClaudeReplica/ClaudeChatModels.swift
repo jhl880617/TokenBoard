@@ -283,12 +283,36 @@ struct ClaudeChatSource: Codable, Equatable, Identifiable, Sendable {
         return (scheme == "https" || scheme == "http") && url.host() != nil
     }
 
+    private final class CachedSources: NSObject {
+        let sources: [ClaudeChatSource]
+        init(_ sources: [ClaudeChatSource]) { self.sources = sources }
+    }
+
+    nonisolated(unsafe) private static let markdownCache: NSCache<NSString, CachedSources> = {
+        let cache = NSCache<NSString, CachedSources>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     static func fromMarkdown(_ markdown: String) -> [Self] {
-        guard let text = try? AttributedString(markdown: markdown) else { return [] }
-        return text.runs.compactMap { run in
+        guard markdown.contains("](") || markdown.contains("http") else { return [] }
+        let cacheable = markdown.utf16.count <= 65_536
+        let key = cacheable ? (markdown as NSString) : nil
+        if let key, let cached = markdownCache.object(forKey: key) {
+            return cached.sources
+        }
+        guard let text = try? AttributedString(markdown: markdown) else {
+            if let key { markdownCache.setObject(CachedSources([]), forKey: key) }
+            return []
+        }
+        let sources: [Self] = text.runs.compactMap { run in
             guard let url = run.link else { return nil }
             return Self(url: url, title: String(text[run.range].characters))
         }
+        if let key {
+            markdownCache.setObject(CachedSources(sources), forKey: key)
+        }
+        return sources
     }
 }
 
@@ -518,6 +542,11 @@ struct ClaudeChatMarkdownExport: Transferable {
 
 enum ClaudeDateParser {
     private static let lock = NSLock()
+    nonisolated(unsafe) private static let parseCache: NSCache<NSString, AnyObject> = {
+        let cache = NSCache<NSString, AnyObject>()
+        cache.countLimit = 1024
+        return cache
+    }()
     nonisolated(unsafe) private static let fractionalFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -541,9 +570,15 @@ enum ClaudeDateParser {
 
     static func parse(_ value: String) -> Date? {
         guard !value.isEmpty else { return nil }
+        let key = value as NSString
+        if let cached = parseCache.object(forKey: key) {
+            return cached as? Date
+        }
         lock.lock()
-        defer { lock.unlock() }
-        return fractionalFormatter.date(from: value) ?? standardFormatter.date(from: value)
+        let parsed = fractionalFormatter.date(from: value) ?? standardFormatter.date(from: value)
+        lock.unlock()
+        parseCache.setObject((parsed as NSDate?) ?? NSNull(), forKey: key)
+        return parsed
     }
 
     static func formatHHmm(_ date: Date) -> String {

@@ -380,15 +380,16 @@ class SnapshotSource:
         self._balances = None
         self._balances_at = 0
 
-    def read(self):
+    def read(self, *, force: bool = False):
         with self._lock:
             now = time.monotonic()
-            if self._last and now < self._retry_at:
-                return {**self._last, "isStale": True}
-            if self._last and now - self._last_at < 3:
-                return self._last
+            if not force:
+                if self._last and now < self._retry_at:
+                    return {**self._last, "isStale": True}
+                if self._last and now - self._last_at < 3:
+                    return self._last
             try:
-                value = self._refresh()
+                value = self._refresh(force=force)
             except Exception:
                 if self._last is None:
                     raise
@@ -724,9 +725,10 @@ class SnapshotSource:
         items = cfg.get("hiddenAccounts") if isinstance(cfg, dict) else None
         return {str(item).strip().casefold() for item in items if str(item).strip()} if isinstance(items, list) else set()
 
-    def _refresh(self):
+    def _refresh(self, *, force: bool = False):
         native_accounts, proxy_balances, wb_snapshot = collect_native_accounts(
-            include_workbuddy=self.source_store.local_proxy_enabled()
+            include_workbuddy=self.source_store.local_proxy_enabled(),
+            force=force,
         )
         hidden = self._hidden_account_ids()
         if hidden:
@@ -750,7 +752,7 @@ class SnapshotSource:
             isinstance(item, dict) and item.get("remainingAmount") is not None for item in self._balances
         )
         ttl = 300 if has_valid_bal else 60
-        if self._balances is None or time.monotonic() - self._balances_at >= ttl:
+        if force or self._balances is None or time.monotonic() - self._balances_at >= ttl:
             self._balances = self.source_store.fetch_all()
             self._balances_at = time.monotonic()
         data = {
@@ -1029,7 +1031,13 @@ def make_handler(source, secret, chat_store=None):
                     data["activeRun"] = active_run
                 return self._send_json(200, data)
             try:
-                snapshot = source.read()
+                qs = parse_qs(parts.query)
+                force_raw = (qs.get("force") or [""])[0].strip().lower()
+                force = force_raw in ("1", "true", "yes")
+                try:
+                    snapshot = source.read(force=force) if force else source.read()
+                except TypeError:
+                    snapshot = source.read()
                 if snapshot.get("isStale") and self.headers.get("X-TokenBoard-Stale-OK") != "1":
                     return self._send(503, b"{}")
                 if path == "/api/v1/widget":

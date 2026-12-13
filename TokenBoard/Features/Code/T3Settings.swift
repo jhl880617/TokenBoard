@@ -51,6 +51,7 @@ enum T3Settings {
     private static let scopesKey = "t3.scopes"
     private static let labelKey = "t3.label"
     private static let environmentKey = "t3.environmentId"
+    private static let serverVersionKey = "t3.serverVersion"
     private static let lastGoodURLKey = "t3.lastGoodURL"
     private static let simulatorTokenKey = "simulatorT3Token"
 
@@ -64,6 +65,14 @@ enum T3Settings {
 
     static var environmentId: String {
         SharedStorage.preferences.string(forKey: environmentKey) ?? ""
+    }
+
+    static var serverVersion: String {
+        SharedStorage.preferences.string(forKey: serverVersionKey) ?? ""
+    }
+
+    static var hasRemoteRoute: Bool {
+        routes.contains { !$0.isLAN }
     }
 
     static var routeTexts: [String] {
@@ -147,6 +156,9 @@ enum T3Settings {
             routes: routes
         )
         saveScopes(result.scopes)
+        if let serverVersion = descriptor.serverVersion, !serverVersion.isEmpty {
+            saveServerVersion(serverVersion)
+        }
     }
 
     static func save(
@@ -180,6 +192,15 @@ enum T3Settings {
 
     static func saveScopes(_ scopes: [String]) {
         SharedStorage.preferences.set(scopes, forKey: scopesKey)
+    }
+
+    static func saveServerVersion(_ version: String?) {
+        let trimmed = version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            SharedStorage.preferences.removeObject(forKey: serverVersionKey)
+        } else {
+            SharedStorage.preferences.set(trimmed, forKey: serverVersionKey)
+        }
     }
 
     /// 手动加一条线路；已存在的地址直接忽略。
@@ -233,10 +254,15 @@ enum T3Settings {
         SecItemDelete(query as CFDictionary)
         for key in [
             baseURLKey, routesKey, pairedRoutesKey, manualRoutesKey, removedRoutesKey, scopesKey,
-            labelKey, environmentKey, simulatorTokenKey,
+            labelKey, environmentKey, serverVersionKey, lastGoodURLKey, simulatorTokenKey,
         ] {
             SharedStorage.preferences.removeObject(forKey: key)
         }
+        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        Task { @MainActor in
+            T3UsageStore.shared.clear()
+        }
+        #endif
     }
 
     static func token() throws -> String {

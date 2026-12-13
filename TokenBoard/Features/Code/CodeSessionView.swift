@@ -28,6 +28,7 @@ struct CodeSessionView: View {
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
     @State private var transcriptLanded = false
+    @State private var lastStreamScrollAt: Date = .distantPast
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
     @State private var sharingText: IdentifiableCodeText?
@@ -68,8 +69,10 @@ struct CodeSessionView: View {
                 selectingText: $selectingText,
                 sharingText: $sharingText,
                 showsScheduledTasks: $showsScheduledTasks,
-                isReadingWithGesture: $isReadingWithGesture,
-                followsLatest: $followsLatest
+                onLoadOlderHistory: {
+                    isReadingWithGesture = false
+                    followsLatest = false
+                }
             )
             .padding(.horizontal, 18)
             .padding(.top, 8)
@@ -127,6 +130,9 @@ struct CodeSessionView: View {
         }
         .onChange(of: store.timeline.last?.text) { _, _ in
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastStreamScrollAt) >= 0.09 else { return }
+            lastStreamScrollAt = now
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         }
         .onChange(of: sessionID) { _, _ in

@@ -21,7 +21,7 @@ struct UsageView: View {
         _period = State(initialValue: initialPeriod)
     }
 
-    private var hideAmounts: Bool { false }
+    @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     private var isQuotaOnlyProvider: Bool {
         fixedProvider?.id == "grok" || fixedProvider?.id == "museai"
     }

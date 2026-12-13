@@ -641,6 +641,10 @@ enum T3Mapping {
         summary.lastError = row.t3String("lastError")
         summary.activityStartedAt = row.t3String("activityRunStartedAt")
             ?? row.field("latestRun")?.t3String("startedAt")
+        let lineage = row.t3Object("lineage")
+        if lineage["relationshipToParent"]?.stringValue == "fork" {
+            summary.forkParentId = lineage["parentThreadId"]?.stringValue
+        }
         return summary
     }
 
@@ -1172,6 +1176,127 @@ enum T3Mapping {
             if used != nil || window != nil { return (used, window) }
         }
         return (nil, nil)
+    }
+
+    // MARK: - Provider 用量额度（T3 原生 usageLimits）
+
+    /// 从 T3 `config.providers[].usageLimits` 解析出原生额度卡片，使仅连接 T3（无 tbcode）时也能看到各 CLI 额度窗口。
+    static func usageLimitAccounts(config: CodeJSONValue?) -> [ProviderAccount] {
+        guard let config else { return [] }
+        var accounts: [ProviderAccount] = []
+        for provider in config.t3Array("providers") {
+            guard let instanceId = provider.t3String("instanceId") else { continue }
+            guard let limits = provider.field("usageLimits") else { continue }
+            let driver = provider.t3String("driver")
+            let resolved = normalizedUsageProvider(instanceId: instanceId, driver: driver, displayName: provider.t3String("displayName"))
+            let windows = parseUsageLimitWindows(limits)
+            guard !windows.isEmpty else { continue }
+            let plan = limits.t3String("plan")
+                ?? limits.t3String("tier")
+                ?? limits.t3String("planType")
+                ?? provider.field("auth")?.t3String("plan")
+                ?? provider.field("auth")?.t3String("tier")
+                ?? ""
+            let observedAt = date(limits.t3String("observedAt") ?? limits.t3String("checkedAt") ?? provider.t3String("checkedAt"))
+            accounts.append(
+                ProviderAccount(
+                    id: resolved.id,
+                    name: resolved.name,
+                    plan: plan,
+                    symbol: resolved.symbol,
+                    windows: windows,
+                    observedAt: observedAt,
+                    statusCode: limits.t3String("statusCode") ?? limits.t3String("status"),
+                    statusMessage: limits.t3String("statusMessage") ?? limits.t3String("message")
+                )
+            )
+        }
+        return accounts
+    }
+
+    private static func normalizedUsageProvider(instanceId: String, driver: String?, displayName: String?) -> (id: String, name: String, symbol: String) {
+        let key = (driver ?? instanceId).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key.contains("codex") { return ("codex", "Codex", "terminal") }
+        if key.contains("claude") { return ("claude", "Claude", "sparkles") }
+        if key.contains("antigravity") || key == "agy" || key.hasPrefix("agy-") { return ("antigravity", "Antigravity", "globe") }
+        if key.contains("cursor") || key.contains("grok-build") || key.contains("grokbuild") { return ("cursor", "Grok Build", "chevron.left.forwardslash.chevron.right") }
+        if key.contains("grok") { return ("grok", "Grok", "bolt") }
+        if key.contains("kiro") { return ("kiro", "Kiro", "cpu") }
+        if key.contains("muse") { return ("museai", "Muse", "wand.and.stars") }
+        let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (instanceId.lowercased(), (name?.isEmpty == false ? name! : CodeHarnessIconAsset.displayName(engine: instanceId, driver: driver)), "gauge.with.dots.needle.67percent")
+    }
+
+    private static func parseUsageLimitWindows(_ limits: CodeJSONValue) -> [QuotaWindow] {
+        var result: [QuotaWindow] = []
+        let arrayCandidates = limits.t3Array("windows")
+            + limits.t3Array("buckets")
+            + limits.t3Array("limits")
+            + limits.t3Array("items")
+        for (index, item) in arrayCandidates.enumerated() {
+            if let window = parseUsageLimitWindow(item, fallbackId: "window-\(index)", fallbackTitle: nil, fallbackKind: nil) {
+                result.append(window)
+            }
+        }
+        if !result.isEmpty { return result }
+
+        let namedKeys: [(key: String, title: String, kind: String?)] = [
+            ("fiveHour", "5 小时额度", "five_hour"),
+            ("five_hour", "5 小时额度", "five_hour"),
+            ("session", "当前会话", "five_hour"),
+            ("primary", "5 小时额度", "five_hour"),
+            ("daily", "今日额度", "daily"),
+            ("weekly", "本周额度", "weekly"),
+            ("secondary", "本周额度", "weekly"),
+            ("sevenDay", "本周额度", "weekly"),
+            ("seven_day", "本周额度", "weekly"),
+            ("monthly", "本月额度", "monthly"),
+        ]
+        for entry in namedKeys {
+            guard let node = limits.field(entry.key) else { continue }
+            if let window = parseUsageLimitWindow(node, fallbackId: entry.key, fallbackTitle: entry.title, fallbackKind: entry.kind) {
+                result.append(window)
+            }
+        }
+        return result
+    }
+
+    private static func parseUsageLimitWindow(
+        _ node: CodeJSONValue,
+        fallbackId: String,
+        fallbackTitle: String?,
+        fallbackKind: String?
+    ) -> QuotaWindow? {
+        guard case .object = node else { return nil }
+        let remaining: Double?
+        if let raw = node.field("remaining")?.numberValue {
+            remaining = raw > 1 ? max(0, min(1, raw / 100)) : max(0, min(1, raw))
+        } else if let pct = node.field("remainingPercent")?.numberValue ?? node.field("remaining_percent")?.numberValue {
+            remaining = max(0, min(1, pct / 100))
+        } else if let usedPct = node.field("usedPercent")?.numberValue ?? node.field("used_percent")?.numberValue ?? node.field("utilization")?.numberValue {
+            let frac = usedPct > 1 ? usedPct / 100 : usedPct
+            remaining = max(0, min(1, 1 - frac))
+        } else if let used = node.field("used")?.numberValue, let limit = node.field("limit")?.numberValue ?? node.field("total")?.numberValue, limit > 0 {
+            remaining = max(0, min(1, 1 - used / limit))
+        } else {
+            remaining = nil
+        }
+        guard let remaining else { return nil }
+        let id = node.t3String("id") ?? node.t3String("key") ?? fallbackId
+        let title = node.t3String("title") ?? node.t3String("label") ?? node.t3String("name") ?? fallbackTitle ?? id
+        let resetAt = date(node.t3String("resetAt") ?? node.t3String("resetsAt") ?? node.t3String("resets_at"))
+            ?? (node.field("resetAtMs")?.numberValue ?? node.field("resetsAtMs")?.numberValue).map { Date(timeIntervalSince1970: $0 / 1000) }
+            ?? (node.field("resetAfterSeconds")?.numberValue ?? node.field("resetsInSeconds")?.numberValue).map { Date().addingTimeInterval($0) }
+        let resetDesc = node.t3String("resetDescription") ?? node.t3String("resetText") ?? ""
+        let kind = node.t3String("kind") ?? node.t3String("window") ?? node.t3String("period") ?? fallbackKind
+        return QuotaWindow(
+            id: id,
+            title: title,
+            remaining: remaining,
+            resetDescription: resetDesc,
+            resetAt: resetAt,
+            kind: kind
+        )
     }
 
     // MARK: - Diff

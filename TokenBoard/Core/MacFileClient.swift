@@ -63,11 +63,32 @@ actor MacFileClient {
     }()
 
     func list(path: String) async throws -> MacFileListing {
-        try await perform(path: "api/v1/fs/list", query: path, as: MacFileListing.self)
+        if T3Settings.isConfigured {
+            if let listing = try? await T3CodeBackend.shared.browseDirectory(path: path) {
+                return listing
+            }
+            if !ConnectionSettings.configured {
+                return try await T3CodeBackend.shared.browseDirectory(path: path)
+            }
+        }
+        return try await perform(path: "api/v1/fs/list", query: path, as: MacFileListing.self)
     }
 
     func read(path: String) async throws -> MacFileContent {
-        try await perform(path: "api/v1/fs/read", query: path, as: MacFileContent.self)
+        if !ConnectionSettings.configured && T3Settings.isConfigured {
+            if let listing = try? await T3CodeBackend.shared.browseDirectory(path: path),
+               !listing.entries.isEmpty || path.hasSuffix("/") {
+                return MacFileContent(
+                    path: listing.path,
+                    name: URL(fileURLWithPath: listing.path).lastPathComponent,
+                    kind: "dir",
+                    entries: listing.entries,
+                    parent: listing.parent
+                )
+            }
+            throw MacFileError.server("仅连接 T3 时支持浏览目录；查看原始文件内容需配置 tbcode 网关。")
+        }
+        return try await perform(path: "api/v1/fs/read", query: path, as: MacFileContent.self)
     }
 
     private func perform<T: Decodable>(path: String, query: String, as type: T.Type) async throws -> T {

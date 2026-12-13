@@ -75,6 +75,11 @@ final class ClaudeChatStore {
     @ObservationIgnored private var activeStreamTask: Task<Void, Never>?
     @ObservationIgnored private var messagesLoadTask: Task<Void, Never>?
     @ObservationIgnored private var activeReplyID: String?
+    /// 流式输出增量缓冲（35ms 合并一次写入，减少高频 token 造成的界面重排卡顿）。
+    @ObservationIgnored private var pendingDeltaAssistantID: String?
+    @ObservationIgnored private var pendingDeltaText: String = ""
+    @ObservationIgnored private var pendingDeltaThinking: String = ""
+    @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
     @ObservationIgnored private var activeRunID: String?
     @ObservationIgnored private var submissionTask = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var lastEventSeq: Int = 0
@@ -1033,6 +1038,7 @@ final class ClaudeChatStore {
     }
 
     private func detachStream(restorePending: Bool, clearRunTracking: Bool) {
+        flushPendingChatDeltas()
         activeStreamTask?.cancel()
         endSubmissionTask()
         activeStreamTask = nil
@@ -1399,10 +1405,9 @@ final class ClaudeChatStore {
             }
         case .thinking(let delta):
             if thinkingStartedAt == nil { thinkingStartedAt = ContinuousClock.now }
-            if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
-                messages[idx].thinking += delta
-            }
+            enqueueChatDelta(assistantId: assistantId, thinking: delta)
         case .details(let details):
+            flushPendingChatDeltas()
             if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
                 var current = messages[idx].details
                 current.summary = details.summary ?? current.summary
@@ -1428,11 +1433,9 @@ final class ClaudeChatStore {
                 messages[idx].details = current
             }
         case .delta(let delta):
-            if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
-                recordThinkingDuration(at: idx)
-                messages[idx].content += delta
-            }
+            enqueueChatDelta(assistantId: assistantId, text: delta)
         case .done(let sid, let messageID):
+            flushPendingChatDeltas()
             messagesBeforeRetry = nil
             activeRunID = nil
             if !incognito && !sid.isEmpty {
@@ -1449,6 +1452,7 @@ final class ClaudeChatStore {
                 }
             }
         case .error(let msg):
+            flushPendingChatDeltas()
             activeRunID = nil
             restoreUnconfirmedEdit(failedID: userID)
             restoreUnconfirmedRetry()
@@ -1457,6 +1461,7 @@ final class ClaudeChatStore {
             }
             errorBanner = msg
         case .sync(let syncedSession, let syncedMessages):
+            flushPendingChatDeltas()
             if !incognito {
                 activeSessionTitle = syncedSession.title
                 messages = syncedMessages
@@ -1467,8 +1472,45 @@ final class ClaudeChatStore {
         }
     }
 
+    private func enqueueChatDelta(assistantId: String, text: String = "", thinking: String = "") {
+        if pendingDeltaAssistantID != nil && pendingDeltaAssistantID != assistantId {
+            flushPendingChatDeltas()
+        }
+        pendingDeltaAssistantID = assistantId
+        if !text.isEmpty { pendingDeltaText += text }
+        if !thinking.isEmpty { pendingDeltaThinking += thinking }
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(35))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingChatDeltas()
+        }
+    }
+
+    private func flushPendingChatDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard let assistantId = pendingDeltaAssistantID else { return }
+        let textDelta = pendingDeltaText
+        let thinkingDelta = pendingDeltaThinking
+        pendingDeltaAssistantID = nil
+        pendingDeltaText = ""
+        pendingDeltaThinking = ""
+        guard !textDelta.isEmpty || !thinkingDelta.isEmpty else { return }
+        if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
+            if !thinkingDelta.isEmpty {
+                messages[idx].thinking += thinkingDelta
+            }
+            if !textDelta.isEmpty {
+                recordThinkingDuration(at: idx)
+                messages[idx].content += textDelta
+            }
+        }
+    }
+
     private func finalizeAssistantMessage(assistantId: String, incognito: Bool, userID: String) {
         guard activeReplyID == assistantId else { return }
+        flushPendingChatDeltas()
         endSubmissionTask()
         restoreUnconfirmedEdit(failedID: userID)
         restoreUnconfirmedRetry()
@@ -1494,6 +1536,7 @@ final class ClaudeChatStore {
 
     private func failAssistantMessage(assistantId: String, userID: String, errorText: String) {
         guard activeReplyID == assistantId else { return }
+        flushPendingChatDeltas()
         restoreUnconfirmedEdit(failedID: userID)
         restoreUnconfirmedRetry()
         activeReplyID = nil

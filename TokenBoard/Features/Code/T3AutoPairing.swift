@@ -23,6 +23,7 @@ enum T3AutoPairing {
         configuration.timeoutIntervalForResource = 12
         configuration.waitsForConnectivity = false
         let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
 
         for candidate in ConnectionSettings.resolvedCandidateURLs() {
             guard let base = URL(string: candidate) else { continue }

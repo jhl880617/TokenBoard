@@ -29,9 +29,17 @@ struct CodeNewSessionSheet: View {
         guard !ready.isEmpty else { return [] }
         var used = Set(store.sessions.map(\.engine))
         if let initialEngine, !initialEngine.isEmpty { used.insert(initialEngine) }
+        if !selectedEngine.isEmpty { used.insert(selectedEngine) }
         guard !used.isEmpty else { return ready }
         let filtered = ready.filter { used.contains($0.engine) }
         return filtered.isEmpty ? ready : filtered
+    }
+
+    /// 仅展示当前主机就绪 CLI 对应的 T3 收藏模型，一键同时选定 CLI 与模型。
+    private var quickFavorites: [CodeFavoriteModel] {
+        let readyIDs = Set((store.hostStatus?.engines.filter(\.ready) ?? []).map(\.engine))
+        if readyIDs.isEmpty { return store.favoriteModels }
+        return store.favoriteModels.filter { readyIDs.contains($0.engine) }
     }
 
     /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
@@ -69,11 +77,36 @@ struct CodeNewSessionSheet: View {
         return choices
     }
 
+    private var selectedModelDisplayName: String {
+        if let option = store.availableModels.first(where: {
+            $0.fullId == modelID || (modelID?.contains("/") == false && $0.id == modelID)
+        }) {
+            return option.displayName
+        }
+        if let fav = store.favoriteModels.first(where: {
+            $0.fullId == modelID || (modelID?.contains("/") == false && $0.modelId == modelID && $0.engine == selectedEngine)
+        }) {
+            return fav.displayName
+        }
+        if let raw = modelID, !raw.isEmpty {
+            if let slash = raw.lastIndex(of: "/") {
+                return String(raw[raw.index(after: slash)...])
+            }
+            return raw
+        }
+        return "默认模型"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ClaudeSectionHeader(title: "CLI", leading: 4, top: 6, bottom: 8)
+                    if !quickFavorites.isEmpty {
+                        ClaudeSectionHeader(title: "收藏模型", leading: 4, top: 6, bottom: 8)
+                        favoritesQuickStrip
+                    }
+
+                    ClaudeSectionHeader(title: "CLI", leading: 4, top: quickFavorites.isEmpty ? 6 : 20, bottom: 8)
                     engineCard
 
                     ClaudeSectionHeader(title: "项目", leading: 4, top: 20, bottom: 8)
@@ -136,6 +169,56 @@ struct CodeNewSessionSheet: View {
                     selectedCwd = projectChoices.first?.cwd ?? ""
                 }
             }
+            if store.favoriteModels.isEmpty {
+                await store.loadFavoriteModels()
+            }
+        }
+    }
+
+    private var favoritesQuickStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(quickFavorites) { fav in
+                    let isSelected = selectedEngine == fav.engine
+                        && (modelID == fav.fullId || modelID == fav.modelId)
+                    Button {
+                        ClaudeHaptics.impact()
+                        selectedEngine = fav.engine
+                        modelID = fav.fullId
+                        thinking = nil
+                        Task { await store.loadModels(engine: fav.engine) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 14)
+                            Text(fav.displayName)
+                                .font(BoardFont.sans(13.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                            if isSelected {
+                                ClaudeGlyph.check.sized(11)
+                                    .foregroundStyle(BoardTheme.accent)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(
+                            isSelected ? ClaudePalette.composerPlusFill : ClaudePalette.surface,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(
+                                isSelected ? BoardTheme.accent.opacity(0.65) : ClaudePalette.border.opacity(0.75),
+                                lineWidth: 0.75
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(creating)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 2)
         }
     }
 
@@ -246,7 +329,7 @@ struct CodeNewSessionSheet: View {
                     Text("模型与思考")
                         .foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer(minLength: 8)
-                    Text(selectedOption?.displayName ?? "默认模型")
+                    Text(selectedModelDisplayName)
                         .lineLimit(1)
                     if let level = thinking, !supported.isEmpty, supported.contains(level) {
                         Text(level.title).foregroundStyle(ClaudePalette.secondaryInk)
@@ -288,7 +371,7 @@ struct CodeNewSessionSheet: View {
     }
 }
 
-
+/// T3 风格模型选择器：置顶跨 CLI「收藏模型」快切列表 + 每行行内星标（与 T3 `settings.favoriteModels` 双向同步）+ 底部思考强度档位条。
 struct CodeModelSelectionSheet: View {
     @Bindable var store: CodeStore
     let requiresImages: Bool
@@ -300,9 +383,6 @@ struct CodeModelSelectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var activeEngine: String?
     @State private var modelID: String?
-    @State private var pendingScrollTarget: String?
-    @State private var modelWheelReady = false
-    @State private var thinkingWheelReady = false
     @State private var thinking: CodeThinkingLevel?
 
     init(
@@ -334,369 +414,393 @@ struct CodeModelSelectionSheet: View {
 
     private var levels: [CodeThinkingLevel] { CodeThinkingLevel.supportedCases(for: selectedModel) }
 
+    private var readyEngines: [CodeEngineStatus] {
+        store.hostStatus?.engines.filter(\.ready) ?? []
+    }
+
     private var visibleFavorites: [CodeFavoriteModel] {
-        let all = store.favoriteModels
-        guard let current = activeEngine, !current.isEmpty else { return all }
-        let same = all.filter { $0.engine == current }
-        let others = all.filter { $0.engine != current }
-        return same + others
+        let readyIDs = Set(readyEngines.map(\.engine))
+        if readyIDs.isEmpty { return store.favoriteModels }
+        return store.favoriteModels.filter { readyIDs.contains($0.engine) }
     }
 
-    private struct Choice: Identifiable {
-        let id: String
-        let model: CodeModelOption?
-        var title: String { model?.displayName ?? "默认模型" }
+    private var filteredModels: [CodeModelOption] {
+        store.availableModels.filter { !requiresImages || $0.supportsImages != false }
     }
 
-    private var choices: [Choice] {
-        let models = store.availableModels.filter { !requiresImages || $0.supportsImages != false }
-        return (allowsDefaultModel ? [Choice(id: "", model: nil)] : [])
-            + models.map { Choice(id: $0.fullId, model: $0) }
+    private var displayedThinking: CodeThinkingLevel? {
+        if let thinking, levels.contains(thinking) { return thinking }
+        return levels.first(where: { $0 == .medium })
+            ?? levels.first(where: { $0 == .low })
+            ?? levels.first
     }
 
-    private let rowHeight: CGFloat = 46
-    private let thinkingColumnWidth: CGFloat = 104
+    private var canConfirm: Bool {
+        if allowsDefaultModel { return true }
+        if selectedModel != nil { return true }
+        return !(modelID?.isEmpty ?? true)
+    }
+
+    private func engineLabel(for instanceId: String) -> String {
+        if let status = store.hostStatus?.engines.first(where: { $0.engine == instanceId }) {
+            return status.label
+        }
+        return CodeHarnessIconAsset.displayName(engine: instanceId)
+    }
 
     private func isFavoriteSelected(_ favorite: CodeFavoriteModel) -> Bool {
         if let current = activeEngine, !current.isEmpty, current != favorite.engine { return false }
         return modelID == favorite.fullId || modelID == favorite.modelId
     }
 
+    private func isModelSelected(_ model: CodeModelOption) -> Bool {
+        modelID == model.fullId || (modelID?.contains("/") == false && modelID == model.id)
+    }
+
     private func selectFavorite(_ favorite: CodeFavoriteModel) {
         ClaudeHaptics.impact()
-        if favorite.engine != activeEngine {
-            activeEngine = favorite.engine
-            modelID = favorite.fullId
-            pendingScrollTarget = favorite.fullId
+        let engineChanged = favorite.engine != activeEngine
+        activeEngine = favorite.engine
+        modelID = favorite.fullId
+        if engineChanged {
             Task { await store.loadModels(engine: favorite.engine) }
-        } else {
-            modelID = favorite.fullId
-            pendingScrollTarget = favorite.fullId
         }
+    }
+
+    private func confirmSelection() {
+        if let activeEngine, !activeEngine.isEmpty {
+            onSelectEngine?(activeEngine)
+        }
+        let resolvedModelID: String? = if let selectedModel {
+            selectedModel.fullId
+        } else if let raw = modelID, !raw.isEmpty {
+            raw
+        } else {
+            nil
+        }
+        let resolvedThinking = levels.isEmpty ? nil : displayedThinking?.resolvedForModel(selectedModel)
+        onSave(resolvedModelID, resolvedThinking)
+        dismiss()
     }
 
     var body: some View {
         let favorites = visibleFavorites
         NavigationStack {
-            VStack(alignment: .leading, spacing: 10) {
-                if !favorites.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("收藏")
-                            .font(BoardFont.sans(12, weight: .medium))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .padding(.leading, 14)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(favorites) { fav in
-                                    let selected = isFavoriteSelected(fav)
-                                    Button {
-                                        selectFavorite(fav)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 13)
-                                            Text(fav.displayName)
-                                                .font(BoardFont.sans(12.5, weight: selected ? .semibold : .medium))
-                                                .lineLimit(1)
-                                                .fixedSize()
-                                        }
-                                        .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 32)
-                                        .background(
-                                            selected ? ClaudePalette.composerPlusFill : ClaudePalette.surface,
-                                            in: Capsule()
-                                        )
-                                        .overlay {
-                                            Capsule().strokeBorder(
-                                                selected ? BoardTheme.accent.opacity(0.65) : ClaudePalette.border.opacity(0.75),
-                                                lineWidth: 0.75
-                                            )
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
-                                }
-                            }
-                            .padding(.horizontal, 2)
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let syncError = store.favoriteSyncError, !syncError.isEmpty {
+                        Text(syncError)
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.destructive)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(ClaudePalette.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.bottom, 12)
                     }
-                }
 
-                HStack(spacing: 0) {
-                    Text("模型")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 14)
-                    Text("思考强度")
-                        .frame(width: thinkingColumnWidth, alignment: .center)
-                }
-                .font(BoardFont.sans(12, weight: .medium))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-
-                ZStack {
-                    Capsule(style: .continuous)
-                        .fill(ClaudePalette.composerPlusFill)
-                        .frame(height: rowHeight)
-                        .overlay {
-                            HStack(spacing: 0) {
-                                Spacer(minLength: 0)
-                                Rectangle()
-                                    .fill(ClaudePalette.separator)
-                                    .frame(width: 0.5, height: 22)
-                                Color.clear.frame(width: thinkingColumnWidth)
-                            }
-                        }
-
-                    HStack(spacing: 0) {
-                        modelWheel
-                            .frame(maxWidth: .infinity)
-                        thinkingWheel
-                            .frame(width: thinkingColumnWidth)
+                    if !favorites.isEmpty {
+                        ClaudeSectionHeader(title: "收藏模型", leading: 4, top: 4, bottom: 8)
+                        favoritesCard(favorites)
                     }
-                    .frame(height: rowHeight * 3)
-                }
-                .frame(height: rowHeight * 3)
 
-                HStack(alignment: .center, spacing: 10) {
-                    Text(selectedModel?.summaryDescription ?? "使用 T3 当前的默认模型")
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
-                    if let currentModel = selectedModel {
-                        let starred = store.isFavoriteModel(engine: activeEngine, modelID: currentModel.fullId)
-                        Button {
-                            ClaudeHaptics.impact()
-                            store.toggleFavoriteModel(engine: activeEngine, model: currentModel)
-                        } label: {
-                            HStack(spacing: 4) {
-                                (starred ? ClaudeGlyph.starFilled : ClaudeGlyph.star).sized(13)
-                                Text(starred ? "已收藏" : "收藏")
-                                    .font(BoardFont.sans(12.5, weight: .medium))
-                            }
-                            .foregroundStyle(starred ? BoardTheme.accent : ClaudePalette.secondaryInk)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(
-                                (starred ? BoardTheme.accent.opacity(0.12) : ClaudePalette.composerPlusFill),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(starred ? "取消收藏此模型" : "收藏此模型")
+                    ClaudeSectionHeader(
+                        title: readyEngines.count > 1 ? "全部模型" : "模型",
+                        leading: 4,
+                        top: favorites.isEmpty ? 4 : 20,
+                        bottom: 8
+                    )
+
+                    if readyEngines.count > 1 {
+                        providerSwitcher
+                            .padding(.bottom, 10)
                     }
+
+                    modelsCard
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 28)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 4)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !levels.isEmpty {
+                    thinkingBar
+                }
+            }
             .appTitledHeader("模型与思考", leadingLabel: "取消选择模型") {
-                AppHeaderSaveButton(label: "确认模型", canSave: !choices.isEmpty) {
-                    if let activeEngine, !activeEngine.isEmpty {
-                        onSelectEngine?(activeEngine)
-                    }
-                    let resolved = levels.isEmpty ? nil : displayedThinking?.resolvedForModel(selectedModel)
-                    onSave(selectedModel?.fullId, resolved)
-                    dismiss()
+                AppHeaderSaveButton(label: "确认模型", canSave: canConfirm) {
+                    confirmSelection()
                 }
             }
         }
-        .task { await store.loadModels(engine: activeEngine) }
-        .presentationDetents([.height(favorites.isEmpty ? 320 : 386)])
+        .task {
+            store.favoriteSyncError = nil
+            await store.loadModels(engine: activeEngine)
+        }
+        .onChange(of: selectedModel?.fullId) { _, _ in
+            if !levels.isEmpty, let thinking, !levels.contains(thinking) {
+                self.thinking = displayedThinking
+            }
+        }
+        .presentationDetents([.medium, .large])
         .presentationContentInteraction(.scrolls)
-        .presentationDragIndicator(.hidden)
+        .presentationDragIndicator(.visible)
         .presentationBackground(ClaudePalette.canvas)
     }
 
-    @ViewBuilder
-    private var modelWheel: some View {
-        if choices.isEmpty {
-            Button(store.isModelsLoading ? "正在载入模型…" : "重新载入模型") {
-                Task { await store.loadModels(force: true, engine: activeEngine) }
-            }
-            .font(BoardFont.sans(15, weight: .medium))
-            .foregroundStyle(BoardTheme.accent)
-            .disabled(store.isModelsLoading)
-            .frame(height: rowHeight * 3)
-            .frame(maxWidth: .infinity)
-        } else if choices.count == 1, let only = choices.first {
-            modelWheelRow(only) {}
-                .frame(height: rowHeight * 3)
-                .onAppear { alignSelection() }
-        } else {
-            ScrollViewReader { proxy in
-                let rows = choices
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(rows) { choice in
-                            modelWheelRow(choice) {
-                                guard modelID != choice.id else { return }
-                                ClaudeHaptics.impact()
-                                modelID = choice.id
-                                withAnimation(.snappy(duration: 0.25)) {
-                                    proxy.scrollTo(choice.id, anchor: .center)
-                                }
+    private func favoritesCard(_ favorites: [CodeFavoriteModel]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(favorites.enumerated()), id: \.element.id) { index, fav in
+                let selected = isFavoriteSelected(fav)
+                HStack(spacing: 10) {
+                    Button {
+                        selectFavorite(fav)
+                    } label: {
+                        HStack(spacing: 10) {
+                            CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 16)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(fav.displayName)
+                                    .font(BoardFont.sans(15, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(ClaudePalette.ink)
+                                    .lineLimit(1)
+                                Text(engineLabel(for: fav.engine))
+                                    .font(BoardFont.sans(11.5))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            if selected {
+                                ClaudeGlyph.check.sized(13)
+                                    .foregroundStyle(BoardTheme.accent)
                             }
                         }
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
                     }
-                    .scrollTargetLayout()
-                }
-                .contentMargins(.vertical, rowHeight, for: .scrollContent)
-                .scrollTargetBehavior(.viewAligned)
-                .scrollIndicators(.hidden)
-                .frame(height: rowHeight * 3)
-                .mask { wheelMask }
-                .onScrollGeometryChange(for: Int.self) { geometry in
-                    Int(((geometry.contentOffset.y + geometry.contentInsets.top) / rowHeight).rounded())
-                } action: { _, index in
-                    if modelWheelReady, rows.indices.contains(index), modelID != rows[index].id {
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+
+                    Button {
                         ClaudeHaptics.impact()
-                        modelID = rows[index].id
+                        store.toggleFavoriteModel(fav)
+                    } label: {
+                        ClaudeGlyph.starFilled.sized(15)
+                            .foregroundStyle(BoardTheme.accent)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消收藏 \(fav.displayName)")
                 }
-                .onChange(of: pendingScrollTarget) { _, target in
-                    guard let target, rows.contains(where: { $0.id == target }) else { return }
-                    withAnimation(.snappy(duration: 0.25)) {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                    pendingScrollTarget = nil
-                }
-                .task(id: rows.map(\.id)) {
-                    modelWheelReady = false
-                    alignSelection()
-                    await Task.yield()
-                    guard !Task.isCancelled, let modelID else { return }
-                    proxy.scrollTo(modelID, anchor: .center)
-                    pendingScrollTarget = nil
-                    try? await Task.sleep(for: .milliseconds(100))
-                    guard !Task.isCancelled else { return }
-                    modelWheelReady = true
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                if index + 1 < favorites.count {
+                    ClaudeDivider(leading: 40, trailing: 14)
                 }
             }
         }
+        .claudeCard()
     }
 
-    @ViewBuilder
-    private var thinkingWheel: some View {
-        if levels.isEmpty {
-            Text(selectedModel == nil ? "跟随默认" : "不支持")
-                .font(BoardFont.sans(14.5))
-                .foregroundStyle(ClaudePalette.tertiaryInk)
-                .frame(height: rowHeight * 3)
-                .frame(maxWidth: .infinity)
-        } else if levels.count == 1, let only = levels.first {
-            thinkingWheelRow(only) {}
-                .frame(height: rowHeight * 3)
-                .onAppear { thinking = only }
-        } else {
-            ScrollViewReader { proxy in
-                let currentLevels = levels
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(currentLevels) { level in
-                            thinkingWheelRow(level) {
-                                guard thinking != level else { return }
-                                ClaudeHaptics.impact()
-                                thinking = level
-                                withAnimation(.snappy(duration: 0.25)) {
-                                    proxy.scrollTo(level.id, anchor: .center)
-                                }
-                            }
+    private var providerSwitcher: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(readyEngines) { eng in
+                    let selected = activeEngine == eng.engine
+                    Button {
+                        guard activeEngine != eng.engine else { return }
+                        ClaudeHaptics.impact()
+                        activeEngine = eng.engine
+                        if !allowsDefaultModel {
+                            modelID = nil
+                        }
+                        Task { await store.loadModels(engine: eng.engine) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            CodeHarnessIcon(engine: eng.engine, driver: eng.driver, size: 13)
+                            Text(eng.label)
+                                .font(BoardFont.sans(12.5, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(
+                            selected ? ClaudePalette.composerPlusFill : ClaudePalette.surface,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(
+                                selected ? BoardTheme.accent.opacity(0.65) : ClaudePalette.border.opacity(0.75),
+                                lineWidth: 0.75
+                            )
                         }
                     }
-                    .scrollTargetLayout()
-                }
-                .contentMargins(.vertical, rowHeight, for: .scrollContent)
-                .scrollTargetBehavior(.viewAligned)
-                .scrollIndicators(.hidden)
-                .frame(height: rowHeight * 3)
-                .mask { wheelMask }
-                .onScrollGeometryChange(for: Int.self) { geometry in
-                    Int(((geometry.contentOffset.y + geometry.contentInsets.top) / rowHeight).rounded())
-                } action: { _, index in
-                    if thinkingWheelReady, currentLevels.indices.contains(index), thinking != currentLevels[index] {
-                        ClaudeHaptics.impact()
-                        thinking = currentLevels[index]
-                    }
-                }
-                .task(id: currentLevels.map(\.id)) {
-                    thinkingWheelReady = false
-                    alignThinkingSelection()
-                    await Task.yield()
-                    guard !Task.isCancelled, let target = displayedThinking else { return }
-                    proxy.scrollTo(target.id, anchor: .center)
-                    try? await Task.sleep(for: .milliseconds(100))
-                    guard !Task.isCancelled else { return }
-                    thinkingWheelReady = true
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
+            .padding(.horizontal, 2)
         }
     }
 
-    private var wheelMask: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .white, location: 0.28),
-                .init(color: .white, location: 0.72),
-                .init(color: .clear, location: 1)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
+    private var modelsCard: some View {
+        let models = filteredModels
+        return VStack(spacing: 0) {
+            if allowsDefaultModel {
+                let isDefaultSelected = (modelID?.isEmpty ?? true)
+                Button {
+                    ClaudeHaptics.impact()
+                    modelID = nil
+                    thinking = nil
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("默认模型")
+                                .font(BoardFont.sans(15, weight: isDefaultSelected ? .semibold : .regular))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Text("跟随 T3 当前 CLI 的默认设置")
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        Spacer(minLength: 8)
+                        if isDefaultSelected {
+                            ClaudeGlyph.check.sized(13)
+                                .foregroundStyle(BoardTheme.accent)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isDefaultSelected ? .isSelected : [])
 
-    private var displayedThinking: CodeThinkingLevel? {
-        if let thinking, levels.contains(thinking) { return thinking }
-        return levels.first
-    }
+                if !models.isEmpty {
+                    ClaudeDivider(leading: 14, trailing: 14)
+                }
+            }
 
-    private func alignSelection() {
-        let target = selectedModel?.fullId ?? (allowsDefaultModel && (modelID == nil || modelID == "") ? "" : choices.first?.id)
-        if modelID != target { modelID = target }
-    }
-
-    private func alignThinkingSelection() {
-        guard !levels.isEmpty else { return }
-        if let thinking, levels.contains(thinking) { return }
-        guard let fallback = levels.first(where: { $0 == .medium }) ?? levels.first(where: { $0 == .low }) ?? levels.first else {
-            return
-        }
-        thinking = fallback
-    }
-
-    private func modelWheelRow(_ choice: Choice, select: @escaping () -> Void) -> some View {
-        let selected = modelID == choice.id
-        return Button(action: select) {
-            Text(choice.title)
-                .font(BoardFont.sans(15.5, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if models.isEmpty {
+                HStack {
+                    if store.isModelsLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在读取 T3 模型列表…")
+                            .font(BoardFont.sans(14.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    } else {
+                        Button("重新载入模型") {
+                            Task { await store.loadModels(force: true, engine: activeEngine) }
+                        }
+                        .font(BoardFont.sans(14.5, weight: .medium))
+                        .foregroundStyle(BoardTheme.accent)
+                    }
+                    Spacer()
+                }
                 .padding(.horizontal, 14)
-                .frame(height: rowHeight)
-                .contentShape(Rectangle())
+                .frame(minHeight: 50)
+            } else {
+                ForEach(Array(models.enumerated()), id: \.element.fullId) { index, model in
+                    let selected = isModelSelected(model)
+                    let starred = store.isFavoriteModel(engine: activeEngine, modelID: model.fullId)
+                    HStack(spacing: 8) {
+                        Button {
+                            ClaudeHaptics.impact()
+                            if let provider = model.provider, !provider.isEmpty {
+                                activeEngine = provider
+                            }
+                            modelID = model.fullId
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.displayName)
+                                        .font(BoardFont.sans(15, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(ClaudePalette.ink)
+                                        .lineLimit(1)
+                                    Text(model.summaryDescription)
+                                        .font(BoardFont.sans(11.5))
+                                        .foregroundStyle(ClaudePalette.secondaryInk)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                if selected {
+                                    ClaudeGlyph.check.sized(13)
+                                        .foregroundStyle(BoardTheme.accent)
+                                }
+                            }
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+
+                        Button {
+                            ClaudeHaptics.impact()
+                            store.toggleFavoriteModel(engine: activeEngine, model: model)
+                        } label: {
+                            (starred ? ClaudeGlyph.starFilled : ClaudeGlyph.star).sized(15)
+                                .foregroundStyle(starred ? BoardTheme.accent : ClaudePalette.tertiaryInk)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(starred ? "取消收藏 \(model.displayName)" : "收藏 \(model.displayName)")
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+
+                    if index + 1 < models.count {
+                        ClaudeDivider(leading: 14, trailing: 14)
+                    }
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .id(choice.id)
+        .claudeCard()
     }
 
-    private func thinkingWheelRow(_ level: CodeThinkingLevel, select: @escaping () -> Void) -> some View {
-        let selected = displayedThinking == level
-        return Button(action: select) {
-            Text(level.title)
-                .font(BoardFont.sans(15, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .frame(height: rowHeight)
-                .contentShape(Rectangle())
+    private var thinkingBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ClaudeDivider(leading: 0, trailing: 0)
+            HStack(spacing: 10) {
+                Text("思考强度")
+                    .font(BoardFont.sans(12.5, weight: .medium))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    ForEach(levels) { level in
+                        let selected = displayedThinking == level
+                        Button {
+                            ClaudeHaptics.impact()
+                            thinking = level
+                        } label: {
+                            Text(level.title)
+                                .font(BoardFont.sans(13, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                                .background(
+                                    selected ? ClaudePalette.composerPlusFill : ClaudePalette.surface,
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(
+                                        selected ? BoardTheme.accent.opacity(0.65) : ClaudePalette.border.opacity(0.75),
+                                        lineWidth: 0.75
+                                    )
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 2)
+            .padding(.bottom, 12)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("思考强度，\(level.title)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .id(level.id)
+        .background(ClaudePalette.canvas)
     }
 }

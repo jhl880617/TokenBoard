@@ -227,7 +227,7 @@ struct CodeWorkspacesResponse: Codable, Sendable {
 
 struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     let id: String
-    let engine: String
+    var engine: String
     let cwd: String
     let projectName: String
     var title: String
@@ -265,6 +265,8 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var pinOrderKey: String? = nil
     /// 运行开始时间，用来在行尾走计时，和 T3 一致。
     var activityStartedAt: String? = nil
+    /// T3 原生 lineage.parentThreadId（当 relationshipToParent == "fork" 时有值）。
+    var forkParentId: String? = nil
 
     var engineDisplayName: String {
         if let engineLabel, !engineLabel.isEmpty { return engineLabel }

@@ -898,7 +898,11 @@ struct ClaudeConnectorsPage: View {
     private func t3Section(top: CGFloat) -> some View {
         if codeStore != nil {
             ClaudeSectionHeader(title: "T3 主机", leading: 20, top: top, bottom: 10)
-            T3ConnectionCard { codeStore?.notifyConfigurationChanged() }
+            T3ConnectionCard {
+                codeStore?.notifyConfigurationChanged()
+                onConnectionSaved()
+                Task { await dashboardStore.refresh() }
+            }
         }
     }
 

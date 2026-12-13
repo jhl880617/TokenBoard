@@ -10,6 +10,7 @@ struct DashboardView: View {
     var onDismissLANNotice: (() -> Void)?
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
+    @State private var showsT3Pairing = false
     var onOpenSidebar: (() -> Void)? = nil
     @State private var detailPeriod: UsagePeriod?
     @State private var showsPricingPage = false
@@ -52,7 +53,7 @@ struct DashboardView: View {
                     if stage == .unpaired && store.snapshot?.isDemo != true {
                         onboardingCard
                     } else if let snapshot = store.snapshot {
-                        UsageHeroSection(snapshot: snapshot) { selectedPeriod in
+                        UsageHeroSection(snapshot: snapshot, hideAmounts: hideAmounts) { selectedPeriod in
                             detailPeriod = selectedPeriod
                         }
                         if let directBalance = store.directBalance {
@@ -83,7 +84,7 @@ struct DashboardView: View {
                         if stage != .directOnly {
                             ClaudeSectionHeader(title: "积分与余额", leading: 4, top: 22, bottom: 8)
                             if !snapshot.balances.isEmpty {
-                                BalanceOverviewGrid(store: store, balances: snapshot.balances, hideAmounts: false)
+                                BalanceOverviewGrid(store: store, balances: snapshot.balances, hideAmounts: hideAmounts)
                             } else {
                                 Button {
                                     ClaudeHaptics.impact()
@@ -204,6 +205,13 @@ struct DashboardView: View {
         .sheet(isPresented: $showsLinkPairing) {
             CodeLinkPairingSheet { _ in onPaired?() }
         }
+        .sheet(isPresented: $showsT3Pairing) {
+            T3PairingSheet { onPaired?() }
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.hidden)
+                .presentationBackground(ClaudePalette.canvas)
+        }
         .sheet(isPresented: $showsSourcesSheet) {
             BalanceSourcesSheet(dashboardStore: store)
         }
@@ -222,7 +230,7 @@ struct DashboardView: View {
             Label { Text("连接你的 Mac") } icon: { ClaudeGlyph.laptop.sized(18) }
                 .font(BoardFont.sans(20, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
-            Text("在 Mac 终端运行 `tbcode link`，扫码或粘贴链接即可查看用量与额度。")
+            Text("直接配对 T3，或在 Mac 终端运行 `tbcode link` 扫码/粘贴链接查看用量与额度。")
                 .font(BoardFont.sans(14))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             CodePairingActions(
@@ -231,12 +239,23 @@ struct DashboardView: View {
             )
             Button {
                 ClaudeHaptics.impact()
+                showsT3Pairing = true
+            } label: {
+                Text("直接配对 T3（无需 tbcode）")
+                    .font(BoardFont.sans(14, weight: .medium))
+                    .foregroundStyle(BoardTheme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                ClaudeHaptics.impact()
                 onOpenChatChannel?()
             } label: {
                 Text("仅用手机直连 API 对话")
                     .font(BoardFont.sans(14))
                     .foregroundStyle(ClaudePalette.secondaryInk)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -254,7 +273,11 @@ struct DashboardView: View {
                                    action: onOpenConnectors)
                 .padding(.bottom, 14)
         } else {
-            if stage == .lanOnly && showLANNotice {
+            if stage == .t3Only && !T3Settings.hasRemoteRoute && showLANNotice {
+                ConnectionNoticeBanner(message: "当前 T3 仅局域网连接，离开 Wi-Fi 后将无法刷新 · 点击添加隧道线路",
+                                       action: onOpenConnectors, onDismiss: onDismissLANNotice)
+                    .padding(.bottom, 14)
+            } else if stage == .lanOnly && showLANNotice {
                 ConnectionNoticeBanner(message: ConnectionNoticeBanner.lanMessage,
                                        action: onOpenConnectors, onDismiss: onDismissLANNotice)
                     .padding(.bottom, 14)
@@ -307,10 +330,11 @@ struct UsageUpdatedFooter: View {
 }
 
 enum AppConnectionStage: Equatable {
-    case unpaired, directOnly, lanOnly, remoteReady
+    case unpaired, directOnly, t3Only, lanOnly, remoteReady
 
     static var current: Self {
         guard ConnectionSettings.configured else {
+            if T3Settings.isConfigured { return .t3Only }
             return DirectChatSettings.isConfigured ? .directOnly : .unpaired
         }
         let hasRemoteRoute = !ConnectionSettings.tailscaleURLText.isEmpty || !ConnectionSettings.tunnelURLText.isEmpty
@@ -553,12 +577,13 @@ private struct CompactBalanceRow: View {
 
 private struct UsageHeroSection: View {
     let snapshot: DashboardSnapshot
+    let hideAmounts: Bool
     let onOpenDetail: (UsagePeriod) -> Void
     @State private var period: UsagePeriod = .today
 
     var body: some View {
         if let usage = snapshot.usageSummary(for: period) {
-            UsageHero(summary: usage, period: $period, hideAmounts: false) {
+            UsageHero(summary: usage, period: $period, hideAmounts: hideAmounts) {
                 onOpenDetail(period)
             }
         }
@@ -952,6 +977,7 @@ struct BalanceCard: View {
 struct BalanceDetailView: View {
     let store: DashboardStore
     let account: BalanceAccount
+    @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     @Environment(\.dismiss) private var dismiss
     private var currentAccount: BalanceAccount {
         store.snapshot?.balances.first(where: { $0.id == account.id }) ?? account
@@ -960,7 +986,7 @@ struct BalanceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if store.snapshot?.isDemo == true { DemoNotice() }
-                BalanceCard(account: currentAccount, hideAmounts: false, showsTotal: true)
+                BalanceCard(account: currentAccount, hideAmounts: hideAmounts, showsTotal: true)
                 ClaudeSectionHeader(title: "详情", leading: 4, top: 2, bottom: 0)
                 ProviderDetailsCard(name: currentAccount.name, plan: currentAccount.plan,
                                     observedAt: currentAccount.observedAt, expiresAt: currentAccount.expiresAt)

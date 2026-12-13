@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from datetime import datetime, timezone
@@ -474,11 +475,12 @@ def parse_grok_cli_usage(output: str) -> dict | None:
     }
 
 
-def collect_grok_account(grok_cli: str | None = None, timeout: float = 8.0) -> dict | None:
+def collect_grok_account(grok_cli: str | None = None, timeout: float = 8.0, *, force: bool = False) -> dict | None:
     """只调用官方 `grok usage --json`；官方当前版本尚未对普通 shell 开放时直接不显示。"""
-    hit, cached = _cached("grok")
-    if hit:
-        return cached
+    if not force:
+        hit, cached = _cached("grok")
+        if hit:
+            return cached
     exe = grok_cli if grok_cli is not None else _grok_cli_path()
     if not exe or not os.access(exe, os.X_OK):
         return None
@@ -664,30 +666,36 @@ def _agy_refresh_worker() -> None:
     _AGY_STATE["updated"] = time.monotonic()
 
 
-def _agy_usage_cached(refresh_interval: float = 600.0) -> dict | None:
-    """agy 启动约 8 秒，故后台刷新 + 立即返回上次结果（首次调用返回中性骨架占位）。"""
+def _agy_usage_cached(refresh_interval: float = 180.0, *, force: bool = False) -> dict | None:
+    """agy 启动约 8 秒，默认后台刷新；手动强制刷新时短暂等待以返回最新额度。"""
     thread = _AGY_STATE.get("thread")
     if isinstance(thread, threading.Thread) and thread.is_alive():
+        if force:
+            thread.join(timeout=12.0)
         return _AGY_STATE.get("value")
     value = _AGY_STATE.get("value")
     updated = float(_AGY_STATE.get("updated") or 0)
-    if value is not None and time.monotonic() - updated < refresh_interval:
-        return value
-    if value is None and updated > 0 and time.monotonic() - updated < _ISSUE_CACHE_TTL:
-        issue = _AGY_STATE.get("issue")
-        if issue is not None:
-            return _account_issue("antigravity", "Antigravity", "", status_code=issue[0], status_message=issue[1])
+    if not force:
+        if value is not None and time.monotonic() - updated < refresh_interval:
+            return value
+        if value is None and updated > 0 and time.monotonic() - updated < _ISSUE_CACHE_TTL:
+            issue = _AGY_STATE.get("issue")
+            if issue is not None:
+                return _account_issue("antigravity", "Antigravity", "", status_code=issue[0], status_message=issue[1])
     if _agy_cli_path() is None:
         return value
     worker = threading.Thread(target=_agy_refresh_worker, name="antigravity-quota", daemon=True)
     _AGY_STATE["thread"] = worker
     worker.start()
+    if force:
+        worker.join(timeout=12.0)
+        return _AGY_STATE.get("value")
     return value
 
 
-def collect_antigravity_account() -> dict | None:
+def collect_antigravity_account(*, force: bool = False) -> dict | None:
     """只调用官方 `agy --output-format json -p /usage`，不触碰本地凭据文件或私有端点。"""
-    cli_account = _agy_usage_cached()
+    cli_account = _agy_usage_cached(force=force)
     if cli_account is not None:
         return cli_account
     if _agy_cli_path() is not None:
@@ -859,26 +867,30 @@ def collect_native_accounts(
     workbuddy_status_path: Path | None = None,
     include_workbuddy: bool = True,
     include_cli_accounts: bool = True,
+    force: bool = False,
 ) -> tuple[list[dict], list[dict], dict | None]:
-    """Collect real subscription quotas strictly via official CLIs and local files."""
-    accounts = []
-    codex = collect_codex_account(codex_cli=codex_cli, sessions_dir=codex_sessions_dir)
-    if codex is not None:
-        accounts.append(codex)
+    """Collect real subscription quotas in parallel strictly via official CLIs and local files."""
+    def _safe(fn):
+        try:
+            return fn()
+        except (OSError, ValueError):
+            return None
+
+    tasks: list[tuple[str, object]] = [
+        ("codex", lambda: collect_codex_account(codex_cli=codex_cli, sessions_dir=codex_sessions_dir)),
+    ]
     if include_cli_accounts:
-        for attempt in (
-            lambda: collect_grok_account(grok_cli=grok_cli),
-            collect_antigravity_account,
-        ):
-            try:
-                account = attempt()
-            except (OSError, ValueError):
-                account = None
+        tasks.append(("grok", lambda: collect_grok_account(grok_cli=grok_cli, force=force)))
+        tasks.append(("antigravity", lambda: collect_antigravity_account(force=force)))
+    tasks.append(("kiro", lambda: collect_kiro_account(kiro_cli=kiro_cli, kiro_dir=kiro_dir)))
+
+    accounts: list[dict] = []
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = [(name, pool.submit(_safe, fn)) for name, fn in tasks]
+        for _, future in futures:
+            account = future.result()
             if account is not None:
                 accounts.append(account)
-    kiro = collect_kiro_account(kiro_cli=kiro_cli, kiro_dir=kiro_dir)
-    if kiro is not None:
-        accounts.append(kiro)
 
     balances = []
     wb_snapshot = None

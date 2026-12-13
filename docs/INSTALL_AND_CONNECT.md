@@ -1,6 +1,6 @@
 # TokenBoard 安装与连接指南
 
-本指南适用于在全新 **Mac + iPhone** 上部署 TokenBoard：支持 **纯手机独立直连 Chat**（无需 Mac），也支持通过 **零第三方依赖 `tbcode` CLI** 守护同步本机 AI 用量、通用 API 余额 / 机场流量及远程 Code 同屏。
+本指南适用于在全新 **Mac + iPhone** 上部署 TokenBoard：支持 **纯手机独立直连 Chat**（无需 Mac），也支持通过 **零第三方依赖 `tbcode` CLI** 守护同步本机 AI 用量、通用 API 余额 / 流量订阅，并一键配对直连 Mac 上的 **T3** 远程编程。
 
 > **安全约定**：请勿将个人域名、内网 IP、订阅链接或 Bearer Token 写入源码目录；所有个人运行配置均存储在 `~/.config/tokenboard/` 与系统钥匙串。
 

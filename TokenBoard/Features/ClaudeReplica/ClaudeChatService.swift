@@ -177,8 +177,11 @@ enum ClaudeChatClient {
             return host
         }
         #endif
-        guard !ConnectionSettings.urlText.isEmpty,
-              let parts = URLComponents(string: ConnectionSettings.urlText),
+        let primaryURL = ConnectionSettings.urlText.isEmpty
+            ? (ConnectionSettings.resolvedCandidateURLs().first ?? "")
+            : ConnectionSettings.urlText
+        guard !primaryURL.isEmpty,
+              let parts = URLComponents(string: primaryURL),
               let host = parts.host else {
             return "未配置"
         }
@@ -359,17 +362,6 @@ enum ClaudeChatClient {
         case (_, .some): "api/v1/chat/completions/retry"
         default: "api/v1/chat/completions"
         }
-        var url = try await endpoint(basePath)
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            var items = comps.queryItems ?? []
-            items.append(URLQueryItem(name: "async", value: "1"))
-            comps.queryItems = items
-            if let updated = comps.url { url = updated }
-        }
-        var request = try authorizedRequest(url: url, method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 120
         let body = CompletionRequestBody(
             sessionId: sessionId,
             newSessionId: newSessionId,
@@ -385,9 +377,35 @@ enum ClaudeChatClient {
             toolAccessMode: toolAccessMode,
             projectInstructions: projectInstructions
         )
-        request.httpBody = try JSONEncoder().encode(body)
+        let encodedBody = try JSONEncoder().encode(body)
+        let routes = try await endpoints(basePath)
+        guard !routes.isEmpty else { throw ClaudeChatServiceError.notConfigured }
 
-        let (bytes, response) = try await send(request, using: gatewaySession.bytes(for:delegate:))
+        var responsePair: (URLSession.AsyncBytes, URLResponse)?
+        var lastRouteError: Error = ClaudeChatServiceError.notConfigured
+        for route in routes {
+            try Task.checkCancellation()
+            var url = route
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                var items = comps.queryItems ?? []
+                items.append(URLQueryItem(name: "async", value: "1"))
+                comps.queryItems = items
+                if let updated = comps.url { url = updated }
+            }
+            var request = try authorizedRequest(url: url, method: "POST")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            request.timeoutInterval = 120
+            request.httpBody = encodedBody
+            do {
+                responsePair = try await send(request, using: gatewaySession.bytes(for:delegate:))
+                break
+            } catch {
+                guard ConnectionRouter.canRepeatRequest("POST", after: error) else { throw error }
+                lastRouteError = error
+            }
+        }
+        guard let (bytes, response) = responsePair else { throw lastRouteError }
         guard let http = response as? HTTPURLResponse else {
             throw ClaudeChatServiceError.invalidResponse
         }
@@ -752,31 +770,40 @@ enum ClaudeChatClient {
 
 /// 本地 JSON 缓存（Application Support/claude_chat_cache.json），保证冷启动秒开最近会话。
 enum ClaudeChatLocalCache {
+    private static let ioQueue = DispatchQueue(label: "com.tokenboard.chat.cache-io", qos: .utility)
+
     private static var cacheURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("claude_chat_cache.json")
     }
 
     static func load() -> ClaudeChatCachePayload {
-        guard let data = try? Data(contentsOf: cacheURL) else {
-            return ClaudeChatCachePayload()
+        ioQueue.sync {
+            guard let data = try? Data(contentsOf: cacheURL) else {
+                return ClaudeChatCachePayload()
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return (try? decoder.decode(ClaudeChatCachePayload.self, from: data)) ?? ClaudeChatCachePayload()
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(ClaudeChatCachePayload.self, from: data)) ?? ClaudeChatCachePayload()
     }
 
     static func save(_ payload: ClaudeChatCachePayload) {
         let url = cacheURL
-        let folder = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(payload) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        ioQueue.async {
+            let folder = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(payload) else { return }
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     static func clear() {
-        try? FileManager.default.removeItem(at: cacheURL)
+        let url = cacheURL
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

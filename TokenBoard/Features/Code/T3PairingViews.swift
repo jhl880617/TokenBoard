@@ -473,9 +473,19 @@ struct T3ConnectionCard: View {
                 .frame(width: 24, height: 24)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 4) {
-                Text(isConfigured ? (T3Settings.label.isEmpty ? "T3" : T3Settings.label) : "尚未连接 T3")
-                    .font(BoardFont.sans(16, weight: .medium))
-                    .foregroundStyle(ClaudePalette.ink)
+                HStack(spacing: 6) {
+                    Text(isConfigured ? (T3Settings.label.isEmpty ? "T3" : T3Settings.label) : "尚未连接 T3")
+                        .font(BoardFont.sans(16, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                    if isConfigured, !T3Settings.serverVersion.isEmpty {
+                        Text("v\(T3Settings.serverVersion)")
+                            .font(BoardFont.mono(11))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ClaudePalette.composerPlusFill, in: Capsule())
+                    }
+                }
                 Text(subtitle)
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)

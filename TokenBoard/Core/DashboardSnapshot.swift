@@ -1,15 +1,20 @@
 import Foundation
 import Observation
+#if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+import WidgetKit
+#endif
 
 // The native app owns presentation. A future authenticated Mac API can replace
 // this repository without teaching the phone how to scan desktop session files.
 protocol SnapshotRepository: Sendable {
     func fetchSnapshot() async throws -> DashboardSnapshot
+    func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot
     func cachedSnapshot() async -> DashboardSnapshot?
     func cacheWarning() async -> String?
 }
 
 extension SnapshotRepository {
+    func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot { try await fetchSnapshot() }
     func cachedSnapshot() async -> DashboardSnapshot? { nil }
     func cacheWarning() async -> String? { nil }
 }
@@ -977,7 +982,10 @@ final class DashboardStore {
     init(repository: any SnapshotRepository) { self.repository = repository }
 
     func refresh() async {
-        await load()
+        while isLoading {
+            try? await Task.sleep(for: .milliseconds(80))
+        }
+        await load(force: true)
         manualRefreshCount += 1
     }
 
@@ -985,16 +993,15 @@ final class DashboardStore {
         while isLoading {
             try? await Task.sleep(for: .milliseconds(80))
         }
-        await load()
+        await load(force: true)
     }
 
-    func load() async {
+    func load(force: Bool = false) async {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
-        // T3 用量走手机自己的连接，不等它，拿到后界面自己会更新。
-        Task { await T3UsageStore.shared.refresh() }
+        async let t3Refresh: Void = T3UsageStore.shared.refresh(force: force)
         if usesGatewayRepository, !ConnectionSettings.configured {
             try? ConnectionSettings.importProvisionIfPresent()
         }
@@ -1002,21 +1009,26 @@ final class DashboardStore {
             remoteSnapshot = nil
             errorMessage = nil
             cacheWarningMessage = nil
+            async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll(force: force)
             if DirectChatSettings.isConfigured {
                 await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: nil)
             }
+            vpnBalances = await vpnRefresh
+            await t3Refresh
+            if let merged = snapshot, !merged.isDemo {
+                try? SharedStorage.save(merged)
+                WidgetCenter.shared.reloadAllTimelines()
+            }
             return
         }
-        #endif
-        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
-        async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll()
+        async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll(force: force)
         #endif
         if remoteSnapshot == nil {
             remoteSnapshot = await repository.cachedSnapshot()
             if snapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
         }
         do {
-            remoteSnapshot = try await repository.fetchSnapshot()
+            remoteSnapshot = try await repository.fetchSnapshot(force: force)
             errorMessage = snapshot?.isStale == true ? "后台暂时无法刷新，仍显示上次快照。" : nil
             cacheWarningMessage = await repository.cacheWarning()
         } catch is CancellationError {
@@ -1031,9 +1043,11 @@ final class DashboardStore {
             await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: remoteSnapshot)
         }
         vpnBalances = await vpnRefresh
+        await t3Refresh
         if let merged = snapshot, !merged.isDemo {
             // 小组件没有钥匙串里那套请求逻辑，直接复用合并后的快照。
             try? SharedStorage.save(merged)
+            WidgetCenter.shared.reloadAllTimelines()
         }
         #endif
     }

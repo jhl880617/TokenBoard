@@ -29,9 +29,21 @@ enum ClaudePathLinker {
         "LICENSE", "README", "CHANGELOG",
     ]
 
+    nonisolated(unsafe) private static let linkCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 300
+        return cache
+    }()
+
     /// - Parameter root: 会话项目根目录；给了才能解析相对路径（如 `TokenBoard/App/App.swift:12`）。
     static func link(_ text: String, root: String? = nil) -> String {
         guard text.contains("/") || text.contains("`") else { return text }
+        let cacheKey: NSString? = text.utf16.count <= 65_536
+            ? "\(root ?? "")\u{0}\(text)" as NSString
+            : nil
+        if let cacheKey, let cached = linkCache.object(forKey: cacheKey) {
+            return cached as String
+        }
         var output = ""
         for piece in splitFences(text) {
             switch piece {
@@ -40,6 +52,9 @@ enum ClaudePathLinker {
             case .plain(let raw):
                 output += linkPlain(raw, root: root)
             }
+        }
+        if let cacheKey {
+            linkCache.setObject(output as NSString, forKey: cacheKey)
         }
         return output
     }
@@ -110,8 +125,9 @@ enum ClaudePathLinker {
         let full = NSRange(location: 0, length: ns.length)
 
         // 先处理行内代码：内容像路径就整段变成链接（T3 同样把 `src/a.ts:12` 当链接）。
+        let inlineCodeMatches = inlineCodePattern.matches(in: text, range: full)
         var edits: [(NSRange, String)] = []
-        for match in inlineCodePattern.matches(in: text, range: full) {
+        for match in inlineCodeMatches {
             let inner = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
             guard let target = resolve(inner, root: root), let encoded = encode(target) else { continue }
             edits.append((match.range, "[\(inner)](\(scheme):\(encoded))"))
@@ -119,7 +135,7 @@ enum ClaudePathLinker {
 
         // 再处理裸路径：跳过已生成的链接、行内代码与既有 markdown 链接。
         let reserved = edits.map(\.0)
-            + inlineCodePattern.matches(in: text, range: full).map(\.range)
+            + inlineCodeMatches.map(\.range)
             + existingLinkPattern.matches(in: text, range: full).map(\.range)
         for match in barePathPattern.matches(in: text, range: full) {
             var range = match.range

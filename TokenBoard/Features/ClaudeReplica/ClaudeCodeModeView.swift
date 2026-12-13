@@ -34,10 +34,10 @@ struct ClaudeCodeModeView: View {
     @State private var showsEmptyProjects = false
     @State private var showsProjects = false
     @State private var showsNewSession = false
+    @State private var showsT3QRScanner = false
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
     @State private var showsPairing = false
-    @State private var pairedCommandCopied = false
 
     private struct ProjectOption: Identifiable {
         let id: String
@@ -106,14 +106,14 @@ struct ClaudeCodeModeView: View {
         ["working", "preparing", "approval", "input", "request"].contains(effectiveListStatus(session))
     }
 
-    private var sessionGroups: [SessionGroup] {
+    private func buildSessionGroups(from sessions: [CodeSessionSummary]) -> [SessionGroup] {
         let now = Date()
         var pinned: [CodeSessionSummary] = []
         var active: [CodeSessionSummary] = []
         var main: [CodeSessionSummary] = []
         var snoozed: [CodeSessionSummary] = []
         var settled: [CodeSessionSummary] = []
-        for session in filteredSessions {
+        for session in sessions {
             if session.pinnedAt != nil {
                 pinned.append(session)
             } else if isActiveAttention(session) {
@@ -274,6 +274,14 @@ struct ClaudeCodeModeView: View {
                 unconfiguredEmptyBody
             }
         }
+        .fullScreenCover(isPresented: $showsT3QRScanner) {
+            GenericQRScannerSheet(
+                title: "对准 T3 的配对二维码",
+                subtitle: "扫码后自动连接"
+            ) { scanned in
+                handleT3QRScanned(scanned)
+            }
+        }
         .fullScreenCover(isPresented: $showsQRScanner) {
             CodeQRScannerSheet(
                 onPaired: { _ in handleGatewayPaired() },
@@ -295,6 +303,13 @@ struct ClaudeCodeModeView: View {
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
+        }
+        .alert("操作未完成", isPresented: Binding(
+            get: { managementError != nil }, set: { if !$0 { managementError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(managementError ?? "")
         }
         .onChange(of: projectOptions.map(\.id)) { _, ids in
             // 项目被删除后不要把筛选停在一个已经不存在的项目上
@@ -378,18 +393,11 @@ struct ClaudeCodeModeView: View {
             get: { sessionToTrash != nil }, set: { if !$0 { sessionToTrash = nil } }
         ), presenting: sessionToTrash) { session in
             Button("取消", role: .cancel) {}
-            Button("移入废纸篓", role: .destructive) {
+            Button("删除", role: .destructive) {
                 performSessionAction { try await codeStore.manageSession(id: session.id, action: "trash") }
             }
         } message: { session in
-            Text("「\(sessionTitle(session))」将移入 Mac 废纸篓。")
-        }
-        .alert("会话操作未完成", isPresented: Binding(
-            get: { managementError != nil }, set: { if !$0 { managementError = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(managementError ?? "")
+            Text("「\(sessionTitle(session))」将从 T3 中删除，删除后无法恢复。")
         }
         .sheet(isPresented: $showsArchived) {
             CodeArchivedSheet(store: codeStore)
@@ -446,11 +454,11 @@ struct ClaudeCodeModeView: View {
                         }
                         .accessibilityHidden(true)
 
-                        Text("一次扫码，全部连好")
+                        Text("连接 Mac 上的 T3")
                             .font(BoardFont.sans(23, weight: .semibold))
                             .foregroundStyle(ClaudePalette.ink)
 
-                        Text("在 Mac 的「终端」运行一条命令，\n用 TokenBoard 扫一下终端里的二维码。")
+                        Text("在 Mac 打开 T3 生成配对二维码，\n扫码或输入一次性配对码即可直接同步会话与用量。")
                             .font(BoardFont.sans(14.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                             .multilineTextAlignment(.center)
@@ -461,14 +469,13 @@ struct ClaudeCodeModeView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         onboardingStep(
                             number: 1,
-                            title: "在 Mac 打开「终端」",
-                            detail: "输入下面这行命令，终端会显示配对二维码"
+                            title: "在 Mac 的 T3 里打开配对",
+                            detail: "生成一次性配对二维码或配对码"
                         )
-                        commandPill
                         onboardingStep(
                             number: 2,
-                            title: "用 TokenBoard 扫描二维码",
-                            detail: "用量、Chat 与 Code 一次性连上，不用再单独配对 T3"
+                            title: "用 TokenBoard 扫码连接",
+                            detail: "局域网或隧道直连 T3，无需额外安装网关"
                         )
                     }
                     .padding(18)
@@ -481,17 +488,17 @@ struct ClaudeCodeModeView: View {
                     .padding(.top, 24)
 
                     CodePairingActions(
-                        scanTitle: "扫码连接 Mac", linkTitle: "粘贴链接配对",
-                        onScan: { showsQRScanner = true }, onPaste: { showsLinkPairing = true }
+                        scanTitle: "扫码配对 T3", linkTitle: "输入配对码",
+                        onScan: { showsT3QRScanner = true }, onPaste: { showsPairing = true }
                     )
                     .frame(maxWidth: 280)
                     .padding(.top, 24)
 
                     Button {
                         ClaudeHaptics.impact()
-                        showsPairing = true
+                        showsQRScanner = true
                     } label: {
-                        Text("T3 已单独开好？手动配对 T3")
+                        Text("使用 tbcode 一次性配对（含 Chat 与扩展用量）")
                             .font(BoardFont.sans(13.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                             .padding(.horizontal, 14)
@@ -552,35 +559,30 @@ struct ClaudeCodeModeView: View {
         }
     }
 
-    private var commandPill: some View {
-        Button {
-            UIPasteboard.general.string = "tbcode link"
-            ClaudeHaptics.impact()
-            pairedCommandCopied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.6))
-                pairedCommandCopied = false
-            }
-        } label: {
-            HStack(spacing: 9) {
-                ClaudeGlyph.terminal.sized(13)
-                Text("tbcode link")
-                    .font(.system(size: 14, weight: .medium, design: .monospaced))
-                Spacer(minLength: 0)
-                Text(pairedCommandCopied ? "已复制" : "复制")
-                    .font(BoardFont.sans(12.5, weight: .medium))
-                    .foregroundStyle(pairedCommandCopied ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
-            }
-            .foregroundStyle(ClaudePalette.ink)
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background(ClaudePalette.composerPlusFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    private func handleT3QRScanned(_ raw: String) {
+        guard let parsed = T3PairingLink.parse(raw) else {
+            managementError = "无法识别这个二维码，请对准 T3 的配对二维码。"
+            return
         }
-        .buttonStyle(.plain)
+        let address = parsed.address ?? T3Settings.baseURLText
+        guard !address.isEmpty else {
+            showsPairing = true
+            return
+        }
+        Task {
+            do {
+                try await T3Settings.pair(baseURL: address, code: parsed.code)
+                ClaudeHaptics.impact()
+                codeStore.notifyConfigurationChanged()
+            } catch {
+                managementError = error.localizedDescription
+            }
+        }
     }
 
     private func handleGatewayPaired() {
         ClaudeHaptics.impact()
+        codeStore.notifyConfigurationChanged()
     }
 
     private var header: some View {
@@ -640,7 +642,7 @@ struct ClaudeCodeModeView: View {
         Divider()
         Button {
             ClaudeHaptics.impact()
-            showsQRScanner = true
+            showsT3QRScanner = true
         } label: {
             Label("扫码配对 T3", image: "CodeMenuQR")
         }
@@ -859,13 +861,15 @@ struct ClaudeCodeModeView: View {
 
     @ViewBuilder
     private var sessionsSection: some View {
+        let sessions = filteredSessions
+        let projectsByID = Dictionary(codeStore.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         HStack(spacing: 8) {
             Text(sectionTitle)
                 .font(BoardFont.sans(13.5))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             Spacer()
-            if !filteredSessions.isEmpty {
-                Text("\(filteredSessions.count) 个")
+            if !sessions.isEmpty {
+                Text("\(sessions.count) 个")
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.placeholderInk)
             }
@@ -877,23 +881,24 @@ struct ClaudeCodeModeView: View {
         if !codeStore.isConfigured {
             unconfiguredCard
                 .padding(.horizontal, 20)
-        } else if filteredSessions.isEmpty {
+        } else if sessions.isEmpty {
             emptyStateCard.padding(.horizontal, 20)
         } else {
-            let hasLeadingGroups = sessionGroups.contains { $0.id == "pinned" || $0.id == "active" }
-            ForEach(sessionGroups) { group in
+            let groups = buildSessionGroups(from: sessions)
+            let hasLeadingGroups = groups.contains { $0.id == "pinned" || $0.id == "active" }
+            ForEach(groups) { group in
                 if group.id == "pinned" {
                     groupHeader(group)
-                    pinnedSessionList(group.sessions)
+                    pinnedSessionList(group.sessions, projectsByID: projectsByID)
                 } else if group.id == "main" {
                     if hasLeadingGroups {
                         groupHeader(SessionGroup(id: "main", title: "全部会话", sessions: group.sessions))
                     }
-                    sessionList(group.sessions)
+                    sessionList(group.sessions, projectsByID: projectsByID)
                 } else {
                     groupHeader(group)
                     if isExpanded(group) {
-                        sessionList(group.sessions)
+                        sessionList(group.sessions, projectsByID: projectsByID)
                     }
                 }
             }
@@ -949,10 +954,10 @@ struct ClaudeCodeModeView: View {
         return "\(option.title) · 最近会话"
     }
 
-    private func pinnedSessionList(_ sessions: [CodeSessionSummary]) -> some View {
+    private func pinnedSessionList(_ sessions: [CodeSessionSummary], projectsByID: [String: CodeProject]) -> some View {
         VStack(spacing: 0) {
             ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
-                sessionRow(session, surfaceColor: ClaudePalette.surface)
+                sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.surface)
                 if index + 1 < sessions.count {
                     ClaudeDivider(leading: 42, trailing: 12)
                 }
@@ -965,23 +970,27 @@ struct ClaudeCodeModeView: View {
         .padding(.bottom, 6)
     }
 
-    private func sessionList(_ sessions: [CodeSessionSummary]) -> some View {
+    private func sessionList(_ sessions: [CodeSessionSummary], projectsByID: [String: CodeProject]) -> some View {
         LazyVStack(spacing: 1) {
             ForEach(sessions) { session in
-                sessionRow(session, surfaceColor: ClaudePalette.canvas)
+                sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.canvas)
             }
         }
         .padding(.horizontal, 20)
     }
 
-    private func sessionRow(_ session: CodeSessionSummary, surfaceColor: Color = ClaudePalette.canvas) -> some View {
+    private func sessionRow(
+        _ session: CodeSessionSummary,
+        projectsByID: [String: CodeProject],
+        surfaceColor: Color = ClaudePalette.canvas
+    ) -> some View {
         let previewColorScheme = colorScheme
         let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
         return Button {
             ClaudeHaptics.impact()
             onOpenSession(session.id)
         } label: {
-            sessionRowLabel(session, surfaceColor: surfaceColor)
+            sessionRowLabel(session, projectsByID: projectsByID, surfaceColor: surfaceColor)
         }
         .buttonStyle(.plain)
         .clipShape(shape)
@@ -1007,13 +1016,14 @@ struct ClaudeCodeModeView: View {
         return error
     }
 
-    private func projectFor(_ session: CodeSessionSummary) -> CodeProject? {
+    private func projectFor(_ session: CodeSessionSummary, in projectsByID: [String: CodeProject]?) -> CodeProject? {
         guard let projectId = session.projectId else { return nil }
+        if let projectsByID { return projectsByID[projectId] }
         return codeStore.projects.first { $0.id == projectId }
     }
 
-    private func projectDisplayName(_ session: CodeSessionSummary) -> String {
-        if let project = projectFor(session) { return project.displayTitle }
+    private func projectDisplayName(_ session: CodeSessionSummary, project: CodeProject?) -> String {
+        if let project { return project.displayTitle }
         if session.projectName == "No project" { return "无项目" }
         return session.projectName.isEmpty ? "未归属项目" : session.projectName
     }
@@ -1028,95 +1038,34 @@ struct ClaudeCodeModeView: View {
         return nil
     }
 
-    private func sessionRowLabel(_ session: CodeSessionSummary, surfaceColor: Color = ClaudePalette.canvas) -> some View {
-        let status = effectiveListStatus(session)
-        let isRunningRow = status == "working" || status == "preparing"
-        let isAttentionRow = ["approval", "input", "request"].contains(status)
-        let highlightRow = isRunningRow || isAttentionRow
-        let rowTint = isAttentionRow ? ClaudePalette.claudeCoral : BoardTheme.accent
-        let draftPreview = codeStore.draftPreview(for: session.id)
+    private func sessionRowLabel(
+        _ session: CodeSessionSummary,
+        projectsByID: [String: CodeProject]? = nil,
+        surfaceColor: Color = ClaudePalette.canvas
+    ) -> some View {
+        let project = projectFor(session, in: projectsByID)
         let treeStats = codeStore.workingTreeStats[session.cwd]
-        let addedLines = treeStats?.added ?? session.gitAdded
-        let removedLines = treeStats?.removed ?? session.gitRemoved
-
-        return HStack(spacing: 12) {
-            CodeHarnessIcon(engine: session.engine, driver: session.engineDriver)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    if session.unread == true {
-                        Circle()
-                            .fill(BoardTheme.accent)
-                            .frame(width: 7, height: 7)
-                            .accessibilityLabel("未读")
-                    }
-                    Text(BoardFont.mixedSans(sessionTitle(session), size: 16, weight: .medium))
-                        .font(BoardFont.sans(16, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .lineLimit(1)
-                }
-                HStack(spacing: 4) {
-                    if let error = rowSubtitleError(session) {
-                        Text(error)
-                            .lineLimit(1)
-                    } else if let draftPreview {
-                        Text("[草稿]")
-                            .font(BoardFont.sans(12, weight: .semibold))
-                            .foregroundStyle(BoardTheme.accent)
-                        Text(draftPreview)
-                            .lineLimit(1)
-                    } else {
-                        CodeProjectIconView(
-                            project: projectFor(session),
-                            fallbackName: projectDisplayName(session),
-                            size: 12
-                        )
-                        Text(projectDisplayName(session))
-                            .lineLimit(1)
-                        if let branch = session.gitBranch, !branch.isEmpty {
-                            Text("·")
-                                .foregroundStyle(ClaudePalette.placeholderInk)
-                            Text(branch)
-                                .lineLimit(1)
-                        }
-                        if addedLines > 0 { Text("+\(addedLines)").foregroundStyle(ClaudePalette.statusGreen) }
-                        if removedLines > 0 { Text("−\(removedLines)").foregroundStyle(ClaudePalette.destructive) }
-                    }
-                }
-                .font(BoardFont.sans(12))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-            }
-            Spacer(minLength: 4)
-            HStack(spacing: 6) {
-                if session.pinnedAt != nil {
-                    ClaudeGlyph.pinFilled.sized(11)
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .accessibilityLabel("已置顶")
-                }
-                if session.snoozedUntil != nil {
-                    ClaudeGlyph.history.sized(ClaudeGlyph.Size.inline)
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .accessibilityLabel("已设提醒")
-                }
-                statusTrailing(session)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, highlightRow ? 6 : 0)
-        .frame(minHeight: highlightRow ? 60 : 55)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-            shape.fill(surfaceColor)
-            if highlightRow {
-                shape
-                    .fill(rowTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
-                    .overlay {
-                        shape.strokeBorder(rowTint.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
-                    }
-            }
-        }
-        .padding(.vertical, highlightRow ? 2 : 0)
-        .contentShape(Rectangle())
+        return CodeSessionRowLabel(
+            title: sessionTitle(session),
+            engine: session.engine,
+            engineDriver: session.engineDriver,
+            listStatus: effectiveListStatus(session),
+            unread: session.unread == true,
+            errorText: rowSubtitleError(session),
+            draftPreview: codeStore.draftPreview(for: session.id),
+            project: project,
+            projectDisplayName: projectDisplayName(session, project: project),
+            gitBranch: session.gitBranch,
+            addedLines: treeStats?.added ?? session.gitAdded,
+            removedLines: treeStats?.removed ?? session.gitRemoved,
+            isPinned: session.pinnedAt != nil,
+            isSnoozed: session.snoozedUntil != nil,
+            activityStartedAt: session.activityStartedAt,
+            updatedAt: session.updatedAt,
+            surfaceColor: surfaceColor,
+            colorScheme: colorScheme
+        )
+        .equatable()
     }
 
     /// 行尾状态，文案与优先级照 T3 的 resolveThreadListStatus。
@@ -1187,7 +1136,7 @@ struct ClaudeCodeModeView: View {
 
     @ViewBuilder
     private func sessionSwiftUIMenu(_ session: CodeSessionSummary) -> some View {
-        let busy = session.running || session.awaitingApproval || session.activeClients > 0
+        let busy = session.running || session.awaitingApproval
         let archived = session.archived == true
         let pinned = session.pinnedAt != nil
         let snoozed = session.snoozedUntil != nil
@@ -1255,14 +1204,12 @@ struct ClaudeCodeModeView: View {
             Label(archived ? "取消归档" : "归档", image: "ClaudeIconArchive")
         }
         .disabled(busy && !archived)
-        if session.engine == "pi" {
-            Button(role: .destructive) {
-                sessionToTrash = session
-            } label: {
-                Label("删除", image: "ClaudeIconTrash")
-            }
-            .disabled(busy)
+        Button(role: .destructive) {
+            sessionToTrash = session
+        } label: {
+            Label("删除", image: "ClaudeIconTrash")
         }
+        .disabled(busy)
     }
 
     private func finishSearch() {
@@ -1397,6 +1344,194 @@ struct ClaudeCodeModeView: View {
     }
 }
 
+
+/// 独立 Equatable 会话行视图：无关状态变化（主机状态、其它项目 diff 等）时跳过未变更行的 body 重算。
+private struct CodeSessionRowLabel: View, Equatable {
+    let title: String
+    let engine: String
+    let engineDriver: String?
+    let listStatus: String
+    let unread: Bool
+    let errorText: String?
+    let draftPreview: String?
+    let project: CodeProject?
+    let projectDisplayName: String
+    let gitBranch: String?
+    let addedLines: Int
+    let removedLines: Int
+    let isPinned: Bool
+    let isSnoozed: Bool
+    let activityStartedAt: String?
+    let updatedAt: String
+    let surfaceColor: Color
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        let isRunningRow = listStatus == "working" || listStatus == "preparing"
+        let isAttentionRow = ["approval", "input", "request"].contains(listStatus)
+        let highlightRow = isRunningRow || isAttentionRow
+        let rowTint = isAttentionRow ? ClaudePalette.claudeCoral : BoardTheme.accent
+
+        return HStack(spacing: 12) {
+            CodeHarnessIcon(engine: engine, driver: engineDriver)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if unread {
+                        Circle()
+                            .fill(BoardTheme.accent)
+                            .frame(width: 7, height: 7)
+                            .accessibilityLabel("未读")
+                    }
+                    Text(BoardFont.mixedSans(title, size: 16, weight: .medium))
+                        .font(BoardFont.sans(16, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    if let errorText {
+                        Text(errorText)
+                            .lineLimit(1)
+                    } else if let draftPreview {
+                        Text("[草稿]")
+                            .font(BoardFont.sans(12, weight: .semibold))
+                            .foregroundStyle(BoardTheme.accent)
+                        Text(draftPreview)
+                            .lineLimit(1)
+                    } else {
+                        CodeProjectIconView(
+                            project: project,
+                            fallbackName: projectDisplayName,
+                            size: 12
+                        )
+                        Text(projectDisplayName)
+                            .lineLimit(1)
+                        if let gitBranch, !gitBranch.isEmpty {
+                            Text("·")
+                                .foregroundStyle(ClaudePalette.placeholderInk)
+                            Text(gitBranch)
+                                .lineLimit(1)
+                        }
+                        if addedLines > 0 { Text("+\(addedLines)").foregroundStyle(ClaudePalette.statusGreen) }
+                        if removedLines > 0 { Text("−\(removedLines)").foregroundStyle(ClaudePalette.destructive) }
+                    }
+                }
+                .font(BoardFont.sans(12))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                if isPinned {
+                    ClaudeGlyph.pinFilled.sized(11)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .accessibilityLabel("已置顶")
+                }
+                if isSnoozed {
+                    ClaudeGlyph.history.sized(ClaudeGlyph.Size.inline)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .accessibilityLabel("已设提醒")
+                }
+                statusTrailing
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, highlightRow ? 6 : 0)
+        .frame(minHeight: highlightRow ? 60 : 55)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+            shape.fill(surfaceColor)
+            if highlightRow {
+                shape
+                    .fill(rowTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
+                    .overlay {
+                        shape.strokeBorder(rowTint.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
+                    }
+            }
+        }
+        .padding(.vertical, highlightRow ? 2 : 0)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var statusTrailing: some View {
+        switch listStatus {
+        case "approval":
+            pill("待审批", tint: ClaudePalette.claudeCoral)
+        case "input":
+            pill("待回答", tint: ClaudePalette.claudeCoral)
+        case "request":
+            pill("待确认", tint: ClaudePalette.claudeCoral)
+        case "preparing":
+            HStack(spacing: 5) {
+                CodePulsingDot(color: BoardTheme.accent)
+                Text("准备中")
+                    .font(BoardFont.sans(11.5, weight: .semibold))
+            }
+            .foregroundStyle(BoardTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+            .accessibilityLabel("正在准备")
+        case "working":
+            HStack(spacing: 5) {
+                CodePulsingDot(color: BoardTheme.accent)
+                if let raw = activityStartedAt, !raw.isEmpty, let date = ClaudeDateParser.parse(raw) {
+                    Text(date, style: .timer)
+                        .font(BoardFont.mono(11.5, weight: .semibold))
+                        .monospacedDigit()
+                } else {
+                    Text("运行中")
+                        .font(BoardFont.sans(11.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(BoardTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+            .accessibilityLabel("运行中")
+        case "waiting":
+            Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+        case "failed":
+            ClaudeGlyph.alertCircle.sized(13)
+                .font(.system(size: 13))
+                .foregroundStyle(ClaudePalette.destructive)
+                .accessibilityLabel("失败")
+        case "limited":
+            Text("限额").font(BoardFont.sans(12, weight: .medium)).foregroundStyle(ClaudePalette.claudeCoral)
+        default:
+            if unread {
+                ClaudeGlyph.seal.sized(13)
+                    .font(.system(size: 13))
+                    .foregroundStyle(ClaudePalette.statusGreen)
+                    .accessibilityLabel("已完成，未读")
+            } else {
+                Text(Self.relativeTimeString(from: updatedAt))
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.placeholderInk)
+            }
+        }
+    }
+
+    private func pill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(BoardFont.sans(11.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
+            .background(Capsule().fill(tint.opacity(0.14)))
+    }
+
+    private static func relativeTimeString(from raw: String) -> String {
+        guard let date = ClaudeDateParser.parse(raw) else { return "" }
+        let interval = max(0, Date().timeIntervalSince(date))
+        if interval < 60 { return "刚刚" }
+        if interval < 3600 { return "\(Int(interval / 60)) 分钟前" }
+        if interval < 86400 { return "\(Int(interval / 3600)) 小时前" }
+        let days = Int(interval / 86400)
+        if days < 7 { return "\(days) 天前" }
+        return ClaudeDateParser.formatMonthDay(date)
+    }
+}
 
 struct CodeHarnessIcon: View {
     let engine: String

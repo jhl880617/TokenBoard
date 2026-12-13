@@ -107,7 +107,7 @@ enum CodeProjectGlyphs {
     }
 }
 
-/// 离屏把图片 / SVG 画成 PNG（WKWebView + canvas，避免 SVG 无法直接用 UIImage 解码）。
+/// 离屏把图片 / SVG 画成 PNG：位图直接用 UIImage 原生缩放（零 WKWebView），SVG 复用单个共享 WKWebView 串行渲染并落盘缓存。
 @MainActor
 enum CodeProjectIconRenderer {
     private final class NavigationWaiter: NSObject, WKNavigationDelegate {
@@ -124,17 +124,75 @@ enum CodeProjectIconRenderer {
     }
 
     private static let pixelSize: CGFloat = 96
+    private static var sharedWebView: WKWebView?
+    private static var isWebViewBusy = false
+    private static var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private static func acquireWebViewSlot() async {
+        if !isWebViewBusy {
+            isWebViewBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private static func releaseWebViewSlot() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            isWebViewBusy = false
+        }
+    }
+
+    private static func webViewInstance() -> WKWebView {
+        if let existing = sharedWebView { return existing }
+        let side = pixelSize
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: side, height: side),
+            configuration: WKWebViewConfiguration()
+        )
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        sharedWebView = webView
+        return webView
+    }
 
     static func render(data: Data) async -> UIImage? {
         guard !data.isEmpty else { return nil }
         let mime = mimeType(for: data)
         guard mime != "application/octet-stream" else { return nil }
-        return await render(source: "data:\(mime);base64,\(data.base64EncodedString())")
+        // 位图格式直接离屏原生解码并缩放，避免启动 WKWebView 造成主线程卡顿。
+        if mime != "image/svg+xml" {
+            let side = pixelSize
+            return await Task.detached(priority: .utility) {
+                Self.decodeRaster(data: data, side: side)
+            }.value
+        }
+        return await renderSVG(source: "data:\(mime);base64,\(data.base64EncodedString())")
     }
 
     static func render(svg: String) async -> UIImage? {
         guard let data = svg.data(using: .utf8) else { return nil }
         return await render(data: data)
+    }
+
+    nonisolated private static func decodeRaster(data: Data, side: CGFloat) -> UIImage? {
+        guard let source = UIImage(data: data), source.size.width > 0, source.size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+        return renderer.image { _ in
+            let scale = max(side / source.size.width, side / source.size.height)
+            let w = source.size.width * scale
+            let h = source.size.height * scale
+            source.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
+        }
     }
 
     static func mimeType(for data: Data) -> String {
@@ -149,18 +207,18 @@ enum CodeProjectIconRenderer {
         return "application/octet-stream"
     }
 
-    private static func render(source: String) async -> UIImage? {
+    private static func renderSVG(source: String) async -> UIImage? {
+        await acquireWebViewSlot()
+        defer { releaseWebViewSlot() }
+
         let side = pixelSize
-        let webView = WKWebView(
-            frame: CGRect(x: 0, y: 0, width: side, height: side),
-            configuration: WKWebViewConfiguration()
-        )
-        webView.isOpaque = false
-        webView.backgroundColor = .clear
-        webView.scrollView.backgroundColor = .clear
-        webView.scrollView.isScrollEnabled = false
+        let webView = webViewInstance()
         let waiter = NavigationWaiter()
         webView.navigationDelegate = waiter
+        defer {
+            webView.navigationDelegate = nil
+            webView.stopLoading()
+        }
         let html = """
         <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
         <body style="margin:0;padding:0;background:transparent;overflow:hidden;">
@@ -171,7 +229,6 @@ enum CodeProjectIconRenderer {
             waiter.continuation = continuation
             webView.loadHTMLString(html, baseURL: nil)
         }
-        defer { webView.stopLoading() }
         let result = try? await webView.callAsyncJavaScript(
             """
             return await new Promise((resolve) => {
@@ -215,7 +272,7 @@ enum CodeProjectIconRenderer {
     }
 }
 
-/// 项目图标缓存：favicon 字节与 lucide 渲染结果都只取一次。
+/// 项目图标缓存：favicon 字节与 lucide 渲染结果同时做内存与磁盘 PNG 缓存，冷启动不再重复起 WebKit。
 @MainActor
 @Observable
 final class CodeProjectIconCache {
@@ -227,6 +284,35 @@ final class CodeProjectIconCache {
     @ObservationIgnored private var loadingGlyphs: Set<String> = []
     @ObservationIgnored private var failedProjects: Set<String> = []
     @ObservationIgnored private var failedGlyphs: Set<String> = []
+
+    private static let diskDirectory: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("CodeProjectIcons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    nonisolated private static func diskURL(for cacheKey: String) -> URL {
+        // 稳定 FNV-1a 64-bit 哈希，避免特殊字符和超长文件名。
+        var hash: UInt64 = 14695981039346656037
+        for byte in cacheKey.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return diskDirectory.appendingPathComponent(String(format: "%016llx.png", hash))
+    }
+
+    nonisolated private static func loadFromDisk(cacheKey: String) -> UIImage? {
+        let url = diskURL(for: cacheKey)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
+    }
+
+    nonisolated private static func saveToDisk(_ image: UIImage, cacheKey: String) {
+        guard let data = image.pngData() else { return }
+        try? data.write(to: diskURL(for: cacheKey), options: .atomic)
+    }
 
     func image(for project: CodeProject) -> UIImage? {
         projectImages[project.iconCacheKey]
@@ -241,8 +327,15 @@ final class CodeProjectIconCache {
         guard projectImages[key] == nil, !loadingProjects.contains(key), !failedProjects.contains(key) else { return }
         if let faviconPath = project.faviconPath, !faviconPath.isEmpty {
             loadingProjects.insert(key)
+            let diskKey = "project|\(key)"
             Task {
                 defer { loadingProjects.remove(key) }
+                if let cached = await Task.detached(priority: .utility, operation: {
+                    Self.loadFromDisk(cacheKey: diskKey)
+                }).value {
+                    projectImages[key] = cached
+                    return
+                }
                 do {
                     let data = try await T3CodeBackend.shared.projectFaviconData(
                         workspaceRoot: project.workspaceRoot,
@@ -250,6 +343,7 @@ final class CodeProjectIconCache {
                     )
                     if let image = await CodeProjectIconRenderer.render(data: data) {
                         projectImages[key] = image
+                        Task.detached(priority: .utility) { Self.saveToDisk(image, cacheKey: diskKey) }
                     } else {
                         failedProjects.insert(key)
                     }
@@ -270,10 +364,18 @@ final class CodeProjectIconCache {
             return
         }
         loadingGlyphs.insert(key)
+        let diskKey = "glyph|\(key)"
         Task {
             defer { loadingGlyphs.remove(key) }
+            if let cached = await Task.detached(priority: .utility, operation: {
+                Self.loadFromDisk(cacheKey: diskKey)
+            }).value {
+                glyphImages[key] = cached
+                return
+            }
             if let image = await CodeProjectIconRenderer.render(svg: svg) {
                 glyphImages[key] = image
+                Task.detached(priority: .utility) { Self.saveToDisk(image, cacheKey: diskKey) }
             } else {
                 failedGlyphs.insert(key)
             }

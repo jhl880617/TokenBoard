@@ -26,6 +26,7 @@ struct ClaudeChatView: View {
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
     @State private var chatLanded = true
+    @State private var lastStreamScrollAt: Date = .distantPast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var responseDetails: ClaudeResponseDetailsRoute?
     @State private var messageSheet: ClaudeMessageSheet?
@@ -480,29 +481,43 @@ struct ClaudeChatView: View {
         }
     }
 
+    @ViewBuilder
+    private func messageRows(_ messages: ArraySlice<ClaudeChatMessage>) -> some View {
+        ForEach(messages) { message in
+            ClaudeMessageRow(
+                message: message,
+                isLastAssistant: message.id == lastAssistantId,
+                onRegenerate: {
+                    store.regenerateLastResponse()
+                },
+                onDetails: { kind in
+                    responseDetails = ClaudeResponseDetailsRoute(messageID: message.id, kind: kind)
+                },
+                onShare: { messageSheet = .share(message) },
+                onSelectText: { messageSheet = .selection(message) },
+                onEdit: store.canEdit(message) ? { edit(message) } : nil,
+                outgoingFrame: outgoing?.id == message.id ? { frame in
+                    outgoingTarget = frame
+                } : nil
+            )
+            .opacity(outgoing != nil && message.id == lastAssistantId ? 0 : 1)
+            .id(message.id)
+        }
+    }
+
     private var transcriptList: some View {
-        ScrollView {
+        let messages = transcriptMessages
+        return ScrollView {
             VStack(spacing: 0) {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    ForEach(transcriptMessages) { message in
-                        ClaudeMessageRow(
-                            message: message,
-                            isLastAssistant: message.id == lastAssistantId,
-                            onRegenerate: {
-                                store.regenerateLastResponse()
-                            },
-                            onDetails: { kind in
-                                responseDetails = ClaudeResponseDetailsRoute(messageID: message.id, kind: kind)
-                            },
-                            onShare: { messageSheet = .share(message) },
-                            onSelectText: { messageSheet = .selection(message) },
-                            onEdit: store.canEdit(message) ? { edit(message) } : nil,
-                            outgoingFrame: outgoing?.id == message.id ? { frame in
-                                outgoingTarget = frame
-                            } : nil
-                        )
-                        .opacity(outgoing != nil && message.id == lastAssistantId ? 0 : 1)
-                        .id(message.id)
+                Group {
+                    if messages.count <= 40 {
+                        VStack(alignment: .leading, spacing: 20) {
+                            messageRows(messages)
+                        }
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            messageRows(messages)
+                        }
                     }
                 }
                 .padding(.top, 10)
@@ -593,6 +608,9 @@ struct ClaudeChatView: View {
         }
         .onChange(of: store.messages.last?.content) { _, _ in
             guard autoScrollEnabled, store.isStreaming, editingMessage == nil, followsLatest, !isReadingWithGesture else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastStreamScrollAt) >= 0.09 else { return }
+            lastStreamScrollAt = now
             transcriptPosition.scrollTo(edge: .bottom)
         }
     }

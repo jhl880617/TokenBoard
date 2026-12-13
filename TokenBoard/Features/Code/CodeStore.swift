@@ -29,9 +29,9 @@ final class CodeStore {
     var queuedRuns: [CodeQueuedRun] = []
     var availableCommands: [CodeSlashCommand] = []
     var availableModels: [CodeModelOption] = []
-    var serverFavoriteModels: [CodeFavoriteModel] = []
-    var localFavoriteModels: [CodeFavoriteModel] = []
-    private var hiddenServerFavoriteIDs: Set<String> = []
+    /// 与 T3 `settings.favoriteModels` 双向同步的收藏模型列表（单一数据源，不再维护独立本地收藏）。
+    var favoriteModels: [CodeFavoriteModel] = []
+    var favoriteSyncError: String?
     var availableRuntimeModes: [String] = []
     var availableInteractionModes: [String] = []
     var gitSummary: CodeGitSummary?
@@ -52,8 +52,6 @@ final class CodeStore {
 
     private(set) var draftPreviews: [String: String] = [:]
     private static let draftsKey = "code.sessionDrafts.v1"
-    private static let localFavoritesKey = "code.localFavoriteModels.v1"
-    private static let hiddenServerFavoritesKey = "code.hiddenServerFavoriteIDs.v1"
 
     var workspaces: CodeWorkspacesResponse?
     var isWorkspacesLoading = false
@@ -86,6 +84,12 @@ final class CodeStore {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastSuccessfulRefreshAt: Date?
     @ObservationIgnored private var streamingAssistantID: String?
+    /// 流式输出增量缓冲（35ms 合并一次写入，避免每个 token 都触发全页 Markdown 重排）。
+    @ObservationIgnored private var pendingTextDeltas: [String: String] = [:]
+    @ObservationIgnored private var pendingThinkingDeltas: [String: String] = [:]
+    @ObservationIgnored private var pendingDeltaOrder: [String] = []
+    @ObservationIgnored private var pendingDeltaTimestamps: [String: String] = [:]
+    @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var hasPendingShellSync = false
     @ObservationIgnored private var sessionLoadGeneration: Int = 0
@@ -102,13 +106,6 @@ final class CodeStore {
     init() {
         liveDrafts = UserDefaults.standard.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
         draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
-        if let data = UserDefaults.standard.data(forKey: Self.localFavoritesKey),
-           let saved = try? JSONDecoder().decode([CodeFavoriteModel].self, from: data) {
-            localFavoriteModels = saved
-        }
-        if let hidden = UserDefaults.standard.stringArray(forKey: Self.hiddenServerFavoritesKey) {
-            hiddenServerFavoriteIDs = Set(hidden)
-        }
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-code-empty-demo") {
@@ -116,7 +113,7 @@ final class CodeStore {
         } else if args.contains("--claude-code-demo") || args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo") {
             isDebugDemoMode = true
             hostStatus = CodeDemoFixtures.demoHostStatus
-            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
+            favoriteModels = CodeDemoFixtures.demoFavoriteModels
             activeRouteLabel = "Tailscale"
             sessions = CodeDemoFixtures.demoSessions
             projects = CodeDemoFixtures.demoProjects
@@ -146,6 +143,7 @@ final class CodeStore {
             scheduledTasks = snapshot.scheduledTasks
             if let cachedStatus = snapshot.hostStatus { hostStatus = cachedStatus }
             if let cachedModels = snapshot.availableModels, !cachedModels.isEmpty { availableModels = cachedModels }
+            if let cachedFavorites = snapshot.favoriteModels, !cachedFavorites.isEmpty { favoriteModels = cachedFavorites }
         }
     }
 
@@ -356,7 +354,7 @@ final class CodeStore {
     private func scheduleShellSync() {
         hasPendingShellSync = true
         shellSyncTask?.cancel()
-        let delayMs = activeSession == nil ? 500 : 2500
+        let delayMs = activeSession == nil ? 80 : 600
         shellSyncTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled else { return }
@@ -380,6 +378,9 @@ final class CodeStore {
         if sessionsChanged { sessions = nextSessions }
         if let nextProjects = snapshot.list.projects, nextProjects != projects {
             projects = nextProjects
+        }
+        if favoriteModels != snapshot.favoriteModels {
+            favoriteModels = snapshot.favoriteModels
         }
         if statusError != nil { statusError = nil }
 
@@ -435,7 +436,6 @@ final class CodeStore {
 
     private func fetchIndex(generation: Int, force: Bool) async {
         async let statusFailure = updateHostStatus(generation: generation)
-        async let archivedFetch: [CodeSessionSummary]? = try? await T3CodeBackend.shared.archivedSessions()
         var listFailure: String?
         do {
             let list = try await T3CodeBackend.shared.listSessions(engine: "all", force: force)
@@ -455,10 +455,17 @@ final class CodeStore {
         } catch {
             listFailure = error.localizedDescription
         }
-        if let archived = await archivedFetch, !Task.isCancelled, refreshGeneration == generation {
-            self.archivedSessions = archived
-        }
         let hostFailure = await statusFailure
+        if listFailure == nil, force || archivedSessions.isEmpty {
+            Task { [weak self] in
+                guard let archived = try? await T3CodeBackend.shared.archivedSessions(),
+                      let self, self.refreshGeneration == generation else { return }
+                if self.archivedSessions != archived {
+                    self.archivedSessions = archived
+                    self.persistIndexSnapshot()
+                }
+            }
+        }
         guard !Task.isCancelled, refreshGeneration == generation else { return }
         statusError = listFailure ?? hostFailure
         if let failure = listFailure ?? hostFailure, !linkPhase.isBusy {
@@ -468,6 +475,7 @@ final class CodeStore {
         if listFailure == nil {
             persistIndexSnapshot()
             schedulePreload()
+            Task { [weak self] in await self?.loadFavoriteModels() }
         }
     }
 
@@ -531,29 +539,18 @@ final class CodeStore {
     }
 
     private var modelsEngine: String?
-
-    var favoriteModels: [CodeFavoriteModel] {
-        var result: [CodeFavoriteModel] = []
-        var seen = Set<String>()
-        for item in serverFavoriteModels where !hiddenServerFavoriteIDs.contains(item.id) {
-            if seen.insert(item.id).inserted { result.append(item) }
-        }
-        for item in localFavoriteModels {
-            if seen.insert(item.id).inserted { result.append(item) }
-        }
-        return result
-    }
+    @ObservationIgnored private var favoriteSyncTask: Task<Void, Never>?
 
     func loadFavoriteModels() async {
         #if DEBUG
         if isDebugDemoMode {
-            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
+            favoriteModels = CodeDemoFixtures.demoFavoriteModels
             return
         }
         #endif
         guard isConfigured else { return }
         if let remote = try? await T3CodeBackend.shared.listFavoriteModels() {
-            serverFavoriteModels = remote
+            if favoriteModels != remote { favoriteModels = remote }
         }
     }
 
@@ -577,31 +574,61 @@ final class CodeStore {
     func toggleFavoriteModel(engine: String?, model: CodeModelOption) {
         let resolvedEngine = model.provider ?? engine ?? activeSession?.engine ?? ""
         guard !resolvedEngine.isEmpty else { return }
-        let key = "\(resolvedEngine)/\(model.id)"
-        let isServer = serverFavoriteModels.contains { $0.id == key }
+        let driver = hostStatus?.engines.first(where: { $0.engine == resolvedEngine })?.driver
+        let item = CodeFavoriteModel(
+            engine: resolvedEngine,
+            modelId: model.id,
+            name: model.displayName,
+            driver: driver,
+            isFromServer: true
+        )
+        toggleFavoriteModel(item)
+    }
 
-        if isFavoriteModel(engine: resolvedEngine, modelID: model.fullId) {
-            localFavoriteModels.removeAll { $0.id == key }
-            if isServer { hiddenServerFavoriteIDs.insert(key) }
+    /// 直接读写 T3 `settings.favoriteModels`：先乐观更新界面，再通过 `server.updateSettings` 写回 T3，失败时回滚并提示原因。
+    func toggleFavoriteModel(_ item: CodeFavoriteModel) {
+        let previous = favoriteModels
+        var next = favoriteModels
+        if let existingIndex = next.firstIndex(where: { $0.id == item.id }) {
+            next.remove(at: existingIndex)
         } else {
-            hiddenServerFavoriteIDs.remove(key)
-            if !isServer && !localFavoriteModels.contains(where: { $0.id == key }) {
-                let driver = hostStatus?.engines.first(where: { $0.engine == resolvedEngine })?.driver
-                localFavoriteModels.append(
-                    CodeFavoriteModel(
-                        engine: resolvedEngine,
-                        modelId: model.id,
-                        name: model.displayName,
-                        driver: driver,
-                        isFromServer: false
-                    )
-                )
+            next.append(item)
+        }
+        favoriteSyncError = nil
+        favoriteModels = next
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured else {
+            favoriteModels = previous
+            favoriteSyncError = "尚未连接 T3，无法同步收藏模型。"
+            return
+        }
+        favoriteSyncTask?.cancel()
+        favoriteSyncTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let synced = try await T3CodeBackend.shared.updateFavoriteModels(next)
+                guard !Task.isCancelled else { return }
+                self.favoriteModels = synced
+                self.favoriteSyncError = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.favoriteModels = previous
+                let raw = error.localizedDescription
+                if raw.localizedCaseInsensitiveContains("settings:write")
+                    || raw.localizedCaseInsensitiveContains("scope")
+                    || raw.localizedCaseInsensitiveContains("403")
+                    || raw.localizedCaseInsensitiveContains("unauthorized")
+                    || raw.localizedCaseInsensitiveContains("forbidden") {
+                    self.favoriteSyncError = "当前 T3 配对令牌缺少「修改 T3 设置」权限，请重新配对后再修改收藏。"
+                } else {
+                    self.favoriteSyncError = "收藏同步到 T3 失败：\(raw)"
+                }
             }
         }
-        if let data = try? JSONEncoder().encode(localFavoriteModels) {
-            UserDefaults.standard.set(data, forKey: Self.localFavoritesKey)
-        }
-        UserDefaults.standard.set(Array(hiddenServerFavoriteIDs), forKey: Self.hiddenServerFavoritesKey)
     }
 
     func loadModels(force: Bool = false, engine explicitEngine: String? = nil) async {
@@ -609,7 +636,7 @@ final class CodeStore {
         #if DEBUG
         if isDebugDemoMode {
             availableModels = Self.debugModels
-            serverFavoriteModels = CodeDemoFixtures.demoFavoriteModels
+            favoriteModels = CodeDemoFixtures.demoFavoriteModels
             return
         }
         #endif
@@ -684,6 +711,7 @@ final class CodeStore {
             scheduledTasks: scheduledTasks,
             hostStatus: hostStatus,
             availableModels: availableModels.isEmpty ? nil : availableModels,
+            favoriteModels: favoriteModels.isEmpty ? nil : favoriteModels,
             savedAt: Date()
         )
         Task.detached(priority: .utility) {
@@ -1244,8 +1272,19 @@ final class CodeStore {
     func updateConfig(model: String? = nil, thinkingLevel: String? = nil, title: String? = nil) async {
         guard let sid = activeSession?.id else { return }
         let normalizedThinking: String? = thinkingLevel.flatMap { $0.isEmpty ? nil : $0 }
+        let switchedEngine: CodeEngineStatus? = {
+            guard let model, let slash = model.firstIndex(of: "/") else { return nil }
+            let prefix = String(model[..<slash])
+            guard !prefix.isEmpty, prefix != activeSession?.engine else { return nil }
+            return hostStatus?.engines.first(where: { $0.engine == prefix })
+        }()
         #if DEBUG
         if isDebugDemoMode {
+            if let switchedEngine {
+                activeSession?.engine = switchedEngine.engine
+                activeSession?.engineLabel = switchedEngine.label
+                activeSession?.engineDriver = switchedEngine.driver
+            }
             if let model { activeSession?.model = model }
             if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
             if let title { activeSession?.title = title }
@@ -1260,13 +1299,26 @@ final class CodeStore {
                 title: title
             )
             guard activeSession?.id == sid else { return }
+            if let switchedEngine {
+                activeSession?.engine = switchedEngine.engine
+                activeSession?.engineLabel = switchedEngine.label
+                activeSession?.engineDriver = switchedEngine.driver
+            }
             if let model { activeSession?.model = model }
             if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
             if let title { activeSession?.title = title }
             if let i = sessions.firstIndex(where: { $0.id == sid }) {
+                if let switchedEngine {
+                    sessions[i].engine = switchedEngine.engine
+                    sessions[i].engineLabel = switchedEngine.label
+                    sessions[i].engineDriver = switchedEngine.driver
+                }
                 if let model { sessions[i].model = model }
                 if thinkingLevel != nil { sessions[i].thinkingLevel = normalizedThinking }
                 if let title { sessions[i].title = title }
+            }
+            if switchedEngine != nil {
+                loadSessionResources(for: sid, generation: sessionLoadGeneration)
             }
         } catch {
             if activeSession?.id == sid { sessionError = error.localizedDescription }
@@ -1279,6 +1331,9 @@ final class CodeStore {
     private static let forkParentsKey = "code.forkParents"
 
     var forkParentId: String? {
+        if let nativeParent = activeSession?.forkParentId, !nativeParent.isEmpty {
+            return nativeParent
+        }
         guard let id = activeSession?.id else { return nil }
         return UserDefaults.standard.dictionary(forKey: Self.forkParentsKey)?[id] as? String
     }
@@ -1647,6 +1702,7 @@ final class CodeStore {
     }
 
     private func stopEventStream() {
+        flushPendingDeltas()
         streamTask?.cancel()
         streamTask = nil
     }
@@ -1692,6 +1748,9 @@ final class CodeStore {
     private func handleSSEEvent(_ evt: CodeSSEEvent) {
         if let seq = evt.seq {
             latestSeq = max(latestSeq, seq)
+        }
+        if evt.type != "thinking_delta" && evt.type != "text_delta" && evt.type != "heartbeat" {
+            flushPendingDeltas()
         }
         let payload = evt.data?.objectValue ?? [:]
         switch evt.type {
@@ -1773,18 +1832,12 @@ final class CodeStore {
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
             let delta = payload["delta"]?.stringValue ?? ""
             guard !delta.isEmpty else { return }
-            ensureAssistantItem(id: mid, timestamp: evt.timestamp)
-            if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                updateStreamingItem(at: idx) { $0.thinking += delta }
-            }
+            enqueueDelta(messageId: mid, thinking: delta, timestamp: evt.timestamp)
         case "text_delta":
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
             let delta = payload["delta"]?.stringValue ?? ""
             guard !delta.isEmpty else { return }
-            ensureAssistantItem(id: mid, timestamp: evt.timestamp)
-            if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                updateStreamingItem(at: idx) { $0.text += delta }
-            }
+            enqueueDelta(messageId: mid, text: delta, timestamp: evt.timestamp)
         case "assistant_done":
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
             ensureAssistantItem(id: mid, timestamp: evt.timestamp)
@@ -1848,7 +1901,8 @@ final class CodeStore {
                 ? timeline.lastIndex { $0.role == "user" && $0.runId == item.runId && $0.text == item.text }
                 : nil
             if let idx = duplicate ?? timeline.lastIndex(where: { $0.id == item.id }) {
-                let previousOrdinal = timeline[idx].ordinal
+                let existing = timeline[idx]
+                let previousOrdinal = existing.ordinal
                 if let ord = ordinal, ord != previousOrdinal {
                     timeline.remove(at: idx)
                     if let insertIdx = timeline.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
@@ -1856,6 +1910,13 @@ final class CodeStore {
                     } else {
                         timeline.append(item)
                     }
+                } else if existing.role == item.role,
+                          existing.itemKind == item.itemKind,
+                          existing.phase == item.phase,
+                          existing.delivery == item.delivery,
+                          existing.toolCall == nil,
+                          item.toolCall == nil {
+                    updateStreamingItem(at: idx) { $0 = item }
                 } else {
                     timeline[idx] = item
                 }
@@ -1926,6 +1987,54 @@ final class CodeStore {
             }
         default:
             break
+        }
+    }
+
+    private func enqueueDelta(messageId: String, text: String = "", thinking: String = "", timestamp: String?) {
+        if !pendingDeltaOrder.contains(messageId) {
+            pendingDeltaOrder.append(messageId)
+        }
+        if let timestamp, pendingDeltaTimestamps[messageId] == nil {
+            pendingDeltaTimestamps[messageId] = timestamp
+        }
+        if !text.isEmpty {
+            pendingTextDeltas[messageId, default: ""] += text
+        }
+        if !thinking.isEmpty {
+            pendingThinkingDeltas[messageId, default: ""] += thinking
+        }
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(35))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingDeltas()
+        }
+    }
+
+    private func flushPendingDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard !pendingDeltaOrder.isEmpty else { return }
+        let order = pendingDeltaOrder
+        let texts = pendingTextDeltas
+        let thinkings = pendingThinkingDeltas
+        let timestamps = pendingDeltaTimestamps
+        pendingDeltaOrder.removeAll(keepingCapacity: true)
+        pendingTextDeltas.removeAll(keepingCapacity: true)
+        pendingThinkingDeltas.removeAll(keepingCapacity: true)
+        pendingDeltaTimestamps.removeAll(keepingCapacity: true)
+
+        for mid in order {
+            let textDelta = texts[mid] ?? ""
+            let thinkingDelta = thinkings[mid] ?? ""
+            guard !textDelta.isEmpty || !thinkingDelta.isEmpty else { continue }
+            ensureAssistantItem(id: mid, timestamp: timestamps[mid])
+            if let idx = timeline.lastIndex(where: { $0.id == mid }) {
+                updateStreamingItem(at: idx) {
+                    if !thinkingDelta.isEmpty { $0.thinking += thinkingDelta }
+                    if !textDelta.isEmpty { $0.text += textDelta }
+                }
+            }
         }
     }
 

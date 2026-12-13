@@ -8,6 +8,7 @@ struct CodeCachedIndexSnapshot: Codable, Sendable {
     var scheduledTasks: [CodeScheduledTask]
     var hostStatus: CodeHostStatus? = nil
     var availableModels: [CodeModelOption]? = nil
+    var favoriteModels: [CodeFavoriteModel]? = nil
     var savedAt: Date
 }
 

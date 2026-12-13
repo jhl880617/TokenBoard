@@ -32,6 +32,7 @@ struct ClaudeReplicaRootView: View {
     @State private var dismissedLANNotice = false
     @State private var connectionStage = AppConnectionStage.unpaired
     @State private var gatewayConfigured = ConnectionSettings.configured
+    @State private var t3Configured = T3Settings.isConfigured
     @AppStorage("tokenboard.onboarding.chatSetupCompleted") private var chatSetupCompleted = false
     @AppStorage("tokenboard.onboarding.inProgress") private var onboardingInProgress = false
 
@@ -59,6 +60,7 @@ struct ClaudeReplicaRootView: View {
                     codeStore: codeStore,
                     dashboardStore: dashboardStore,
                     onGatewayConfigured: { gatewayConfigured = true },
+                    onT3OnlyPaired: { finishT3OnlyOnboarding() },
                     onFinished: { finishOnboarding() }
                 )
             } else {
@@ -162,6 +164,8 @@ struct ClaudeReplicaRootView: View {
             codeStore.handleScenePhaseChange(phase)
             if phase == .active {
                 gatewayConfigured = ConnectionSettings.configured
+                t3Configured = T3Settings.isConfigured
+                connectionStage = .current
             }
         }
         .task {
@@ -186,11 +190,14 @@ struct ClaudeReplicaRootView: View {
             settingsEntry = nil
             connectionStage = .current
             gatewayConfigured = ConnectionSettings.configured
+            t3Configured = T3Settings.isConfigured
             Task { await dashboardStore.load() }
         }) {
             ClaudeSettingsSheet(store: store, dashboardStore: dashboardStore, quotaReminders: quotaReminders,
                                 codeStore: codeStore, initialRoute: settingsEntry, onConnectionSaved: {
                                     connectionStage = .current
+                                    gatewayConfigured = ConnectionSettings.configured
+                                    t3Configured = T3Settings.isConfigured
                                     dismissedLANNotice = false
                                 })
                 .environment(\.colorScheme, colorScheme)
@@ -324,13 +331,20 @@ struct ClaudeReplicaRootView: View {
     }
 
     private var showsOnboarding: Bool {
-        !gatewayConfigured || !chatSetupCompleted
+        (!gatewayConfigured && !t3Configured) || !chatSetupCompleted
     }
 
     private func resolveOnboarding() {
         gatewayConfigured = ConnectionSettings.configured
+        t3Configured = T3Settings.isConfigured
         guard !chatSetupCompleted else {
             onboardingInProgress = false
+            return
+        }
+        if t3Configured && !gatewayConfigured && !onboardingInProgress {
+            chatSetupCompleted = true
+            onboardingInProgress = false
+            store.mode = .code
             return
         }
         if gatewayConfigured, !onboardingInProgress, hasExistingChatData {
@@ -350,17 +364,36 @@ struct ClaudeReplicaRootView: View {
         return false
     }
 
+    private func finishT3OnlyOnboarding() {
+        chatSetupCompleted = true
+        onboardingInProgress = false
+        gatewayConfigured = ConnectionSettings.configured
+        t3Configured = T3Settings.isConfigured
+        connectionStage = .current
+        dismissedLANNotice = false
+        store.mode = .code
+        codeStore.notifyConfigurationChanged()
+        Task {
+            await dashboardStore.refresh()
+        }
+    }
+
     private func finishOnboarding() {
         chatSetupCompleted = true
         onboardingInProgress = false
         gatewayConfigured = ConnectionSettings.configured
+        t3Configured = T3Settings.isConfigured
         connectionStage = .current
         dismissedLANNotice = false
-        store.mode = .chat
+        store.mode = gatewayConfigured ? .chat : .code
         Task {
-            async let health: Void = store.checkHealth(force: true)
-            async let dashboard: Void = dashboardStore.refresh()
-            _ = await (health, dashboard)
+            if gatewayConfigured {
+                async let health: Void = store.checkHealth(force: true)
+                async let dashboard: Void = dashboardStore.refresh()
+                _ = await (health, dashboard)
+            } else {
+                await dashboardStore.refresh()
+            }
         }
     }
 
@@ -405,7 +438,7 @@ struct ClaudeReplicaRootView: View {
                     pushPage { store.mode = .codeSession(sid) }
                 },
                 onOpenConnectors: { showSettings(.connectors) },
-                showsLANNotice: connectionStage == .lanOnly && !dismissedLANNotice,
+                showsLANNotice: (connectionStage == .lanOnly || (connectionStage == .t3Only && !T3Settings.hasRemoteRoute)) && !dismissedLANNotice,
                 onDismissLANNotice: { dismissedLANNotice = true }
             )
         case .codeSession(let sid):

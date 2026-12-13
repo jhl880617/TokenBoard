@@ -9,12 +9,14 @@ struct TokenBoardOnboardingView: View {
     @Bindable var codeStore: CodeStore
     let dashboardStore: DashboardStore
     let onGatewayConfigured: () -> Void
+    var onT3OnlyPaired: (() -> Void)? = nil
     let onFinished: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var step: Step = .connect
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
+    @State private var showsT3Pairing = false
     @State private var commandCopied = false
     @State private var didPrepare = false
     @State private var gatewayState = ServiceState.waiting
@@ -95,6 +97,16 @@ struct TokenBoardOnboardingView: View {
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
+        .sheet(isPresented: $showsT3Pairing) {
+            T3PairingSheet {
+                onT3OnlyPaired?()
+            }
+            .environment(\.colorScheme, colorScheme)
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.hidden)
+            .presentationBackground(ClaudePalette.canvas)
+        }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--debug-auto-pair") {
@@ -104,6 +116,8 @@ struct TokenBoardOnboardingView: View {
             if ConnectionSettings.configured {
                 onGatewayConfigured()
                 await prepare()
+            } else if T3Settings.isConfigured {
+                onT3OnlyPaired?()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tokenboardGatewayPairingCompleted)) { _ in
@@ -200,7 +214,20 @@ struct TokenBoardOnboardingView: View {
                     .frame(maxWidth: 300)
                     .padding(.top, 24)
 
-                    Text("配对成功后会自动打开用量、Chat 和 Code。")
+                    Button {
+                        ClaudeHaptics.impact()
+                        showsT3Pairing = true
+                    } label: {
+                        Text("仅连接 T3（无需 tbcode）")
+                            .font(BoardFont.sans(14, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .frame(maxWidth: 300, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 6)
+
+                    Text("配对 Mac 可同时开启用量、Chat 与 Code；仅连 T3 也可独立使用 Code 与原生用量。")
                         .font(BoardFont.sans(12.5))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
                         .multilineTextAlignment(.center)

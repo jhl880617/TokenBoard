@@ -567,7 +567,7 @@ actor ConnectionRouter {
         let key = Self.selection(urls: urls, lanURLs: lanURLs, cellularOnly: cellularOnly,
                                  mode: ConnectionSettings.routeMode, preferLAN: ConnectionSettings.preferLANWhenAvailable)
         guard !key.urls.isEmpty else { return [] }
-        if let cached, cached.0 == key, Date().timeIntervalSince(cached.1) < 40 { return cached.2 }
+        if let cached, cached.0 == key, Date().timeIntervalSince(cached.1) < 180 { return cached.2 }
         if let pending, pending.key == key, pending.generation == generation {
             let result = await pending.task.value
             return pending.generation == generation ? result : await candidates()
@@ -674,6 +674,10 @@ actor RemoteSnapshotRepository: SnapshotRepository {
     }
 
     func fetchSnapshot() async throws -> DashboardSnapshot {
+        try await fetchSnapshot(force: false)
+    }
+
+    func fetchSnapshot(force: Bool) async throws -> DashboardSnapshot {
         try ConnectionSettings.importProvisionIfPresent()
         let candidates = await ConnectionRouter.shared.candidates()
         let token = try ConnectionSettings.token()
@@ -681,7 +685,12 @@ actor RemoteSnapshotRepository: SnapshotRepository {
         var loaded: Data?
         for candidate in candidates {
             guard let base = URL(string: candidate) else { continue }
-            var request = URLRequest(url: base.appending(path: "api/v1/snapshot"),
+            var endpoint = base.appending(path: "api/v1/snapshot")
+            if force, var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
+                comps.queryItems = [URLQueryItem(name: "force", value: "1")]
+                if let forcedURL = comps.url { endpoint = forcedURL }
+            }
+            var request = URLRequest(url: endpoint,
                                      cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("TokenBoard/1.0", forHTTPHeaderField: "User-Agent")

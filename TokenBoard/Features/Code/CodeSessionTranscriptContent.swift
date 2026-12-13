@@ -25,54 +25,66 @@ struct CodeSessionTranscriptContent: View {
     @Binding var selectingText: IdentifiableCodeText?
     @Binding var sharingText: IdentifiableCodeText?
     @Binding var showsScheduledTasks: Bool
-    @Binding var isReadingWithGesture: Bool
-    @Binding var followsLatest: Bool
+    let onLoadOlderHistory: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var groups: [CodeTimelineGroup] { store.timelineGroups }
 
+    /// 中短会话用普通 VStack 提前测量气泡高度，消除从底部上滑时 LazyVStack 估算高度突变引起的跳动；超长历史回退到 LazyVStack。
+    private static let eagerLayoutGroupLimit = 40
+
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 14) {
-            if let err = store.sessionError {
-                Text(err)
-                    .font(BoardFont.sans(13))
-                    .foregroundStyle(ClaudePalette.destructive)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        ClaudePalette.destructive.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
+        let currentGroups = groups
+        if currentGroups.count <= Self.eagerLayoutGroupLimit {
+            VStack(alignment: .leading, spacing: 14) {
+                transcriptItems(currentGroups)
             }
-
-            if store.hasMoreHistory || store.isLoadingOlderHistory {
-                olderHistoryHeader
+        } else {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                transcriptItems(currentGroups)
             }
-
-            let waitingForHistory = store.isSessionLoading && groups.isEmpty
-            if waitingForHistory {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在载入会话时间线…")
-                        .font(BoardFont.sans(14))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
-                .transition(.opacity)
-            } else if store.timeline.isEmpty {
-                emptyConversationHint.transition(.opacity)
-            } else {
-                conversationRows(groups)
-            }
-
-            Color.clear
-                .frame(height: 8)
-                .id(Self.bottomAnchor)
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: store.isSessionLoading)
+    }
+
+    @ViewBuilder
+    private func transcriptItems(_ currentGroups: [CodeTimelineGroup]) -> some View {
+        if let err = store.sessionError {
+            Text(err)
+                .font(BoardFont.sans(13))
+                .foregroundStyle(ClaudePalette.destructive)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    ClaudePalette.destructive.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+        }
+
+        if store.hasMoreHistory || store.isLoadingOlderHistory {
+            olderHistoryHeader
+        }
+
+        let waitingForHistory = store.isSessionLoading && currentGroups.isEmpty
+        if waitingForHistory {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在载入会话时间线…")
+                    .font(BoardFont.sans(14))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 60)
+        } else if store.timeline.isEmpty {
+            emptyConversationHint
+        } else {
+            conversationRows(currentGroups)
+        }
+
+        Color.clear
+            .frame(height: 8)
+            .id(Self.bottomAnchor)
     }
 
     private var olderHistoryHeader: some View {
@@ -80,8 +92,7 @@ struct CodeSessionTranscriptContent: View {
             Spacer()
             Button {
                 ClaudeHaptics.impact()
-                isReadingWithGesture = false
-                followsLatest = false
+                onLoadOlderHistory()
                 Task { await store.loadOlderHistory() }
             } label: {
                 HStack(spacing: 6) {
