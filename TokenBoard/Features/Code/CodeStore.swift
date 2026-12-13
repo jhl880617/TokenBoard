@@ -12,8 +12,13 @@ final class CodeStore {
     var isRefreshing = false
     var statusError: String?
 
-    var sessions: [CodeSessionSummary] = []
-    var projects: [CodeProject] = []
+    private(set) var indexRevision: UInt64 = 0
+    var sessions: [CodeSessionSummary] = [] {
+        didSet { indexRevision &+= 1 }
+    }
+    var projects: [CodeProject] = [] {
+        didSet { indexRevision &+= 1 }
+    }
     var scheduledTasks: [CodeScheduledTask] = []
     var archivedSessions: [CodeSessionSummary] = []
     var activeSession: CodeSessionSummary?
@@ -441,6 +446,10 @@ final class CodeStore {
 
     private func syncFromShellCache() async {
         hasPendingShellSync = false
+        if let session = activeSession, availableModels.isEmpty, !isModelsLoading,
+           modelsEngine == nil || modelsEngine == session.engine {
+            await loadModels(force: true, engine: session.engine)
+        }
         guard let snapshot = await T3CodeBackend.shared.currentCachedShellSnapshot() else { return }
         let previousCount = sessions.count
         let nextSessions = snapshot.list.sessions.sorted {
@@ -529,7 +538,7 @@ final class CodeStore {
             }
             if sessions != next { sessions = next }
             lastSuccessfulRefreshAt = Date()
-            if let projects = list.projects { self.projects = projects }
+            if let projects = list.projects, projects != self.projects { self.projects = projects }
         } catch is CancellationError {
             return
         } catch {
@@ -752,13 +761,15 @@ final class CodeStore {
             await favoritesTask
             return
         }
+        if modelsEngine != engine { availableModels = [] }
         modelsEngine = engine
-        availableModels = []
         isModelsLoading = true
         defer { if modelsEngine == engine { isModelsLoading = false } }
         if let models = try? await T3CodeBackend.shared.listModels(force: force, engine: engine), modelsEngine == engine {
-            availableModels = models
-            persistIndexSnapshot()
+            if !models.isEmpty && models != availableModels {
+                availableModels = models
+                persistIndexSnapshot()
+            }
         }
         await favoritesTask
     }
@@ -874,7 +885,7 @@ final class CodeStore {
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
-        guard isConfigured, !timeline.isEmpty else { return }
+        guard !timeline.isEmpty else { return }
         let record = CodeCachedSessionRecord(
             sessionId: id,
             updatedAt: session?.updatedAt ?? "",
@@ -884,6 +895,7 @@ final class CodeStore {
             savedAt: Date()
         )
         Task.detached(priority: .utility) {
+            guard T3Settings.isConfigured else { return }
             await CodeDiskCache.shared.saveSession(record)
         }
     }
@@ -894,16 +906,14 @@ final class CodeStore {
     }
 
     private func schedulePreload() {
-        guard isForeground, activeSession == nil, isConfigured else { return }
+        guard isForeground, activeSession == nil else { return }
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
         cancelPreload()
-        let candidates = prioritizedPreloadCandidates()
-        guard !candidates.isEmpty else { return }
-
         preloadTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, let candidates = self?.prioritizedPreloadCandidates() else { return }
             for (index, session) in candidates.enumerated() {
                 guard let self,
                       !Task.isCancelled,
@@ -1109,6 +1119,8 @@ final class CodeStore {
             return
         }
         preparedSessionID = nil
+        // 远端订阅与本地读盘、排版并行。仍由同一个加载任务按缓存、最新快照的顺序提交。
+        async let remoteDetail = T3CodeBackend.shared.getSessionDetail(id: id, withResources: false)
         if activeSession?.id != id {
             let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
             if let ram = cachedTimelines[id], !ram.isEmpty {
@@ -1158,7 +1170,7 @@ final class CodeStore {
             isSessionLoading = true
         }
         do {
-            let (detail, route) = try await T3CodeBackend.shared.getSessionDetail(id: id, withResources: false)
+            let (detail, route) = try await remoteDetail
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
             let prebuiltGroups: [CodeTimelineGroup]? = if timeline != detail.timeline {
                 await Task.detached(priority: .userInitiated) {
@@ -1224,6 +1236,7 @@ final class CodeStore {
     }
 
     func leaveSession() {
+        flushPendingDeltas()
         if let id = activeSession?.id {
             commitDraft(for: id)
             if !timeline.isEmpty {
@@ -2408,14 +2421,18 @@ final class CodeStore {
                 : nil
             if let idx = duplicate ?? timeline.lastIndex(where: { $0.id == item.id }) {
                 let existing = timeline[idx]
+                guard existing != item else { return }
                 let previousOrdinal = existing.ordinal
                 if let ord = ordinal, ord != previousOrdinal {
-                    timeline.remove(at: idx)
-                    if let insertIdx = timeline.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
-                        timeline.insert(item, at: insertIdx)
+                    // 移位只发布一次完整变更，避免为中间状态重建分组。
+                    var reordered = timeline
+                    reordered.remove(at: idx)
+                    if let insertIdx = reordered.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
+                        reordered.insert(item, at: insertIdx)
                     } else {
-                        timeline.append(item)
+                        reordered.append(item)
                     }
+                    timeline = reordered
                 } else if existing.role == item.role,
                           existing.itemKind == item.itemKind,
                           existing.phase == item.phase,
@@ -2497,7 +2514,8 @@ final class CodeStore {
     }
 
     private func enqueueDelta(messageId: String, text: String = "", thinking: String = "", timestamp: String?) {
-        if !pendingDeltaOrder.contains(messageId) {
+        if pendingTextDeltas[messageId] == nil && pendingThinkingDeltas[messageId] == nil {
+            guard !text.isEmpty || !thinking.isEmpty else { return }
             pendingDeltaOrder.append(messageId)
         }
         if let timestamp, pendingDeltaTimestamps[messageId] == nil {

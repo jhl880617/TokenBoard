@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 struct T3EnvironmentDescriptor: Decodable, Sendable {
     let environmentId: String
@@ -92,6 +93,14 @@ struct T3PairingResult: Sendable {
 }
 
 actor T3Client {
+    private static let timingLog = Logger(subsystem: "TokenBoard", category: "T3Performance")
+
+    nonisolated static func logTiming(_ stage: String, since start: ContinuousClock.Instant) {
+        let elapsed = start.duration(to: .now).components
+        let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        timingLog.debug("\(stage, privacy: .public)耗时 \(milliseconds, privacy: .public) 毫秒")
+    }
+
     static let protocolVersion = 2
 
     private let credentials: T3Credentials
@@ -102,7 +111,9 @@ actor T3Client {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var nextRequestId = 1
-    private var lastActivityAt = Date()
+    private var probeID: UUID?
+    private var probeTimer: Task<Void, Never>?
+    private var probeSend: Task<Void, Never>?
     private var unansweredPings = 0
     private var unary: [Int: CheckedContinuation<CodeJSONValue, Error>] = [:]
     private var streams: [Int: AsyncThrowingStream<CodeJSONValue, Error>.Continuation] = [:]
@@ -259,44 +270,47 @@ actor T3Client {
         let task = session.webSocketTask(with: url)
         // iOS 默认 1 MB 上限在长对话/大 diff/多会话快照时会直接断连，提高到 32 MB。
         task.maximumMessageSize = 32 * 1024 * 1024
+        let start = ContinuousClock.now
         task.resume()
         socket = task
-        lastActivityAt = Date()
         unansweredPings = 0
-        receiveTask = Task { [weak self] in await self?.receiveLoop() }
+        receiveTask = Task { [weak self] in await self?.receiveLoop(start: start) }
         pingTask = Task { [weak self] in await self?.pingLoop() }
     }
 
     func probeConnection(timeoutSeconds: TimeInterval = 2.0) async -> Bool {
         guard let currentSocket = socket else { return false }
-        let probeStartedAt = Date()
-        do {
-            try await currentSocket.send(.string(#"{"_tag":"Ping"}"#))
-        } catch {
-            // 系统已明确感知底层 TCP/Socket 失效，立刻返回 false，无需傻等超时。
-            return false
-        }
-        guard socket === currentSocket else { return false }
-        if lastActivityAt >= probeStartedAt { return true }
-        let timer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.15, timeoutSeconds) * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await self?.resolveActivityWaiters(alive: false)
-        }
-        defer { timer.cancel() }
+        // 先登记再发送，让超时覆盖卡住的发送。前台唤醒和网络切换共用一次探活。
         return await withCheckedContinuation { continuation in
-            if socket !== currentSocket {
-                continuation.resume(returning: false)
-            } else if lastActivityAt >= probeStartedAt {
-                continuation.resume(returning: true)
-            } else {
-                activityWaiters.append(continuation)
+            activityWaiters.append(continuation)
+            guard probeID == nil else { return }
+            let id = UUID()
+            probeID = id
+            probeTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0.15, timeoutSeconds))) }
+                catch { return }
+                await self?.failProbe(id)
+            }
+            probeSend = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                do { try await currentSocket.send(.string(#"{"_tag":"Ping"}"#)) }
+                catch { await self?.failProbe(id) }
             }
         }
     }
 
+    private func failProbe(_ id: UUID) {
+        guard probeID == id else { return }
+        resolveActivityWaiters(alive: false)
+    }
+
     private func resolveActivityWaiters(alive: Bool) {
         guard !activityWaiters.isEmpty else { return }
+        probeID = nil
+        probeTimer?.cancel()
+        probeTimer = nil
+        probeSend?.cancel()
+        probeSend = nil
         let waiters = activityWaiters
         activityWaiters.removeAll()
         for waiter in waiters { waiter.resume(returning: alive) }
@@ -378,11 +392,16 @@ actor T3Client {
         Task { try? await socket.send(.string(text)) }
     }
 
-    private func receiveLoop() async {
+    private func receiveLoop(start: ContinuousClock.Instant) async {
+        var isFirstFrame = true
         guard let socket else { return }
         while !Task.isCancelled {
             do {
                 let message = try await socket.receive()
+                if isFirstFrame {
+                    isFirstFrame = false
+                    Self.logTiming("WebSocket 启动至首帧", since: start)
+                }
                 switch message {
                 case .string(let text):
                     handle(Data(text.utf8))
@@ -433,7 +452,6 @@ actor T3Client {
 
     private func handle(_ data: Data) {
         guard let frame = try? decoder.decode(RPCFrame.self, from: data) else { return }
-        lastActivityAt = Date()
         unansweredPings = 0
         resolveActivityWaiters(alive: true)
         switch frame.kind {

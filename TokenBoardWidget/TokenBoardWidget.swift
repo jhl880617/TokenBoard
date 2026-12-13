@@ -12,7 +12,7 @@ struct WidgetService: AppEntity {
 
 struct ServiceQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws -> [WidgetService] {
-        let liveByID = Dictionary(uniqueKeysWithValues: all().map { ($0.id, $0) })
+        let liveByID = Dictionary(all().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // 即使某项订阅暂时掉线不在当前快照里，也要保留已绑定的实体 ID，避免 WidgetKit 将其清空或顶替成别的服务。
         return identifiers.map { id in
             liveByID[id] ?? WidgetService(id: id, name: WidgetServiceTarget.fallbackEntityName(for: id))
@@ -38,8 +38,9 @@ struct ServiceQuery: EntityStringQuery {
             }
             return items
         }
-        return quotaServices
-            + snapshot.balances.map { WidgetService(id: "balance:" + $0.id, name: $0.name) }
+        let services = quotaServices + snapshot.balances.map { WidgetService(id: "balance:" + $0.id, name: $0.name) }
+        var seen = Set<String>()
+        return services.filter { seen.insert($0.id).inserted }
     }
 }
 
@@ -71,21 +72,44 @@ struct TokenProvider: AppIntentTimelineProvider {
         let serviceID = configuration.service?.id ?? previewFallbackID
         return entry(snapshot: snapshot, serviceID: serviceID, serviceName: configuration.service?.name, offline: snapshot?.isStale == true)
     }
+    // 仅使用已绑定的服务和子额度。网关可能不包含 T3 或仅在手机上配置的服务。
+    private func observation(_ snapshot: DashboardSnapshot?, serviceID: String?) -> Date? {
+        guard let snapshot else { return nil }
+        if let target = WidgetServiceTarget.parseQuota(serviceID),
+           let account = snapshot.accounts.first(where: { $0.id == target.accountID }),
+           !account.visibleWindows(forTrack: target.trackKey).isEmpty {
+            return account.observedAt ?? snapshot.generatedAt
+        }
+        if let id = WidgetServiceTarget.parseBalanceID(serviceID),
+           let balance = snapshot.balances.first(where: { $0.id == id }) {
+            return balance.observedAt ?? snapshot.generatedAt
+        }
+        return nil
+    }
+
     func timeline(for configuration: ChooseService, in context: Context) async -> Timeline<TokenEntry> {
-        let result: DashboardSnapshot?
-        let offline: Bool
-        do {
-            result = try await RemoteSnapshotRepository.shared.fetchSnapshot()
-            offline = result?.isStale == true
-        } catch {
-            result = SharedStorage.load()
-            offline = true
+        let serviceID = configuration.service?.id
+        let cached = SharedStorage.load()
+        let savedAt = observation(cached, serviceID: serviceID)
+        let fresh = savedAt.map { Date().timeIntervalSince($0) < 90 } == true && cached?.isStale != true
+        var result = cached
+        var offline = cached?.isStale == true
+        if !fresh, serviceID != nil {
+            let remote = try? await RemoteSnapshotRepository.shared.fetchSnapshot()
+            if let updated = observation(remote, serviceID: serviceID), updated >= (savedAt ?? .distantPast) {
+                result = remote
+                offline = remote?.isStale == true
+            } else if savedAt == nil {
+                result = remote ?? cached
+                offline = remote == nil || remote?.isStale == true
+            } else {
+                offline = remote == nil || remote?.isStale == true || observation(remote, serviceID: serviceID) == nil
+            }
         }
         let now = Date.now
-        let serviceID = configuration.service?.id
         let serviceName = configuration.service?.name
         var entries = [entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: now)]
-        var reloadAt = now.addingTimeInterval(30 * 60)
+        var reloadAt = now.addingTimeInterval(offline ? 10 * 60 : 30 * 60)
         if let target = WidgetServiceTarget.parseQuota(serviceID),
            let account = result?.accounts.first(where: { $0.id == target.accountID }),
            let reset = account.visibleWindows(forTrack: target.trackKey).compactMap(\.resetAt).filter({ $0 > now && $0 < reloadAt }).min() {

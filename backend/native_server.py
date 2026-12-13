@@ -2,6 +2,7 @@
 """Authenticated loopback JSON service for TokenBoard's iPhone client."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import binascii
 import hmac
@@ -309,7 +310,7 @@ def dashboard(data, records, now, book, balance, points=None, reset_credits=None
         for item in stat["models"]:
             provider_id = item["provider"]
             models.append({"id": provider_id + ":" + item["model"], "name": item["model"].split("/", 1)[-1],
-                "providerID": provider_id, "source": channel_label(item["channel"]), "tokenCount": item["total"],
+                "providerID": provider_id, "source": channel_label(item["channel"], provider_id), "tokenCount": item["total"],
                 "estimatedCostUSD": item["cost_usd"] if item["priced"] else None,
                 "requestCount": item["requests"], "bucketTokens": item["buckets"],
                 "inputTokens": item["input"], "outputTokens": item["output"],
@@ -374,15 +375,40 @@ class SnapshotSource:
         self._lock = threading.Lock()
         self._price_lock = threading.Lock()
         self.fx_store = FxRateStore(self.config_dir, lock=self._price_lock)
+        self._warming = threading.Lock()
+        self._last_force = float("-inf")
+        self._published = None
         self._last = None
         self._last_at = 0
         self._retry_at = 0
         self._balances = None
         self._balances_at = 0
 
+    def read_cached(self):
+        # 单次读取不可变的发布记录，不与采集、余额请求争锁。
+        published = self._published
+        if published is None:
+            return self.read()
+        value, saved_at, retry_at = published
+        now = time.monotonic()
+        age = now - saved_at
+        if age > 90:
+            return self.read()
+        if age >= 10 and now >= retry_at and self._warming.acquire(blocking=False):
+            def warm():
+                try:
+                    self.read()
+                finally:
+                    self._warming.release()
+            threading.Thread(target=warm, name="tbcode-snapshot", daemon=True).start()
+        return {**value, "isStale": True} if retry_at else value
+
     def read(self, *, force: bool = False):
+        requested = time.monotonic()
         with self._lock:
             now = time.monotonic()
+            if force and self._last and self._last_force >= requested:
+                return self._last
             if not force:
                 if self._last and now < self._retry_at:
                     return {**self._last, "isStale": True}
@@ -395,13 +421,19 @@ class SnapshotSource:
                     raise
                 # Preserve the original timestamp so clients can identify stale data.
                 self._retry_at = time.monotonic() + 3
+                self._published = (self._last, self._last_at, self._retry_at)
                 return {**self._last, "isStale": True}
             self._last, self._last_at = value, time.monotonic()
             self._retry_at = 0
+            if force:
+                self._last_force = self._last_at
+            self._published = (value, self._last_at, 0)
             return value
 
     def invalidate_cache(self):
         with self._lock:
+            self._published = None
+            self._last_force = float("-inf")
             self._last = None
             self._last_at = 0
             self._retry_at = 0
@@ -410,6 +442,8 @@ class SnapshotSource:
         with self._lock:
             self._balances = None
             self._balances_at = 0
+            self._published = None
+            self._last_force = float("-inf")
             self._last = None
             self._last_at = 0
             self._retry_at = 0
@@ -726,35 +760,38 @@ class SnapshotSource:
         return {str(item).strip().casefold() for item in items if str(item).strip()} if isinstance(items, list) else set()
 
     def _refresh(self, *, force: bool = False):
-        native_accounts, proxy_balances, wb_snapshot = collect_native_accounts(
-            include_workbuddy=self.source_store.local_proxy_enabled(),
-            force=force,
-        )
-        hidden = self._hidden_account_ids()
-        if hidden:
-            native_accounts = [a for a in native_accounts if str(a.get("id", "")).casefold() not in hidden]
-        _, _, prices = self._load_price_tables()
-        book = PriceBook(prices)
-        now = datetime.now(timezone.utc)
-        rows = list(self.reader.records(now)) if self.reader is not None else []
-        if self.claude_reader is not None:
-            try:
-                rows = rows + list(self.claude_reader.records(now))
-            except (OSError, RuntimeError):
-                pass
-        for extra in self.extra_readers:
-            try:
-                rows = rows + list(extra.records(now))
-            except (OSError, RuntimeError):
-                pass
-        points = self.points.calculate(rows, wb_snapshot, now) if self.points else None
         has_valid_bal = isinstance(self._balances, list) and any(
             isinstance(item, dict) and item.get("remainingAmount") is not None for item in self._balances
         )
         ttl = 300 if has_valid_bal else 60
-        if force or self._balances is None or time.monotonic() - self._balances_at >= ttl:
-            self._balances = self.source_store.fetch_all()
-            self._balances_at = time.monotonic()
+        refresh_balances = force or self._balances is None or time.monotonic() - self._balances_at >= ttl
+        # 账本按原顺序读取，避免并发写同一个 SQLite。独立的网络等待与扫描重叠。
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            accounts = pool.submit(collect_native_accounts,
+                                   include_workbuddy=self.source_store.local_proxy_enabled(), force=force)
+            balances = pool.submit(self.source_store.fetch_all) if refresh_balances else None
+            _, _, prices = self._load_price_tables()
+            book = PriceBook(prices)
+            now = datetime.now(timezone.utc)
+            rows = list(self.reader.records(now)) if self.reader is not None else []
+            if self.claude_reader is not None:
+                try:
+                    rows = rows + list(self.claude_reader.records(now))
+                except (OSError, RuntimeError):
+                    pass
+            for extra in self.extra_readers:
+                try:
+                    rows = rows + list(extra.records(now))
+                except (OSError, RuntimeError):
+                    pass
+            native_accounts, proxy_balances, wb_snapshot = accounts.result()
+            if balances is not None:
+                self._balances = balances.result()
+                self._balances_at = time.monotonic()
+        hidden = self._hidden_account_ids()
+        if hidden:
+            native_accounts = [a for a in native_accounts if str(a.get("id", "")).casefold() not in hidden]
+        points = self.points.calculate(rows, wb_snapshot, now) if self.points else None
         data = {
             "nativeAccounts": native_accounts,
             "nativeBalances": proxy_balances,
@@ -1035,13 +1072,20 @@ def make_handler(source, secret, chat_store=None):
                 force_raw = (qs.get("force") or [""])[0].strip().lower()
                 force = force_raw in ("1", "true", "yes")
                 try:
-                    snapshot = source.read(force=force) if force else source.read()
+                    if not force and self.headers.get("X-TokenBoard-Stale-OK") == "1" and hasattr(source, "read_cached"):
+                        snapshot = source.read_cached()
+                    else:
+                        snapshot = source.read(force=force) if force else source.read()
                 except TypeError:
                     snapshot = source.read()
                 if snapshot.get("isStale") and self.headers.get("X-TokenBoard-Stale-OK") != "1":
                     return self._send(503, b"{}")
                 if path == "/api/v1/widget":
                     snapshot = widget_snapshot(snapshot)
+                elif path == "/api/v1/snapshot" and qs.get("widget") == ["1"]:
+                    # 与 App 使用同一解码结构，但不传输半年账本或价格匹配数据。
+                    snapshot = {**{k: snapshot[k] for k in ("generatedAt", "isDemo", "isStale", "accounts", "balances")
+                                   if k in snapshot}, "usage": []}
                 body = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
             except Exception:
                 return self._send(503, b"{}")

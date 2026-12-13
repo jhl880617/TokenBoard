@@ -46,7 +46,51 @@ struct ClaudeCodeModeView: View {
         let isNoProject: Bool
     }
 
-    private var projectOptions: [ProjectOption] {
+    // 只缓存当前筛选。命中时也读取版本号，让 SwiftUI 能持续观察索引更新。
+    private final class ListCache {
+        weak var owner: CodeStore?
+        var revision: UInt64 = 0
+        var filter: String?
+        var options: [ProjectOption] = []
+        var counts: [String: Int] = [:]
+        var total = 0
+        var filtered: [CodeSessionSummary] = []
+        var groups: [SessionGroup] = []
+        var nextReminder = Date.distantFuture
+        var projects: [String: CodeProject] = [:]
+    }
+
+    @State private var listCache = ListCache()
+
+    private var listIndex: ListCache {
+        let cache = listCache
+        let revision = codeStore.indexRevision
+        let now = Date()
+        let changed = cache.owner !== codeStore || cache.revision != revision
+        if changed {
+            cache.owner = codeStore
+            cache.revision = revision
+            cache.options = buildProjectOptions()
+            cache.projects = Dictionary(codeStore.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            cache.counts.removeAll(keepingCapacity: true)
+            cache.total = 0
+            for session in codeStore.sessions where session.archived != true {
+                cache.counts[session.projectId ?? CodeProject.noProjectFilterID, default: 0] += 1
+                cache.total += 1
+            }
+        }
+        if changed || cache.filter != projectFilter || now >= cache.nextReminder {
+            cache.filter = projectFilter
+            cache.filtered = codeStore.sessions.filter { matches($0, project: projectFilter) }
+            cache.nextReminder = .distantFuture
+            cache.groups = buildSessionGroups(from: cache.filtered, now: now, nextReminder: &cache.nextReminder)
+        }
+        return cache
+    }
+
+    private var projectOptions: [ProjectOption] { listIndex.options }
+
+    private func buildProjectOptions() -> [ProjectOption] {
         var options: [ProjectOption] = codeStore.projects.map {
             ProjectOption(id: $0.id, title: $0.displayTitle, project: $0, isNoProject: $0.isNoProject)
         }
@@ -95,7 +139,7 @@ struct ClaudeCodeModeView: View {
     }
 
     private var filteredSessions: [CodeSessionSummary] {
-        codeStore.sessions.filter { matches($0, project: projectFilter) }
+        listIndex.filtered
     }
 
     private func effectiveListStatus(_ session: CodeSessionSummary) -> String {
@@ -106,8 +150,7 @@ struct ClaudeCodeModeView: View {
         ["working", "preparing", "approval", "input", "request"].contains(effectiveListStatus(session))
     }
 
-    private func buildSessionGroups(from sessions: [CodeSessionSummary]) -> [SessionGroup] {
-        let now = Date()
+    private func buildSessionGroups(from sessions: [CodeSessionSummary], now: Date, nextReminder: inout Date) -> [SessionGroup] {
         var pinned: [CodeSessionSummary] = []
         var active: [CodeSessionSummary] = []
         var main: [CodeSessionSummary] = []
@@ -119,6 +162,7 @@ struct ClaudeCodeModeView: View {
             } else if isActiveAttention(session) {
                 active.append(session)
             } else if let until = isoDate(session.snoozedUntil), until > now {
+                nextReminder = min(nextReminder, until)
                 snoozed.append(session)
             } else if session.settled == true {
                 settled.append(session)
@@ -742,15 +786,7 @@ struct ClaudeCodeModeView: View {
     @ViewBuilder
     private var projectPicker: some View {
         let allOptions = projectOptions
-        let activeSessions = codeStore.sessions.filter { $0.archived != true }
-        let counts: [String: Int] = {
-            var map: [String: Int] = [:]
-            for session in activeSessions {
-                let key = session.projectId ?? CodeProject.noProjectFilterID
-                map[key, default: 0] += 1
-            }
-            return map
-        }()
+        let counts = listIndex.counts
         let primaryOptions = allOptions.filter { option in
             option.isNoProject || (counts[option.id] ?? 0) > 0 || projectFilter == option.id
         }
@@ -760,7 +796,7 @@ struct ClaudeCodeModeView: View {
 
         ScrollView(.horizontal) {
             HStack(spacing: 10) {
-                projectChip(id: nil, label: "全部项目", count: activeSessions.count, option: nil)
+                projectChip(id: nil, label: "全部项目", count: listIndex.total, option: nil)
                 ForEach(primaryOptions) { option in
                     projectChip(
                         id: option.id,
@@ -879,7 +915,7 @@ struct ClaudeCodeModeView: View {
     @ViewBuilder
     private var sessionsSection: some View {
         let sessions = filteredSessions
-        let projectsByID = Dictionary(codeStore.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let projectsByID = listIndex.projects
         HStack(spacing: 8) {
             Text(sectionTitle)
                 .font(BoardFont.sans(13.5))
@@ -901,7 +937,7 @@ struct ClaudeCodeModeView: View {
         } else if sessions.isEmpty {
             emptyStateCard.padding(.horizontal, 20)
         } else {
-            let groups = buildSessionGroups(from: sessions)
+            let groups = listIndex.groups
             let hasLeadingGroups = groups.contains { $0.id == "pinned" || $0.id == "active" }
             ForEach(groups) { group in
                 if group.id == "pinned" {

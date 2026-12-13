@@ -545,6 +545,11 @@ enum T3Mapping {
         return "\(instance)/\(model)"
     }
 
+    static func isThinkingOption(_ id: String) -> Bool {
+        let key = id.lowercased().filter { $0.isLetter }
+        return ["thinking", "reasoning", "effort", "reasoningeffort", "thinkinglevel"].contains(key)
+    }
+
     static func thinkingLevel(selection: CodeJSONValue?, reasoningOptionId: String?) -> String? {
         guard let selection, let options = selection.field("options")?.arrayValue else { return nil }
         for option in options {
@@ -552,7 +557,7 @@ enum T3Mapping {
             if let wanted = reasoningOptionId {
                 guard optionId == wanted else { continue }
             } else {
-                guard ["thinking", "reasoning", "effort", "reasoning_effort"].contains(optionId) else { continue }
+                guard isThinkingOption(optionId) else { continue }
             }
             if let text = option.t3String("value") { return canonicalThinkingLevel(text) }
             if let flag = option.t3Bool("value") { return flag ? "max" : "off" }
@@ -917,7 +922,7 @@ enum T3Mapping {
     static func reasoningDescriptor(model: CodeJSONValue) -> CodeJSONValue? {
         let list = descriptors(model: model)
         if let match = list.first(where: { $0.t3String("role") == "reasoning" }) { return match }
-        return list.first(where: { ["thinking", "reasoning", "effort", "reasoning_effort"].contains($0.t3String("id") ?? "") })
+        return list.first(where: { isThinkingOption($0.t3String("id") ?? "") })
     }
 
     static func thinkingMap(descriptor: CodeJSONValue) -> [String: String?] {
@@ -966,7 +971,8 @@ enum T3Mapping {
                         contextWindow: nil,
                         maxTokens: nil,
                         supportsImages: nil,
-                        thinkingLevelMap: hasReasoning ? tmap : nil
+                        thinkingLevelMap: hasReasoning ? tmap : nil,
+                        defaultThinking: canonicalThinkingLevel(descriptor?.t3String("currentValue"))
                     )
                 )
             }
@@ -1282,8 +1288,11 @@ enum T3Mapping {
             remaining = raw > 1 ? max(0, min(1, raw / 100)) : max(0, min(1, raw))
         } else if let pct = node.field("remainingPercent")?.numberValue ?? node.field("remaining_percent")?.numberValue {
             remaining = max(0, min(1, pct / 100))
-        } else if let usedPct = node.field("usedPercent")?.numberValue ?? node.field("used_percent")?.numberValue ?? node.field("utilization")?.numberValue {
-            let frac = usedPct > 1 ? usedPct / 100 : usedPct
+        } else if let pct = node.field("usedPercent")?.numberValue ?? node.field("used_percent")?.numberValue {
+            // T3 百分数字段的范围为 0…100，1 代表已用 1%。
+            remaining = max(0, min(1, 1 - pct / 100))
+        } else if let utilization = node.field("utilization")?.numberValue {
+            let frac = utilization > 1 ? utilization / 100 : utilization
             remaining = max(0, min(1, 1 - frac))
         } else if let used = node.field("used")?.numberValue, let limit = node.field("limit")?.numberValue ?? node.field("total")?.numberValue, limit > 0 {
             remaining = max(0, min(1, 1 - used / limit))

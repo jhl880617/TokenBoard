@@ -1101,20 +1101,23 @@ private struct ClaudeReturnCornerMask: AnimatableModifier {
     func body(content: Content) -> some View {
         let active = forceActive || offset > 0.5 || sidebarProgress > 0.001
         let shadowStrength = forceActive ? 1 : (offset > 0.5 ? min(1, offset / 22) : 0)
+        // 只给轮廓绘制阴影，拖动时无需逐帧从整个对话（含玻璃和长文本）计算阴影。
+        let outline = RoundedRectangle(
+            cornerRadius: active ? ClaudePalette.paneCornerRadius : 0, style: .continuous
+        )
         content
-            .mask {
-                RoundedRectangle(
-                    cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
-                    style: .continuous
-                )
-                .padding(.top, -topInset)
-                .padding(.bottom, -bottomInset)
+            .mask { outline.padding(.top, -topInset).padding(.bottom, -bottomInset) }
+            .background {
+                outline.fill(ClaudePalette.canvas)
+                    .shadow(
+                        color: .black.opacity(active ? max(0.05 * sidebarProgress, 0.22 * shadowStrength) : 0),
+                        radius: active ? 10 : 0,
+                        x: -4
+                    )
+                    .padding(.top, -topInset)
+                    .padding(.bottom, -bottomInset)
+                    .allowsHitTesting(false)
             }
-            .shadow(
-                color: .black.opacity(active ? max(0.05 * sidebarProgress, 0.22 * shadowStrength) : 0),
-                radius: active ? 10 : 0,
-                x: -4
-            )
     }
 }
 

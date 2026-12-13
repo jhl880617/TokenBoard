@@ -654,17 +654,17 @@ struct CodeSessionView: View {
     }
 
     private var optionalThinkingLevel: CodeThinkingLevel? {
-        .optionalFromServer(session?.thinkingLevel)
+        .optionalFromServer(session?.thinkingLevel ?? currentModel?.defaultThinking)
     }
 
     private var composerThinkingLabel: String {
         if let model = currentModel {
             let supported = CodeThinkingLevel.supportedCases(for: model)
-            guard !supported.isEmpty else { return "" }
+            guard !supported.isEmpty else { return optionalThinkingLevel?.title ?? "" }
             if let level = optionalThinkingLevel, supported.contains(level) {
                 return level.title
             }
-            return ""
+            return "默认"
         }
         return optionalThinkingLevel?.title ?? ""
     }

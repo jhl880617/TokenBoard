@@ -424,6 +424,7 @@ struct CodeModelSelectionSheet: View {
 
     private var displayedThinking: CodeThinkingLevel? {
         if let thinking, levels.contains(thinking) { return thinking }
+        if let level = CodeThinkingLevel.optionalFromServer(selectedModel?.defaultThinking), levels.contains(level) { return level }
         return levels.first(where: { $0 == .medium })
             ?? levels.first(where: { $0 == .low })
             ?? levels.first
@@ -531,7 +532,7 @@ struct CodeModelSelectionSheet: View {
         }
         .task {
             store.favoriteSyncError = nil
-            await store.loadModels(engine: activeEngine)
+            await store.loadModels(force: true, engine: activeEngine)
         }
         .onChange(of: selectedModel?.fullId) { _, _ in
             if !levels.isEmpty, let thinking, !levels.contains(thinking) {

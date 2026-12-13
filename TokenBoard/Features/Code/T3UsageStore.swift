@@ -25,7 +25,7 @@ final class T3UsageStore {
         let records: Int
     }
 
-    private struct Cache: Codable {
+    private struct Cache: Codable, Sendable {
         var day: [CodeJSONValue]
         var hour: [CodeJSONValue]
         var accounts: [ProviderAccount]? = nil
@@ -39,6 +39,10 @@ final class T3UsageStore {
     private var hourRows: [Row] = []
     private var providerAccounts: [ProviderAccount] = []
     private var lastRefresh: Date?
+    @ObservationIgnored private let cacheQueue = DispatchQueue(label: "TokenBoard.usage.cache", qos: .utility)
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var quotaTask: Task<Void, Never>?
+    @ObservationIgnored var onAccountsChanged: (() -> Void)?
     private var refreshing = false
     private var usageAccountsTask: Task<Void, Never>?
 
@@ -59,7 +63,7 @@ final class T3UsageStore {
     init() {
         if let data = try? Data(contentsOf: file), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             apply(day: cache.day, hour: cache.hour, accounts: cache.accounts)
-            lastRefresh = cache.savedAt
+            lastRefresh = cache.day.isEmpty || cache.savedAt == .distantPast ? nil : cache.savedAt
         }
         startObservingUsageAccounts()
     }
@@ -71,10 +75,27 @@ final class T3UsageStore {
             for await accounts in stream {
                 guard !Task.isCancelled, let self else { break }
                 guard !accounts.isEmpty else { continue }
-                self.providerAccounts = accounts
-                self.lastRefresh = Date()
-                self.save()
+                self.updateAccounts(accounts)
             }
+        }
+    }
+
+    private func updateAccounts(_ accounts: [ProviderAccount]) {
+        guard !accounts.isEmpty, providerAccounts != accounts else { return }
+        providerAccounts = accounts
+        // 额度推送不代表用量已刷新，不能延长账本缓存有效期。
+        save()
+        onAccountsChanged?()
+    }
+
+    private func refreshAccounts(force: Bool) {
+        guard quotaTask == nil else { return }
+        let current = generation
+        quotaTask = Task { [weak self] in
+            let accounts = await T3CodeBackend.shared.fetchProviderUsageAccounts(forceRefresh: force)
+            guard let self, self.generation == current, !Task.isCancelled else { return }
+            self.quotaTask = nil
+            self.updateAccounts(accounts)
         }
     }
 
@@ -93,6 +114,8 @@ final class T3UsageStore {
     func refresh(force: Bool = false) async {
         guard T3Settings.isConfigured, !refreshing else { return }
         if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
+        let current = generation
+        refreshAccounts(force: force)
         refreshing = true
         defer { refreshing = false }
         let now = Date()
@@ -119,60 +142,46 @@ final class T3UsageStore {
             awaitRefresh: force
         )
 
-        // 优先复用 T3CodeBackend 已经连上的 WebSocket，省去重新握手与票据往返，并并发拉取 day/hour 与原生额度窗口。
-        if let result = try? await fetchViaActiveBackend(
-            dayPayload: dayPayload,
-            hourPayload: hourPayload,
-            forceRefresh: force
-        ) {
-            apply(day: result.day, hour: result.hour, accounts: result.accounts)
-            lastRefresh = Date()
+        // 额度查询独立进行。日、小时汇总可用时立即发布，小时查询失败保留当天已知数据。
+        do {
+            async let dayCall = T3CodeBackend.shared.fetchUsageSummary(payload: dayPayload)
+            async let hourCall = T3CodeBackend.shared.fetchUsageSummary(payload: hourPayload)
+            let day = try await dayCall.t3Array("buckets")
+            let hour = try? await hourCall.t3Array("buckets")
+            guard generation == current, !Task.isCancelled else { return }
+            apply(day: day, hour: hour ?? hourBuckets.filter { $0.t3String("day") == today })
+            lastRefresh = hour == nil ? nil : Date()
             save()
             return
+        } catch {
+            guard generation == current, !Task.isCancelled else { return }
         }
 
         guard let token = try? T3Settings.token() else { return }
         for candidate in T3Settings.candidateURLs {
+            guard generation == current, !Task.isCancelled else { return }
             guard let url = URL(string: candidate) else { continue }
             let client = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token))
             do {
                 try await client.connect()
-                if force {
-                    _ = try? await client.call(
-                        "server.refreshProviders",
-                        payload: .object(["limitsOnly": .bool(true), "fresh": .bool(true)])
-                    )
-                }
                 async let dayCall = client.call("server.getUsageSummary", payload: dayPayload)
                 async let hourCall = client.call("server.getUsageSummary", payload: hourPayload)
                 async let configCall = client.call("server.getConfig", payload: .object([:]))
                 let day = try await dayCall.t3Array("buckets")
-                let hour = (try? await hourCall.t3Array("buckets")) ?? []
+                let hour = try? await hourCall.t3Array("buckets")
                 let configValue = try? await configCall
                 let accounts = T3Mapping.usageLimitAccounts(config: configValue?.field("config") ?? configValue)
                 await client.disconnect()
-                apply(day: day, hour: hour, accounts: accounts.isEmpty ? nil : accounts)
-                lastRefresh = Date()
+                guard generation == current, !Task.isCancelled else { return }
+                apply(day: day, hour: hour ?? hourBuckets.filter { $0.t3String("day") == today },
+                      accounts: accounts.isEmpty ? nil : accounts)
+                lastRefresh = hour == nil ? nil : Date()
                 save()
                 return
             } catch {
                 await client.disconnect()
             }
         }
-    }
-
-    private func fetchViaActiveBackend(
-        dayPayload: CodeJSONValue,
-        hourPayload: CodeJSONValue,
-        forceRefresh: Bool
-    ) async throws -> (day: [CodeJSONValue], hour: [CodeJSONValue], accounts: [ProviderAccount]) {
-        async let dayCall = T3CodeBackend.shared.fetchUsageSummary(payload: dayPayload)
-        async let hourCall = T3CodeBackend.shared.fetchUsageSummary(payload: hourPayload)
-        async let accountsCall = T3CodeBackend.shared.fetchProviderUsageAccounts(forceRefresh: forceRefresh)
-        let day = try await dayCall.t3Array("buckets")
-        let hour = (try? await hourCall.t3Array("buckets")) ?? []
-        let accounts = await accountsCall
-        return (day, hour, accounts)
     }
 
     private func summaryPayload(
@@ -198,20 +207,26 @@ final class T3UsageStore {
     }
 
     func clear() {
+        generation += 1
+        quotaTask?.cancel()
+        quotaTask = nil
         dayBuckets = []
         hourBuckets = []
         dayRows = []
         hourRows = []
         providerAccounts = []
         lastRefresh = nil
-        try? FileManager.default.removeItem(at: file)
+        cacheQueue.async { [file] in try? FileManager.default.removeItem(at: file) }
     }
 
     private func save() {
-        let cache = Cache(day: dayBuckets, hour: hourBuckets, accounts: providerAccounts, savedAt: lastRefresh ?? Date())
-        guard let data = try? JSONEncoder().encode(cache) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let cache = Cache(day: dayBuckets, hour: hourBuckets, accounts: providerAccounts,
+                          savedAt: lastRefresh ?? .distantPast)
+        cacheQueue.async { [file] in
+            guard let data = try? JSONEncoder().encode(cache) else { return }
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     // MARK: - 合并
@@ -219,11 +234,17 @@ final class T3UsageStore {
     func merge(with remote: DashboardSnapshot?, now: Date = .now) -> DashboardSnapshot? {
         guard remote?.isDemo != true else { return remote }
         guard !dayRows.isEmpty || !providerAccounts.isEmpty else { return remote }
-        let resolvedGeneratedAt = remote?.generatedAt ?? lastRefresh ?? now
+        let resolvedGeneratedAt = remote?.generatedAt ?? lastRefresh ?? providerAccounts.compactMap(\.observedAt).max() ?? now
         var mergedAccounts = remote?.accounts ?? []
-        let existingAccountIDs = Set(mergedAccounts.map { $0.id.lowercased() })
-        for account in providerAccounts where !existingAccountIDs.contains(account.id.lowercased()) {
-            mergedAccounts.append(account)
+        for account in providerAccounts {
+            if let index = mergedAccounts.firstIndex(where: { $0.id.caseInsensitiveCompare(account.id) == .orderedSame }) {
+                let old = mergedAccounts[index]
+                if !account.windows.isEmpty && (old.windows.isEmpty || (remote?.isStale == true && (account.observedAt ?? .distantPast) > (old.observedAt ?? .distantPast))) {
+                    mergedAccounts[index] = account
+                }
+            } else {
+                mergedAccounts.append(account)
+            }
         }
         // 当 tbcode 与 T3 同时配对时，按 providerID 去重，避免 Codex / Claude Code 等被双重累计。
         var remoteProviders = Set<String>()

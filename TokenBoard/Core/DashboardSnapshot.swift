@@ -84,6 +84,13 @@ enum SnapshotCache {
 }
 
 enum UsageSourcePolicy {
+    static func name(_ source: String, provider: String) -> String {
+        if ["codex", "openai-codex"].contains(provider.lowercased()), source.lowercased() == "openai" {
+            return "Codex"
+        }
+        return source
+    }
+
     static func isVisible(_ id: String) -> Bool {
         let normalized = id.lowercased().filter { $0.isLetter || $0.isNumber }
         return normalized != "ciyuan" && normalized != "commandcode"
@@ -130,7 +137,7 @@ struct DashboardSnapshot: Codable, Sendable {
         }
         for account in accounts where names[account.id] != nil { names[account.id] = account.displayName }
         for account in balances where names[account.id] != nil { names[account.id] = account.name }
-        return names.map { (id: $0.key, name: $0.value) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return names.map { (id: $0.key, name: UsageSourcePolicy.name($0.value, provider: $0.key)) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// 只替换余额卡片，其余字段原样保留（用于合并手机直连读到的机场流量）。
@@ -521,7 +528,7 @@ struct DailyActivity: Codable, Sendable {
     }
 }
 
-struct QuotaWindow: Identifiable, Codable, Sendable {
+struct QuotaWindow: Identifiable, Codable, Sendable, Equatable {
     let id: String
     let title: String
     let remaining: Double
@@ -541,7 +548,7 @@ struct QuotaWindow: Identifiable, Codable, Sendable {
     }
 }
 
-struct ProviderAccount: Identifiable, Codable, Sendable {
+struct ProviderAccount: Identifiable, Codable, Sendable, Equatable {
     let id: String
     let name: String
     let plan: String
@@ -966,6 +973,31 @@ final class DashboardStore {
 
     #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
     var usesGatewayRepository: Bool { repository is RemoteSnapshotRepository }
+    @ObservationIgnored private var widgetTask: Task<Void, Never>?
+    @ObservationIgnored private let widgetQueue = DispatchQueue(label: "TokenBoard.widget.publish", qos: .utility)
+
+    private func publishWidget() {
+        widgetTask?.cancel()
+        guard let merged = snapshot, !merged.isDemo else { return }
+        widgetQueue.async { [weak self] in
+            do {
+                try SharedStorage.save(merged)
+                WidgetCenter.shared.reloadAllTimelines()
+            } catch {
+                Task { @MainActor [weak self] in self?.cacheWarningMessage = "小组件共享缓存保存失败。" }
+            }
+        }
+    }
+
+    private func scheduleWidgetUpdate() {
+        guard !isLoading else { return }
+        widgetTask?.cancel()
+        widgetTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, !self.isLoading else { return }
+            self.publishWidget()
+        }
+    }
 
     var directBalance: BalanceAccount? {
         guard DirectChatSettings.isConfigured else { return nil }
@@ -981,9 +1013,14 @@ final class DashboardStore {
 
     init(repository: any SnapshotRepository) { self.repository = repository }
 
+    @ObservationIgnored private var manualRefreshPending = false
+
     func refresh() async {
+        guard !manualRefreshPending else { return }
+        manualRefreshPending = true
+        defer { manualRefreshPending = false }
         while isLoading {
-            try? await Task.sleep(for: .milliseconds(80))
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
         }
         await load(force: true)
         manualRefreshCount += 1
@@ -991,7 +1028,7 @@ final class DashboardStore {
 
     func reloadNow() async {
         while isLoading {
-            try? await Task.sleep(for: .milliseconds(80))
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
         }
         await load(force: true)
     }
@@ -1001,6 +1038,9 @@ final class DashboardStore {
         isLoading = true
         defer { isLoading = false }
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        if usesGatewayRepository {
+            T3UsageStore.shared.onAccountsChanged = { [weak self] in self?.scheduleWidgetUpdate() }
+        }
         async let t3Refresh: Void = T3UsageStore.shared.refresh(force: force)
         if usesGatewayRepository, !ConnectionSettings.configured {
             try? ConnectionSettings.importProvisionIfPresent()
@@ -1015,21 +1055,18 @@ final class DashboardStore {
             }
             vpnBalances = await vpnRefresh
             await t3Refresh
-            if let merged = snapshot, !merged.isDemo {
-                try? SharedStorage.save(merged)
-                WidgetCenter.shared.reloadAllTimelines()
-            }
+            publishWidget()
             return
         }
         async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll(force: force)
         #endif
         if remoteSnapshot == nil {
             remoteSnapshot = await repository.cachedSnapshot()
-            if snapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
+            if remoteSnapshot?.isStale == true { errorMessage = "后台暂时无法刷新，仍显示上次快照。" }
         }
         do {
             remoteSnapshot = try await repository.fetchSnapshot(force: force)
-            errorMessage = snapshot?.isStale == true ? "后台暂时无法刷新，仍显示上次快照。" : nil
+            errorMessage = remoteSnapshot?.isStale == true ? "后台暂时无法刷新，仍显示上次快照。" : nil
             cacheWarningMessage = await repository.cacheWarning()
         } catch is CancellationError {
             // Keep the last rendered snapshot when a view task is cancelled.
@@ -1044,11 +1081,7 @@ final class DashboardStore {
         }
         vpnBalances = await vpnRefresh
         await t3Refresh
-        if let merged = snapshot, !merged.isDemo {
-            // 小组件没有钥匙串里那套请求逻辑，直接复用合并后的快照。
-            try? SharedStorage.save(merged)
-            WidgetCenter.shared.reloadAllTimelines()
-        }
+        publishWidget()
         #endif
     }
 }

@@ -724,6 +724,7 @@ struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {
     var maxTokens: Int? = nil
     var supportsImages: Bool? = nil
     var thinkingLevelMap: [String: String?]? = nil
+    var defaultThinking: String? = nil
 
     var fullId: String {
         if let provider, !provider.isEmpty {

@@ -26,6 +26,12 @@ import native_usage
 
 
 class NativeUsageChecks(unittest.TestCase):
+    def test_codex_display_preserves_other_channels(self):
+        self.assertEqual(native_usage.channel_label("OpenAI", "codex"), "Codex")
+        self.assertEqual(native_usage.channel_label("OpenAI", "openai"), "OpenAI")
+        self.assertEqual(native_usage.channel_label("自定义", "codex"), "自定义")
+
+
     def test_antigravity_orchestrator_prices_the_recorded_models_once(self):
         def field(number, data):
             key = number * 8 + (2 if isinstance(data, bytes) else 0)
@@ -253,6 +259,30 @@ class NativeUsageChecks(unittest.TestCase):
         self.assertTrue(result["priced"])
         self.assertEqual(result["cost_usd"], 0)
         self.assertIsNone(book.resolve("TrytokenFactory", "deepseek-v4.1-flash", now.timestamp()))
+
+    def test_only_changed_session_is_reconciled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = root / "logs"
+            sessions.mkdir()
+            event = {"type": "token_usage_record", "timestamp": "2026-10-27T01:00:00Z",
+                     "payload": {"turn_id": "a", "usage": {"input_tokens": 10, "output_tokens": 3}}}
+            for name in ("one.jsonl", "two.jsonl"):
+                (sessions / name).write_text(json.dumps(event) + "\n")
+            database = root / "usage.sqlite3"
+            reader = CodexUsageReader(sessions, native_snapshot_path=database)
+            now = datetime(2026, 10, 27, 10, tzinfo=TZ)
+            self.assertEqual(len(reader.records(now)), 2)
+            with patch("native_usage.tokenboard_snapshot.upsert", wraps=native_usage.tokenboard_snapshot.upsert) as write:
+                (sessions / "one.jsonl").write_text(json.dumps(event) + "\n" + json.dumps(event) + "\n")
+                records = reader.records(now)
+                self.assertEqual(len(records), 3)
+                self.assertEqual(write.call_args.args[2], {"codex": {"one.jsonl"}})
+                self.assertEqual(len(write.call_args.args[1]), 2)
+                (sessions / "one.jsonl").write_text("")
+                self.assertEqual(len(reader.records(now)), 1)
+                self.assertEqual(len(reader._historical(set(), database)), 1)
+                self.assertEqual(len(CodexUsageReader(sessions).records(now)), 1)
 
     def test_unchanged_live_sessions_skip_snapshot_rewrite(self):
         with tempfile.TemporaryDirectory() as directory:

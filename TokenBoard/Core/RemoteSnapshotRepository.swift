@@ -557,6 +557,14 @@ actor ConnectionRouter {
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "tokenboard.connection-path")
+    // 探测和实际快照共用无痕连接池，禁止重定向与 Cookie。
+    nonisolated static let gatewaySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }()
+    private var receivedInitialPath = false
     private var monitoring = false
     private var cellularOnly = false
     private var generation = 0
@@ -576,6 +584,9 @@ actor ConnectionRouter {
     }
 
     private func updateNetwork(cellularOnly: Bool) async {
+        let first = !receivedInitialPath
+        receivedInitialPath = true
+        if first && self.cellularOnly == cellularOnly { return }
         self.cellularOnly = cellularOnly
         await refresh()
     }
@@ -631,7 +642,9 @@ actor ConnectionRouter {
     }
 
     nonisolated static func probe(_ selection: Selection, using check: @escaping @Sendable (String, TimeInterval) async -> Bool) async -> [String] {
-        await withTaskGroup(of: (String, Bool).self) { group in
+        // 单线路探测无论成败都返回原地址，直接发业务请求可省去一次往返。
+        guard selection.urls.count > 1 else { return selection.urls }
+        return await withTaskGroup(of: (String, Bool).self) { group in
             for base in selection.urls {
                 group.addTask { (base, await check(base, base == selection.lan ? 0.75 : 2.5)) }
             }
@@ -663,11 +676,7 @@ actor ConnectionRouter {
     private nonisolated static func probe(_ selection: Selection) async -> [String] {
         await probe(selection) { base, timeout in
             guard let url = URL(string: base)?.appending(path: "healthz") else { return false }
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = timeout
-            configuration.timeoutIntervalForResource = timeout
-            let session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
+            let session = gatewaySession
             do {
                 var request = URLRequest(
                     url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout
@@ -691,9 +700,7 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sen
 
 actor RemoteSnapshotRepository: SnapshotRepository {
     static let shared = RemoteSnapshotRepository()
-    private let delegate = NoRedirectDelegate()
-    /// 复用同一个会话，连续刷新时沿用已建立的 TLS 连接；仍是无痕配置，不落盘缓存和 Cookie。
-    private lazy var session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+    private let session = ConnectionRouter.gatewaySession
     private var lastCacheWarning: String?
     private var cacheURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -713,6 +720,9 @@ actor RemoteSnapshotRepository: SnapshotRepository {
         for candidate in candidates {
             guard let base = URL(string: candidate) else { continue }
             var endpoint = base.appending(path: "api/v1/snapshot")
+            #if WIDGET_EXTENSION
+            endpoint.append(queryItems: [URLQueryItem(name: "widget", value: "1")])
+            #endif
             if force, var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
                 comps.queryItems = [URLQueryItem(name: "force", value: "1")]
                 if let forcedURL = comps.url { endpoint = forcedURL }
@@ -740,6 +750,8 @@ actor RemoteSnapshotRepository: SnapshotRepository {
         decoder.dateDecodingStrategy = .iso8601
         var snapshot = try decoder.decode(DashboardSnapshot.self, from: data)
         guard !snapshot.isDemo else { throw ConnectionError.badResponse }
+        // 小组件只消费网关数据，完整共享快照只能由 App 合并所有来源后发布。
+        #if !WIDGET_EXTENSION
         let previous = readCachedSnapshot()
         let history = previous?.monthlyActivity ?? previous?.dailyActivity
         snapshot.monthlyActivity = snapshot.dailyActivity?.retainingHistory(from: history) ?? history
@@ -752,9 +764,7 @@ actor RemoteSnapshotRepository: SnapshotRepository {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? storedURL.setResourceValues(values)
-        }, shared: { try SharedStorage.save(snapshot) })
-        #if !WIDGET_EXTENSION
-        WidgetCenter.shared.reloadAllTimelines()
+        }, shared: {})
         #endif
         return snapshot
     }

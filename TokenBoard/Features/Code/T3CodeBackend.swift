@@ -143,6 +143,7 @@ actor T3CodeBackend {
     private var archivedRows: [String: CodeJSONValue] = [:]
     private var projectsById: [String: CodeJSONValue] = [:]
     private var hasShellSnapshot = false
+    private var configDeadline = ContinuousClock.now
     private var config: CodeJSONValue?
     private var threadStreams: [String: ThreadStream] = [:]
     private var approvalContexts: [String: T3Mapping.ApprovalContext] = [:]
@@ -258,7 +259,7 @@ actor T3CodeBackend {
             // 5G/隧道 RTT 常在 300~900ms，给足宽限窗口避免误杀健康长连接。
             let probeTimeout: TimeInterval = isOnCellularOnly ? 1.5 : (awayDuration >= 15 ? 0.9 : 1.2)
             let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
-            if !alive {
+            if !alive, client === current {
                 recycleURLSession()
                 await handleUnexpectedDrop(for: current)
             }
@@ -383,7 +384,7 @@ actor T3CodeBackend {
         if let current = client {
             let probeTimeout: TimeInterval = cellularOnly ? 1.2 : 0.8
             let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
-            if !alive {
+            if !alive, client === current {
                 recycleURLSession()
                 await handleUnexpectedDrop(for: current)
             }
@@ -554,7 +555,9 @@ actor T3CodeBackend {
         let ticketTimeout: Double = attempt <= 1 ? 5.0 : 8.0
         let shellTimeout: Double = attempt <= 1 ? 10.0 : 14.0
         // 非结构化并发竞速：快线路仍会在 50~300ms 立刻胜出，同时给 5G / 隧道冷建连留足上限。
+        let ticketStart = ContinuousClock.now
         let raced = await raceWebSocketTickets(candidates, token: token, timeout: ticketTimeout)
+        T3Client.logTiming("线路取票", since: ticketStart)
         for (candidate, failure) in raced.failures {
             routeFailures[candidate] = mapped(failure).localizedDescription
             lastError = mapped(failure)
@@ -586,12 +589,11 @@ actor T3CodeBackend {
                 startConfigSubscription(on: newClient)
                 routeFailures[candidate] = nil
                 lastConnectError = nil
-                T3Settings.lastGoodURL = candidate
+                let shellStart = ContinuousClock.now
                 try await waitForShell(timeout: shellTimeout)
-                // shell（项目与会话列表）一到即可就绪；config 最多宽限 300ms，避免因服务端慢算额度卡住建连。
-                if config == nil {
-                    try? await waitForConfig(timeout: 0.3)
-                }
+                T3Client.logTiming("订阅至首份列表", since: shellStart)
+                // 收到可用列表再记住线路，配置订阅到达时会自行通知观察者。
+                T3Settings.lastGoodURL = candidate
                 persistRoutes()
                 cancelReconnectLoop()
                 setPhase(.connected)
@@ -745,13 +747,18 @@ actor T3CodeBackend {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 state.lock.lock()
+                // 取消处理器可能早于回调登记执行，此时直接结束，不能留下一条无人恢复的等待。
+                guard !state.finished else {
+                    state.lock.unlock()
+                    continuation.resume(returning: (ordered, [:], [:]))
+                    return
+                }
                 state.continuation = continuation
                 state.lock.unlock()
 
-                let deadlineWork = DispatchWorkItem {
-                    state.finish(winner: nil, ticket: nil)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak state] in
+                    state?.finish(winner: nil, ticket: nil)
                 }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: deadlineWork)
 
                 for candidate in ordered {
                     guard let baseURL = URL(string: candidate) else {
@@ -782,7 +789,6 @@ actor T3CodeBackend {
                             state.recordFailure(candidate: candidate, error: T3CodeError.invalidResponse)
                             return
                         }
-                        deadlineWork.cancel()
                         state.finish(winner: candidate, ticket: decoded.ticket)
                     }
                     state.lock.lock()
@@ -842,6 +848,7 @@ actor T3CodeBackend {
         if client == nil { throw T3CodeError.disconnected }
         let timer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             await self?.timeoutShellWaiters()
         }
         defer { timer.cancel() }
@@ -857,17 +864,24 @@ actor T3CodeBackend {
     }
 
     private func timeoutShellWaiters() {
-        guard !hasShellSnapshot else { return }
+        guard !Task.isCancelled, !hasShellSnapshot else { return }
         let waiters = shellWaiters
         shellWaiters.removeAll()
         for waiter in waiters { waiter.resume(throwing: T3CodeError.timeout) }
     }
 
-    private func waitForConfig(timeout: Double = 5) async throws {
+    // 所有配置消费者共享首份列表之后的 300 毫秒，避免每次读取都重新等待。
+    private func waitForInitialConfig() async {
+        guard config == nil, client != nil, hasShellSnapshot, .now < configDeadline else { return }
+        try? await waitForConfig(until: configDeadline)
+    }
+
+    private func waitForConfig(until deadline: ContinuousClock.Instant) async throws {
         if config != nil { return }
         if client == nil { throw T3CodeError.disconnected }
         let timer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
             await self?.timeoutConfigWaiters()
         }
         defer { timer.cancel() }
@@ -883,7 +897,7 @@ actor T3CodeBackend {
     }
 
     private func timeoutConfigWaiters() {
-        guard config == nil else { return }
+        guard !Task.isCancelled, config == nil else { return }
         let waiters = configWaiters
         configWaiters.removeAll()
         for waiter in waiters { waiter.resume(throwing: T3CodeError.timeout) }
@@ -1012,6 +1026,7 @@ actor T3CodeBackend {
             rows.removeAll()
             archivedRows.removeAll()
             projectsById.removeAll()
+            if !hasShellSnapshot { configDeadline = .now + .milliseconds(300) }
             hasShellSnapshot = true
             for row in snapshot.t3Array("threads") {
                 if let id = row.t3String("id") { rows[id] = row }
@@ -1143,6 +1158,7 @@ actor T3CodeBackend {
         }
         let timer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard !Task.isCancelled else { return }
             await self?.timeoutThreadWaiters(for: threadId)
         }
         defer { timer.cancel() }
@@ -1158,7 +1174,7 @@ actor T3CodeBackend {
     }
 
     private func timeoutThreadWaiters(for threadId: String) {
-        guard threadStreams[threadId]?.hasSnapshot != true else { return }
+        guard !Task.isCancelled, threadStreams[threadId]?.hasSnapshot != true else { return }
         failThreadWaiters(for: threadId, with: T3CodeError.timeout)
     }
 
@@ -1583,13 +1599,6 @@ actor T3CodeBackend {
             reasoningOptionId: optId,
             archived: archived
         ) else { return nil }
-        if let selection,
-           let inst = selection.t3String("instanceId"),
-           let slug = selection.t3String("model"),
-           modelRecord(instanceId: inst, slug: slug) != nil,
-           optId == nil {
-            summary.thinkingLevel = nil
-        }
         let usage = T3Mapping.contextUsage(projection: state?.projection)
         summary.contextTokens = usage.used
         summary.contextWindow = usage.window
@@ -1661,11 +1670,21 @@ actor T3CodeBackend {
     private func modelSelection(
         engine: String,
         model: String?,
-        thinkingLevel: String?
+        thinkingLevel: String?,
+        existing: CodeJSONValue? = nil
     ) -> (instanceId: String, json: CodeJSONValue) {
         let resolved = resolveModel(engine: engine, model: model)
         let slug = resolved.slug ?? defaultModelSlug(instanceId: resolved.instanceId) ?? ""
         var options: [CodeJSONValue] = []
+        // 只修改同一模型的思考选项，保留速度档等其他设置。
+        if let existing, existing.t3String("instanceId") == resolved.instanceId,
+           existing.t3String("model") == slug {
+            let reasoningID = reasoningOptionId(selection: existing)
+            options = existing.t3Array("options").filter { option in
+                guard let id = option.t3String("id") else { return false }
+                return id != reasoningID && !T3Mapping.isThinkingOption(id)
+            }
+        }
         if let canonical = thinkingLevel.flatMap(T3Mapping.canonicalThinkingLevel),
            let descriptor = modelRecord(instanceId: resolved.instanceId, slug: slug)
                .flatMap({ T3Mapping.reasoningDescriptor(model: $0) }),
@@ -1704,6 +1723,7 @@ actor T3CodeBackend {
     func fetchProviderUsageAccounts(forceRefresh: Bool = false) async -> [ProviderAccount] {
         if config == nil || forceRefresh {
             try? await ensureConnected()
+            await waitForInitialConfig()
         }
         if forceRefresh, client != nil {
             _ = try? await call(
@@ -2000,17 +2020,20 @@ actor T3CodeBackend {
 
     func listModels(force: Bool, engine: String) async throws -> [CodeModelOption] {
         try await ensureConnected()
+        await waitForInitialConfig()
         return T3Mapping.models(config: config, provider: engine == "all" ? nil : engine)
     }
 
     func listFavoriteModels() async throws -> [CodeFavoriteModel] {
         try await ensureConnected()
+        await waitForInitialConfig()
         return T3Mapping.favoriteModels(config: config)
     }
 
     /// 把收藏模型列表直接写回 T3 服务端配置（`server.updateSettings`），与桌面/网页端保持同一份数据。
     func updateFavoriteModels(_ favorites: [CodeFavoriteModel]) async throws -> [CodeFavoriteModel] {
         try await ensureConnected()
+        await waitForInitialConfig()
         let (patchKey, encodedFavorites) = encodeFavoriteModelsForServer(favorites)
         let updatedSettings = try await call(
             "server.updateSettings",
@@ -2231,6 +2254,7 @@ actor T3CodeBackend {
 
     func fetchSessionResources(id: String) async throws -> CodeSessionResourcesResponse {
         try await ensureConnected()
+        await waitForInitialConfig()
         let row = threadRow(id)
         let providerId = row?.field("modelSelection")?.t3String("instanceId") ?? row?.t3String("providerInstanceId")
         let provider = config?.t3Array("providers").first { $0.t3String("instanceId") == providerId }
@@ -2427,6 +2451,7 @@ actor T3CodeBackend {
         title: String?
     ) async throws -> CodeSessionDetailResponse {
         try await ensureConnected()
+        await waitForInitialConfig()
         let projectId = try await resolveProject(cwd: cwd)
         let selection = modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2496,6 +2521,7 @@ actor T3CodeBackend {
         attachments: [CodeAttachmentUpload]
     ) async throws {
         try await ensureConnected()
+        await waitForInitialConfig()
         guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
         var uploaded: [CodeJSONValue] = []
         for attachment in attachments {
@@ -2759,6 +2785,7 @@ actor T3CodeBackend {
         title: String? = nil
     ) async throws {
         try await ensureConnected()
+        await waitForInitialConfig()
         if let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty {
             _ = try await call(
                 "orchestration.dispatchCommand",
@@ -2786,7 +2813,8 @@ actor T3CodeBackend {
         let selection = modelSelection(
             engine: instanceId,
             model: model ?? current?.t3String("model"),
-            thinkingLevel: resolvedThinking
+            thinkingLevel: resolvedThinking,
+            existing: current
         )
         _ = try await call(
             "orchestration.dispatchCommand",

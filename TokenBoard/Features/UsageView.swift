@@ -26,32 +26,26 @@ struct UsageView: View {
         fixedProvider?.id == "grok" || fixedProvider?.id == "museai"
     }
 
-    private var activeSelection: String? {
-        selectedProviderID.flatMap { id in availableProviders.contains(where: { $0.id == id }) ? id : nil }
-    }
-    private var providerID: String? { fixedProvider?.id ?? fixedBalance?.id ?? activeSelection }
-
-    private var availableProviders: [(id: String, name: String)] {
-        store.snapshot?.availableUsageProviders ?? []
-    }
-
-    private var scopeName: String {
-        if let fixedProvider { return fixedProvider.displayName }
-        if let fixedBalance { return fixedBalance.name }
-        return availableProviders.first(where: { $0.id == activeSelection })?.name ?? "全部来源"
-    }
-
     var body: some View {
+        // 一次绘制只合并一次网关、直连与 T3 账本。
+        let snapshot = store.snapshot
+        let availableProviders = snapshot?.availableUsageProviders ?? []
+        let activeSelection = selectedProviderID.flatMap { id in
+            availableProviders.contains(where: { $0.id == id }) ? id : nil
+        }
+        let providerID = fixedProvider?.id ?? fixedBalance?.id ?? activeSelection
+        let scopeName = fixedProvider?.displayName ?? fixedBalance?.name
+            ?? availableProviders.first(where: { $0.id == activeSelection })?.name ?? "全部来源"
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                    if store.snapshot?.isDemo == true { DemoNotice() }
-                    if store.snapshot != nil, let error = store.errorMessage {
+                    if snapshot?.isDemo == true { DemoNotice() }
+                    if snapshot != nil, let error = store.errorMessage {
                         Text(error).font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk).padding(.leading, 4)
                     } else if let warning = store.cacheWarningMessage {
                         Text(warning).font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk).padding(.leading, 4)
                     }
                     if let fixedProvider {
-                        let account = store.snapshot?.accounts.first(where: { $0.id == fixedProvider.id }) ?? fixedProvider
+                        let account = snapshot?.accounts.first(where: { $0.id == fixedProvider.id }) ?? fixedProvider
                         ViewThatFits(in: .horizontal) {
                             if verticalSizeClass == .compact {
                                 HStack(alignment: .top, spacing: 12) {
@@ -66,7 +60,7 @@ struct UsageView: View {
                         }
                     }
                     if let fixedBalance {
-                        let account = store.snapshot?.balances.first(where: { $0.id == fixedBalance.id }) ?? fixedBalance
+                        let account = snapshot?.balances.first(where: { $0.id == fixedBalance.id }) ?? fixedBalance
                         if verticalSizeClass == .compact {
                             HStack(alignment: .top, spacing: 12) {
                                 section("积分与余额") { BalanceCard(account: account, hideAmounts: hideAmounts, showsTotal: true) }
@@ -80,10 +74,10 @@ struct UsageView: View {
                     if isQuotaOnlyProvider {
                         EmptyView()
                     } else if fixedProvider == nil && fixedBalance == nil {
-                        if let activity = store.snapshot?.dailyActivity {
+                        if let activity = snapshot?.dailyActivity {
                             DailyActivityView(activity: activity, providerID: providerID, hideAmounts: hideAmounts)
                         }
-                        if let snapshot = store.snapshot, let activity = snapshot.monthlyActivity ?? snapshot.dailyActivity {
+                        if let snapshot, let activity = snapshot.monthlyActivity ?? snapshot.dailyActivity {
                             NavigationLink {
                                 MonthlyUsagePage(store: store, activity: activity, providerID: providerID, hideAmounts: hideAmounts)
                             } label: {
@@ -95,24 +89,24 @@ struct UsageView: View {
                         periodPicker
                     }
                     if fixedProvider?.id == "kiro" {
-                        if let usage = store.snapshot?.kiroUsage?.first(where: { $0.period == period }) {
+                        if let usage = snapshot?.kiroUsage?.first(where: { $0.period == period }) {
                             KiroUsageCards(usage: usage, hideAmounts: hideAmounts)
                         } else {
                             BoardUnavailable(title: "用量暂不可用", message: "暂时无法读取 Kiro CLI 会话记录。")
                                 .frame(maxWidth: .infinity, minHeight: 200)
                         }
-                    } else if !isQuotaOnlyProvider, let summary = store.snapshot?.usageSummary(for: period, providerID: providerID) {
+                    } else if !isQuotaOnlyProvider, let summary = snapshot?.usageSummary(for: period, providerID: providerID) {
                         if summary.models.isEmpty {
                             BoardUnavailable(title: "暂无用量", message: "所选来源在这个周期暂无记录。")
                                 .frame(maxWidth: .infinity, minHeight: 240)
                         } else {
                             if verticalSizeClass == .compact {
                                 HStack(alignment: .top, spacing: 12) {
-                                    UsageSummaryCard(summary: summary, hideAmounts: hideAmounts, asOf: store.snapshot?.generatedAt ?? .now).frame(maxWidth: .infinity, alignment: .top)
+                                    UsageSummaryCard(summary: summary, hideAmounts: hideAmounts, asOf: snapshot?.generatedAt ?? .now).frame(maxWidth: .infinity, alignment: .top)
                                     section("使用分析") { UsageInsightsCard(summary: summary, hideAmounts: hideAmounts) }
                                 }
                             } else {
-                                UsageSummaryCard(summary: summary, hideAmounts: hideAmounts, asOf: store.snapshot?.generatedAt ?? .now)
+                                UsageSummaryCard(summary: summary, hideAmounts: hideAmounts, asOf: snapshot?.generatedAt ?? .now)
                                 section("使用分析") { UsageInsightsCard(summary: summary, hideAmounts: hideAmounts) }
                             }
                             ClaudeSectionHeader(title: "模型明细", leading: 4, top: 2, bottom: 0)
@@ -388,7 +382,7 @@ struct ModelBreakdownCard: View {
                             Text(model.name)
                                 .font(BoardFont.sans(15, weight: .medium))
                                 .foregroundStyle(ClaudePalette.ink)
-                            Text("\(model.source) · " + (hideAmounts ? "••• 次请求" : "\(model.requestCount) 次请求"))
+                            Text("\(UsageSourcePolicy.name(model.source, provider: model.providerID)) · " + (hideAmounts ? "••• 次请求" : "\(model.requestCount) 次请求"))
                                 .font(BoardFont.sans(12))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
                         }

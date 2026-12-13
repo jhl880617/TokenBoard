@@ -65,7 +65,10 @@ CHANNEL_LABELS = {
 }
 
 
-def channel_label(channel):
+def channel_label(channel, provider=None):
+    # 仅修正 Codex 账本的默认展示名，保留真实渠道和计价键。
+    if provider in ("codex", "openai-codex") and channel == "OpenAI":
+        return "Codex"
     return CHANNEL_LABELS.get(channel, channel)
 
 
@@ -95,6 +98,7 @@ class CodexUsageReader:
         self.native_snapshot_path = Path(native_snapshot_path) if native_snapshot_path else None
         self._files = {}
         self._snapshot_signature = None
+        self._archived_rows = None
         self._lock = threading.Lock()
 
     def _native_signature(self):
@@ -114,6 +118,10 @@ class CodexUsageReader:
         contexts, events = {}, []
         with path.open("rb") as source:
             for line in source:
+                # 大段对话和工具输出与用量无关。转义字段及宽字符编码仍交给 JSON 解码器。
+                if (b"turn_context" not in line and b"token_usage_record" not in line
+                        and b"\\u" not in line and b"\x00" not in line):
+                    continue
                 try:
                     event = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -190,7 +198,7 @@ class CodexUsageReader:
             for directory, _, names in os.walk(self.sessions_dir, onerror=walk_error):
                 files.extend(Path(directory) / name for name in names if name.endswith(".jsonl"))
             live = {str(path.relative_to(self.sessions_dir)) for path in files}
-            next_cache, rows = {}, []
+            next_cache, rows, changed = {}, [], set()
             for path in files:
                 try:
                     stat = path.stat()
@@ -198,17 +206,23 @@ class CodexUsageReader:
                     cached = self._files.get(path)
                     if cached is None or cached[0] != stamp:
                         cached = self._read_stable_file(path)
+                        changed.add(str(path.relative_to(self.sessions_dir)))
                     next_cache[path] = cached
                     rows.extend(cached[1])
                 except OSError as exc:
                     raise RuntimeError("Codex 会话读取失败，请重试") from exc
-            unchanged = (next_cache.keys() == self._files.keys() and
-                         all(next_cache[path][0] == self._files[path][0] for path in next_cache))
+            same_files = next_cache.keys() == self._files.keys()
+            unchanged = same_files and not changed
             signature = self._native_signature()
             snapshot_current = signature is not None and signature == self._snapshot_signature
             if self.native_snapshot_path is not None and not (unchanged and snapshot_current):
+                # 只对变化的完整会话做替换。数据库被外部修改、文件移除时完整对账。
+                incremental = snapshot_current and self._files.keys() <= next_cache.keys()
+                reconcile = changed if incremental else live
                 snapshots = []
                 for row in rows:
+                    if row["session"] not in reconcile:
+                        continue
                     dt = datetime.fromtimestamp(row["at"], TZ)
                     usage = {"inputTokens": row["input"], "outputTokens": row["output"],
                              "cachedInputTokens": row["cache_read"], "cacheCreationInputTokens": row["cache_write"],
@@ -221,12 +235,17 @@ class CodexUsageReader:
                         "period_week_start": (dt - timedelta(days=dt.weekday())).date().isoformat(),
                         "period_month": dt.strftime("%Y-%m"), "provider": "codex", "model": row["model"],
                         "request_count": 1, "usage": usage, "breakdown": {}, "captured_at": now})
-                tokenboard_snapshot.upsert(str(self.native_snapshot_path), snapshots, {"codex": live})
-            history = {}
-            for path in (self.snapshot_path, self.native_snapshot_path):
-                for row in self._historical(live, path):
-                    history[(row["session"], row["record_id"])] = row
-            rows.extend(history.values())
+                tokenboard_snapshot.upsert(str(self.native_snapshot_path), snapshots, {"codex": reconcile})
+            # 仅当外部快照未启用、会话集合及数据库均未被外部改动时复用历史。
+            if self.snapshot_path is None and snapshot_current and same_files and self._archived_rows is not None:
+                rows.extend(self._archived_rows)
+            else:
+                history = {}
+                for path in (self.snapshot_path, self.native_snapshot_path):
+                    for row in self._historical(live, path):
+                        history[(row["session"], row["record_id"])] = row
+                self._archived_rows = tuple(history.values())
+                rows.extend(self._archived_rows)
             self._files = next_cache
             self._snapshot_signature = self._native_signature()
             return [row for row in rows if row["at"] <= now + 60]
@@ -921,7 +940,7 @@ def daily_activity(records, now, price_book=None):
         days.append({"date": day, "models": [{"id": x["provider"] + ":" + x["model"],
                     "name": x["model"].split("/", 1)[-1],
                     "providerID": x["provider"],
-                    "source": channel_label(x["channel"]), "tokenCount": x["total"], "requestCount": x["requests"],
+                    "source": channel_label(x["channel"], x["provider"]), "tokenCount": x["total"], "requestCount": x["requests"],
                     "estimatedCostUSD": x["cost"] if x["priced"] else None} for x in entries]})
     return {"startDate": start.isoformat(), "endDate": today.isoformat(), "days": days}
 

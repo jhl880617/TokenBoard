@@ -23,6 +23,50 @@ class StaticSource:
 
 
 class NativeServerChecks(unittest.TestCase):
+    def test_cache_does_not_wait_for_collection(self):
+        source = SnapshotSource(reader=None)
+        first = {"generatedAt": "旧"}
+        with patch.object(source, "_refresh", return_value=first):
+            source.read()
+        entered, finish = threading.Event(), threading.Event()
+        def slow(**kwargs):
+            entered.set()
+            finish.wait(3)
+            return {"generatedAt": "新"}
+        with patch.object(source, "_refresh", side_effect=slow) as refresh:
+            worker = threading.Thread(target=source.read, kwargs={"force": True})
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(source.read_cached(), first)
+            finally:
+                finish.set()
+                worker.join(4)
+            self.assertEqual(source.read_cached()["generatedAt"], "新")
+            self.assertEqual(refresh.call_count, 1)
+        source.invalidate_cache()
+        with patch.object(source, "_refresh", return_value={"generatedAt": "重建"}):
+            self.assertEqual(source.read_cached()["generatedAt"], "重建")
+
+    def test_independent_collectors_overlap(self):
+        barrier = threading.Barrier(3, timeout=3)
+        class Reader:
+            def records(self, now):
+                barrier.wait()
+                return []
+        with tempfile.TemporaryDirectory() as directory:
+            source = SnapshotSource(reader=Reader(), config_dir=Path(directory))
+            def accounts(**kwargs):
+                barrier.wait()
+                return [], [], None
+            def balances():
+                barrier.wait()
+                return []
+            with patch('native_server.collect_native_accounts', side_effect=accounts), patch.object(
+                    source.source_store, 'fetch_all', side_effect=balances):
+                self.assertEqual(source.read()["accounts"], [])
+
+
     def test_kiro_usage_counts_unique_turns_without_inventing_models(self):
         now = datetime(2026, 11, 5, 8, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory:
@@ -112,9 +156,12 @@ class NativeServerChecks(unittest.TestCase):
             self.assertEqual(error.exception.code, 503)
             error.exception.close()
             headers["X-TokenBoard-Stale-OK"] = "1"
-            for path in ("/api/v1/snapshot", "/api/v1/widget"):
+            for path in ("/api/v1/snapshot", "/api/v1/widget", "/api/v1/snapshot?widget=1"):
                 with urlopen(Request(root + path, headers=headers)) as response:
                     body = json.load(response)
+                    if path.endswith("widget=1"):
+                        self.assertEqual(body["usage"], [])
+                        self.assertNotIn("dailyActivity", body)
                     self.assertTrue(body["isStale"])
                     self.assertEqual(body["generatedAt"], "2026-10-28T10:00:00Z")
         finally:
@@ -283,7 +330,7 @@ class NativeServerChecks(unittest.TestCase):
             source = SnapshotSource(reader=FakeReader(), config_dir=conf)
             pulse = {"accounts": []}
 
-            def fake_refresh():
+            def fake_refresh(*, force=False):
                 _, _, prices = source._load_price_tables()
                 return dashboard(pulse, source.reader.records(now), now, PriceBook(prices), None)
 
