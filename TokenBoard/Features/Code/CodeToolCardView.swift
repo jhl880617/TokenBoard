@@ -238,8 +238,15 @@ struct CodeInlineDiffBlock: View {
     let diff: CodeToolDiff
     var showsFullPath = true
     var maxLines: Int? = 60
+    @State private var showAllLines = false
+
+    private var initialLimit: Int { maxLines ?? 200 }
 
     var body: some View {
+        let allLines = diff.text.components(separatedBy: .newlines)
+        let isTruncated = !showAllLines && allLines.count > initialLimit
+        let visibleLines = isTruncated ? Array(allLines.prefix(initialLimit)) : allLines
+
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(showsFullPath ? diff.path : URL(fileURLWithPath: diff.path).lastPathComponent)
@@ -262,8 +269,8 @@ struct CodeInlineDiffBlock: View {
             ClaudeDivider()
 
             ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(diff.text.splitlinesLimited(maxLines: maxLines).enumerated()), id: \.offset) { _, line in
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(visibleLines.enumerated()), id: \.offset) { _, line in
                         Text(line.isEmpty ? " " : line)
                             .font(BoardFont.mono(11.5))
                             .foregroundStyle(lineColor(for: line))
@@ -274,6 +281,22 @@ struct CodeInlineDiffBlock: View {
                     }
                 }
                 .padding(.vertical, 6)
+            }
+
+            if isTruncated {
+                ClaudeDivider()
+                Button {
+                    ClaudeHaptics.impact()
+                    showAllLines = true
+                } label: {
+                    Text("展开剩余 \(allLines.count - initialLimit) 行")
+                        .font(BoardFont.sans(12, weight: .medium))
+                        .foregroundStyle(BoardTheme.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -300,13 +323,5 @@ struct CodeInlineDiffBlock: View {
             return ClaudePalette.destructive.opacity(0.11)
         }
         return .clear
-    }
-}
-
-private extension String {
-    func splitlinesLimited(maxLines: Int?) -> [String] {
-        let lines = components(separatedBy: .newlines)
-        guard let maxLines, lines.count > maxLines else { return lines }
-        return Array(lines.prefix(maxLines)) + ["... (其余 \(lines.count - maxLines) 行请在右上角「变更」抽屉查看)"]
     }
 }

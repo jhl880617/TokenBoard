@@ -43,6 +43,8 @@ struct T3Route: Identifiable, Sendable, Equatable {
 enum T3Settings {
     private static let service = "local.tokenboard.t3"
     private static let account = "access-token"
+    private static let tokenCacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedTokenValue: String?
     private static let baseURLKey = "t3.baseURL"
     private static let routesKey = "t3.routes"
     private static let pairedRoutesKey = "t3.pairedRoutes"
@@ -156,8 +158,8 @@ enum T3Settings {
             routes: routes
         )
         saveScopes(result.scopes)
-        if let serverVersion = descriptor.serverVersion, !serverVersion.isEmpty {
-            saveServerVersion(serverVersion)
+        if !descriptor.serverVersion.isEmpty {
+            saveServerVersion(descriptor.serverVersion)
         }
     }
 
@@ -246,6 +248,7 @@ enum T3Settings {
     }
 
     static func clear() {
+        tokenCacheLock.withLock { cachedTokenValue = nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -266,6 +269,9 @@ enum T3Settings {
     }
 
     static func token() throws -> String {
+        if let cached = tokenCacheLock.withLock({ cachedTokenValue }) {
+            return cached
+        }
         var item: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -278,6 +284,7 @@ enum T3Settings {
         #if DEBUG && targetEnvironment(simulator)
         if status == errSecMissingEntitlement || status == errSecItemNotFound,
            let value = SharedStorage.preferences.string(forKey: simulatorTokenKey), !value.isEmpty {
+            tokenCacheLock.withLock { cachedTokenValue = value }
             return value
         }
         #endif
@@ -287,6 +294,7 @@ enum T3Settings {
             throw T3SettingsError.keychain
         }
         item.removeAll()
+        tokenCacheLock.withLock { cachedTokenValue = value }
         return value
     }
 
@@ -304,6 +312,7 @@ enum T3Settings {
         #if DEBUG && targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
             SharedStorage.preferences.set(token, forKey: simulatorTokenKey)
+            tokenCacheLock.withLock { cachedTokenValue = token }
             return
         }
         #endif
@@ -314,6 +323,7 @@ enum T3Settings {
         } else if status != errSecSuccess {
             throw T3SettingsError.keychain
         }
+        tokenCacheLock.withLock { cachedTokenValue = token }
     }
 
     private static func clean(_ raw: String) -> String? {

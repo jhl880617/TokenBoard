@@ -311,13 +311,38 @@ struct CodeTimelineAttachment: Codable, Hashable, Sendable {
     var sizeBytes: Int? = nil
 }
 
-struct CodeAttachmentUpload: Encodable, Identifiable, Equatable, Sendable {
+enum CodeAttachmentUploadState: Equatable, Sendable {
+    case idle
+    case uploading
+    case uploaded
+    case failed(String)
+
+    var isUploaded: Bool {
+        if case .uploaded = self { return true }
+        return false
+    }
+
+    var isUploading: Bool {
+        if case .uploading = self { return true }
+        return false
+    }
+
+    var failureMessage: String? {
+        if case .failed(let msg) = self { return msg }
+        return nil
+    }
+}
+
+struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let kind: String
     let name: String
     let mimeType: String
     let dataBase64: String
     var previewData: Data? = nil
+    var uploadedAttachmentId: String? = nil
+    var uploadedSizeBytes: Int? = nil
+    var uploadState: CodeAttachmentUploadState = .idle
 
     init(
         id: UUID = UUID(),
@@ -325,7 +350,10 @@ struct CodeAttachmentUpload: Encodable, Identifiable, Equatable, Sendable {
         name: String,
         mimeType: String,
         dataBase64: String,
-        previewData: Data? = nil
+        previewData: Data? = nil,
+        uploadedAttachmentId: String? = nil,
+        uploadedSizeBytes: Int? = nil,
+        uploadState: CodeAttachmentUploadState = .idle
     ) {
         self.id = id
         self.kind = kind
@@ -333,13 +361,32 @@ struct CodeAttachmentUpload: Encodable, Identifiable, Equatable, Sendable {
         self.mimeType = mimeType
         self.dataBase64 = dataBase64
         self.previewData = previewData
+        self.uploadedAttachmentId = uploadedAttachmentId
+        self.uploadedSizeBytes = uploadedSizeBytes
+        self.uploadState = uploadedAttachmentId != nil ? .uploaded : uploadState
     }
 
     enum CodingKeys: String, CodingKey {
+        case id
         case kind
         case name
         case mimeType
         case dataBase64
+        case uploadedAttachmentId
+        case uploadedSizeBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        kind = try c.decode(String.self, forKey: .kind)
+        name = try c.decode(String.self, forKey: .name)
+        mimeType = try c.decode(String.self, forKey: .mimeType)
+        dataBase64 = try c.decode(String.self, forKey: .dataBase64)
+        uploadedAttachmentId = try c.decodeIfPresent(String.self, forKey: .uploadedAttachmentId)
+        uploadedSizeBytes = try c.decodeIfPresent(Int.self, forKey: .uploadedSizeBytes)
+        previewData = nil
+        uploadState = uploadedAttachmentId != nil ? .uploaded : .idle
     }
 }
 
@@ -599,6 +646,73 @@ struct CodeQueuedRun: Codable, Identifiable, Hashable, Sendable {
     let queuePosition: Int?
     let isHeld: Bool
     let attachmentCount: Int
+}
+
+enum CodePendingSubmissionStatus: Codable, Equatable, Sendable {
+    case waitingForConnection
+    case uploadingAttachments
+    case sending
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .waitingForConnection: return "等待连接恢复后自动发送"
+        case .uploadingAttachments: return "正在补传附件…"
+        case .sending: return "正在发送…"
+        case .failed(let message): return message.isEmpty ? "发送失败 · 点击重试" : "发送失败：\(message)"
+        }
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .uploadingAttachments, .sending: return true
+        case .waitingForConnection, .failed: return false
+        }
+    }
+}
+
+/// 离线 / 未连接 / 附件尚未上传完成时的本地待发件箱条目，连上 T3 后自动补发。
+struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let sessionID: String
+    var text: String
+    var mode: String
+    var attachments: [CodeAttachmentUpload]
+    var status: CodePendingSubmissionStatus
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        sessionID: String,
+        text: String,
+        mode: String,
+        attachments: [CodeAttachmentUpload] = [],
+        status: CodePendingSubmissionStatus = .waitingForConnection,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.text = text
+        self.mode = mode
+        self.attachments = attachments
+        self.status = status
+        self.createdAt = createdAt
+    }
+}
+
+/// 提示词暂存箱（Prompt Stash）：把写到一半的长提示词暂存起来，稍后一键恢复或复用。
+struct CodeStashedPrompt: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let sessionID: String?
+    let text: String
+    let createdAt: Date
+
+    init(id: UUID = UUID(), sessionID: String?, text: String, createdAt: Date = Date()) {
+        self.id = id
+        self.sessionID = sessionID
+        self.text = text
+        self.createdAt = createdAt
+    }
 }
 
 struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {

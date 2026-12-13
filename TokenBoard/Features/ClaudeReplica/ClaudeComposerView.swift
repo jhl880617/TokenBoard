@@ -22,6 +22,8 @@ struct ClaudeComposerView: View {
     var onStop: () -> Void
     /// 运行时长按发送键的备用动作：排队等这一轮结束再发。
     var onQueueSend: (() -> Void)? = nil
+    /// 未连接、断网或附件尚未上传完成时，把发送按钮图标切换为等待发送（archive-arrow-up）。
+    var prefersPendingQueueIcon = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -209,7 +211,7 @@ struct ClaudeComposerView: View {
         }
         .buttonStyle(.plain)
         .disabled(!canSendOrStop)
-        .accessibilityLabel(showsStop ? "停止生成" : "发送消息")
+        .accessibilityLabel(showsStop ? "停止生成" : (prefersPendingQueueIcon ? "加入等待发送" : (steering ? "引导当前生成" : "发送消息")))
         .overlay {
             if !canSendOrStop {
                 // 禁用样式由共用徽章绘制，避免系统再次降低箭头对比度。
@@ -231,17 +233,20 @@ struct ClaudeComposerView: View {
 
     private func sendBadge(stopping: Bool) -> some View {
         ZStack {
-            // 发送、引导与停止统一主色，细线矢量图标风格一致。
+            // 发送、引导、等待发送与停止统一主色，细线矢量图标风格一致。
             Circle().fill((stopping || canSend) ? BoardTheme.accent : ClaudePalette.disabledSendFill)
             if stopping {
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(Color.white)
                     .frame(width: 11, height: 11)
+            } else if prefersPendingQueueIcon && canSend {
+                ClaudeGlyph.queue.sized(20)
+                    .foregroundStyle(Color.white)
             } else if steering {
                 ClaudeGlyph.steer.sized(20)
                     .foregroundStyle(Color.white)
             } else {
-                ClaudeGlyph.up.sized(20)
+                ClaudeGlyph.send.sized(20)
                     .foregroundStyle(Color.white)
             }
         }

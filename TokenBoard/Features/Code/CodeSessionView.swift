@@ -28,6 +28,7 @@ struct CodeSessionView: View {
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
     @State private var transcriptLanded = false
+    @State private var visibleGroupLimit = 18
     @State private var lastStreamScrollAt: Date = .distantPast
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
@@ -69,9 +70,28 @@ struct CodeSessionView: View {
                 selectingText: $selectingText,
                 sharingText: $sharingText,
                 showsScheduledTasks: $showsScheduledTasks,
-                onLoadOlderHistory: {
+                visibleGroupLimit: visibleGroupLimit,
+                onLoadOlderHistory: { anchorGroupID, hasHiddenLocalGroups in
                     isReadingWithGesture = false
                     followsLatest = false
+                    if hasHiddenLocalGroups {
+                        visibleGroupLimit += 18
+                        if let anchorGroupID {
+                            Task {
+                                await Task.yield()
+                                proxy.scrollTo(anchorGroupID, anchor: .top)
+                            }
+                        }
+                    } else {
+                        visibleGroupLimit += 30
+                        Task {
+                            await store.loadOlderHistory()
+                            if let anchorGroupID, !Task.isCancelled {
+                                await Task.yield()
+                                proxy.scrollTo(anchorGroupID, anchor: .top)
+                            }
+                        }
+                    }
                 }
             )
             .padding(.horizontal, 18)
@@ -88,6 +108,9 @@ struct CodeSessionView: View {
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
+            if store.activeSession?.id == sessionID && !store.timeline.isEmpty {
+                transcriptLanded = true
+            }
         }
         .contentMargins(.top, topInset + 48, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
@@ -118,9 +141,24 @@ struct CodeSessionView: View {
             followsLatest = true
             Task { await pinToBottom(proxy) }
         }
-        .onChange(of: store.timeline.count) { _, _ in
+        .onChange(of: store.timeline.isEmpty) { wasEmpty, isEmpty in
+            if wasEmpty && !isEmpty {
+                if !debugScrollToTop && followsLatest && !isReadingWithGesture {
+                    proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+                }
+                transcriptLanded = true
+            }
+        }
+        .onChange(of: store.timeline.first?.id) { oldID, newID in
+            // 顶部补拉历史或缓存升级为完整时间线时，若用户仍在底部，立即无动画锁底，避免视口被顶飞到最旧消息。
+            guard oldID != nil, newID != nil, oldID != newID else { return }
+            guard followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
+            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+        }
+        .onChange(of: store.timeline.last?.id) { oldID, newID in
+            guard newID != nil, oldID != newID else { return }
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
-            if transcriptLanded {
+            if transcriptLanded && oldID != nil {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 }
@@ -136,7 +174,8 @@ struct CodeSessionView: View {
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         }
         .onChange(of: sessionID) { _, _ in
-            transcriptLanded = false
+            visibleGroupLimit = 18
+            transcriptLanded = debugScrollToTop
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
@@ -188,12 +227,17 @@ struct CodeSessionView: View {
             }
         }
         .task(id: sessionID) {
-            transcriptLanded = debugScrollToTop
+            visibleGroupLimit = 18
+            let hasCache = store.prepareSessionCache(sessionID)
+            transcriptLanded = debugScrollToTop || hasCache
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
+            if hasCache && !debugScrollToTop {
+                proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+            }
             await store.openSession(sessionID)
-            if !debugScrollToTop {
+            if !debugScrollToTop && followsLatest && !isReadingWithGesture {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 try? await Task.sleep(nanoseconds: 36_000_000)
                 if !Task.isCancelled && followsLatest && !isReadingWithGesture {
@@ -452,6 +496,26 @@ struct CodeSessionView: View {
             showsRenameAlert = true
         } label: {
             Label("重命名会话", image: "ClaudeIconRename")
+        }
+
+        if session?.readOnly != true {
+            Button {
+                ClaudeHaptics.impact()
+                Task { await store.regenerateCurrentSessionTitle() }
+            } label: {
+                Label("重新生成标题", image: "ClaudeIconRegenerate")
+            }
+            .disabled(!canSubmit || session?.running == true)
+
+            Button {
+                ClaudeHaptics.impact()
+                Task { await store.toggleCurrentSessionSettled() }
+            } label: {
+                Label(
+                    session?.settled == true ? "取消已处理" : "标记已处理",
+                    image: "ClaudeIconCheck"
+                )
+            }
         }
 
         Button {

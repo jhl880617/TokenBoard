@@ -76,15 +76,25 @@ final class DirectChatUsageStore {
     private(set) var records: [Record]
     private var balances: [UsageMatchKey: BalanceAccount] = [:]
     private var lastProbe: [UsageMatchKey: Date] = [:]
-    private var calendar: Calendar {
+    private static let gregorianCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.firstWeekday = 2
         return calendar
-    }
+    }()
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = gregorianCalendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+    private var calendar: Calendar { Self.gregorianCalendar }
 
     init(file: URL = URL.applicationSupportDirectory.appending(path: "direct-chat-usage.json")) {
         self.writer = DiskWriter(file: file)
-        self.records = (try? JSONDecoder().decode([Record].self, from: Data(contentsOf: file))) ?? []
+        let loaded = (try? JSONDecoder().decode([Record].self, from: Data(contentsOf: file))) ?? []
+        let cutoff = Date().addingTimeInterval(-366 * 86_400)
+        self.records = loaded.filter { $0.timestamp >= cutoff }
     }
 
     nonisolated static func matchKey(for config: DirectChatConfig) -> UsageMatchKey? {
@@ -103,6 +113,10 @@ final class DirectChatUsageStore {
                             baseHost: key.normalizedHost, keyFingerprint: key.keyHashPrefix,
                             model: config.model, usage: usage)
         records.append(record)
+        let cutoff = Date().addingTimeInterval(-366 * 86_400)
+        if let first = records.first, first.timestamp < cutoff {
+            records.removeAll { $0.timestamp < cutoff }
+        }
         await writer.save(records)
     }
 
@@ -156,10 +170,7 @@ final class DirectChatUsageStore {
                                 previousTokenCount: (base?.previousTokenCount ?? 0) + previousLocal,
                                 previousByProvider: previous)
         }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
+        let formatter = Self.dayFormatter
         let firstDay = formatter.string(from: calendar.date(byAdding: .day, value: -181, to: now) ?? now)
         let today = formatter.string(from: now)
         let activity = remote?.dailyActivity
@@ -193,10 +204,10 @@ final class DirectChatUsageStore {
                               unit: "Tokens", caption: "累计消耗", remainingAmount: nil, totalAmount: nil)
     }
 
-    func refreshBalance(config: DirectChatConfig, remote: DashboardSnapshot?) async {
+    func refreshBalance(config: DirectChatConfig, remote: DashboardSnapshot?, force: Bool = false) async {
         guard remote?.isDemo != true, let key = Self.matchKey(for: config),
               remote?.matchKeys?.contains(key) != true,
-              Date().timeIntervalSince(lastProbe[key] ?? .distantPast) > 300 else { return }
+              force || Date().timeIntervalSince(lastProbe[key] ?? .distantPast) > 300 else { return }
         switch await DirectChatBalanceProbe.fetch(config: config, host: key.normalizedHost) {
         case .balance(let balance):
             lastProbe[key] = .now

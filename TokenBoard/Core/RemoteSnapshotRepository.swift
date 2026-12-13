@@ -50,6 +50,9 @@ struct ConnectionPairingPayload: Codable, Sendable {
 enum ConnectionSettings {
     private static let service = "local.tokenboard.snapshot"
     private static let account = "bearer-token"
+    private static let tokenCacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedTokenValue: String?
+    private nonisolated(unsafe) static var hasSyncedSharedToken = false
     private static let tailscaleService = "local.tokenboard.tailscale"
     private static let tailscaleAccount = "auth-key"
     private static let urlKey = "snapshotURL"
@@ -456,6 +459,7 @@ enum ConnectionSettings {
         #if DEBUG && targetEnvironment(simulator)
         if status == errSecMissingEntitlement && simulatorTest {
             UserDefaults.standard.set(token, forKey: "simulatorTestToken")
+            tokenCacheLock.withLock { cachedTokenValue = token }
             return
         }
         #endif
@@ -473,16 +477,26 @@ enum ConnectionSettings {
             #endif
             throw ConnectionError.keychain
         }
+        tokenCacheLock.withLock {
+            cachedTokenValue = token
+            hasSyncedSharedToken = false
+        }
     }
 
     static func token() throws -> String {
+        if let cached = tokenCacheLock.withLock({ cachedTokenValue }) {
+            return cached
+        }
         #if WIDGET_EXTENSION
         var shared = sharedQuery
         shared[kSecReturnData as String] = true
         shared[kSecMatchLimit as String] = kSecMatchLimitOne
         var sharedResult: CFTypeRef?
         if SecItemCopyMatching(shared as CFDictionary, &sharedResult) == errSecSuccess,
-           let data = sharedResult as? Data, let value = String(data: data, encoding: .utf8) { return value }
+           let data = sharedResult as? Data, let value = String(data: data, encoding: .utf8) {
+            tokenCacheLock.withLock { cachedTokenValue = value }
+            return value
+        }
         #endif
         var item = query
         item[kSecReturnData as String] = true
@@ -494,12 +508,25 @@ enum ConnectionSettings {
            let parts = URLComponents(string: urlText),
            parts.scheme?.lowercased() == "http",
            isPrivateOrLocalHost(parts.host ?? ""),
-           let value = SharedStorage.preferences.string(forKey: "simulatorTestToken") { return value }
+           let value = SharedStorage.preferences.string(forKey: "simulatorTestToken") {
+            tokenCacheLock.withLock { cachedTokenValue = value }
+            return value
+        }
         #endif
         guard status == errSecSuccess,
               let data = result as? Data, let value = String(data: data, encoding: .utf8) else { throw ConnectionError.keychain }
         #if !WIDGET_EXTENSION
-        try? saveSharedToken(value)
+        let shouldSync = tokenCacheLock.withLock {
+            cachedTokenValue = value
+            guard !hasSyncedSharedToken else { return false }
+            hasSyncedSharedToken = true
+            return true
+        }
+        if shouldSync {
+            try? saveSharedToken(value)
+        }
+        #else
+        tokenCacheLock.withLock { cachedTokenValue = value }
         #endif
         return value
     }

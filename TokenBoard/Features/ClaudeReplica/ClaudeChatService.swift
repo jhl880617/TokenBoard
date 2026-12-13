@@ -788,21 +788,30 @@ enum ClaudeChatLocalCache {
         }
     }
 
+    private nonisolated(unsafe) static var pendingSaveWork: DispatchWorkItem?
+
     static func save(_ payload: ClaudeChatCachePayload) {
         let url = cacheURL
         ioQueue.async {
-            let folder = url.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            guard let data = try? encoder.encode(payload) else { return }
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            pendingSaveWork?.cancel()
+            let work = DispatchWorkItem {
+                let folder = url.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                guard let data = try? encoder.encode(payload) else { return }
+                try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            pendingSaveWork = work
+            ioQueue.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
         }
     }
 
     static func clear() {
         let url = cacheURL
         ioQueue.async {
+            pendingSaveWork?.cancel()
+            pendingSaveWork = nil
             try? FileManager.default.removeItem(at: url)
         }
     }

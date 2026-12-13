@@ -2133,6 +2133,16 @@ actor T3CodeBackend {
         return projectId
     }
 
+    /// 选中附件后立即上传到 T3，返回 attachmentId 与字节数；发送消息时直接复用，避免发消息卡在上传。
+    func uploadAttachment(_ attachment: CodeAttachmentUpload) async throws -> (attachmentId: String, sizeBytes: Int) {
+        try await ensureConnected()
+        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        let uploaded = try await upload(attachment, baseURL: baseURL)
+        guard let attachmentId = uploaded.t3String("id") else { throw T3CodeError.invalidResponse }
+        let sizeBytes = uploaded.t3Int("sizeBytes") ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
+        return (attachmentId, sizeBytes)
+    }
+
     func sendMessage(
         sessionId: String,
         text: String,
@@ -2143,7 +2153,19 @@ actor T3CodeBackend {
         guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
         var uploaded: [CodeJSONValue] = []
         for attachment in attachments {
-            uploaded.append(try await upload(attachment, baseURL: baseURL))
+            if let existingId = attachment.uploadedAttachmentId, !existingId.isEmpty {
+                let isImage = attachment.kind == "image"
+                let sizeBytes = attachment.uploadedSizeBytes ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
+                uploaded.append(.object([
+                    "type": .string(isImage ? "image" : "file"),
+                    "id": .string(existingId),
+                    "name": .string(attachment.name),
+                    "mimeType": .string(attachment.mimeType),
+                    "sizeBytes": .int(sizeBytes),
+                ]))
+            } else {
+                uploaded.append(try await upload(attachment, baseURL: baseURL))
+            }
         }
         let row = threadRow(sessionId)
         let running = row.map { T3Mapping.isRunning(row: $0) } ?? false
@@ -2427,6 +2449,19 @@ actor T3CodeBackend {
                 "type": .string("thread.model-selection.set"),
                 "threadId": .string(sessionId),
                 "modelSelection": selection.json,
+            ])
+        )
+    }
+
+    /// 让 T3 根据当前会话上下文重新生成标题。
+    func regenerateTitle(sessionId: String) async throws {
+        try await ensureConnected()
+        _ = try await call(
+            "orchestration.dispatchCommand",
+            payload: .object([
+                "commandId": .string(UUID().uuidString),
+                "type": .string("thread.title.regenerate"),
+                "threadId": .string(sessionId),
             ])
         )
     }

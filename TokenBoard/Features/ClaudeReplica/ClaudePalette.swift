@@ -142,7 +142,9 @@ enum ClaudeGlyph: String {
     case filter = "Filter"
 
     case down = "Down"
+    case send = "Send"
     case steer = "Steer"
+    case queue = "Queue"
     case up = "Up"
     case back = "Back"
     case folder = "Folder"

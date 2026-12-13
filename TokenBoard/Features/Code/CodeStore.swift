@@ -27,6 +27,13 @@ final class CodeStore {
     private(set) var timelineGroups: [CodeTimelineGroup] = []
     var pendingApprovals: [CodeApprovalRequest] = []
     var queuedRuns: [CodeQueuedRun] = []
+    /// 离线 / 未连接 / 附件未上传完时的本地待发件箱（持久化，重连后自动补发）。
+    var pendingSubmissions: [CodePendingSubmission] = []
+    /// 提示词暂存箱（Prompt Stash）。
+    var stashedPrompts: [CodeStashedPrompt] = []
+    private static let pendingSubmissionsKey = "code.pendingSubmissions.v1"
+    private static let promptStashKey = "code.promptStash.v1"
+    @ObservationIgnored private var pendingFlushTask: Task<Void, Never>?
     var availableCommands: [CodeSlashCommand] = []
     var availableModels: [CodeModelOption] = []
     /// 与 T3 `settings.favoriteModels` 双向同步的收藏模型列表（单一数据源，不再维护独立本地收藏）。
@@ -106,6 +113,17 @@ final class CodeStore {
     init() {
         liveDrafts = UserDefaults.standard.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
         draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
+        if let rawPending = UserDefaults.standard.data(forKey: Self.pendingSubmissionsKey),
+           var decoded = try? JSONDecoder().decode([CodePendingSubmission].self, from: rawPending) {
+            for idx in decoded.indices where decoded[idx].status.isBusy {
+                decoded[idx].status = .waitingForConnection
+            }
+            pendingSubmissions = decoded
+        }
+        if let rawStash = UserDefaults.standard.data(forKey: Self.promptStashKey),
+           let decoded = try? JSONDecoder().decode([CodeStashedPrompt].self, from: rawStash) {
+            stashedPrompts = decoded
+        }
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-code-empty-demo") {
@@ -223,20 +241,27 @@ final class CodeStore {
     }
 
     func commitDraft(for sessionID: String) {
+        let hadPendingSave = draftSaveTask != nil
         draftSaveTask?.cancel()
         draftSaveTask = nil
         let preview = liveDrafts[sessionID].flatMap(Self.makeDraftPreview)
-        if preview == nil {
-            liveDrafts.removeValue(forKey: sessionID)
+        var changed = hadPendingSave
+        if preview == nil, liveDrafts.removeValue(forKey: sessionID) != nil {
+            changed = true
         }
         if draftPreviews[sessionID] != preview {
+            changed = true
             if let preview {
                 draftPreviews[sessionID] = preview
             } else {
                 draftPreviews.removeValue(forKey: sessionID)
             }
         }
-        UserDefaults.standard.set(liveDrafts, forKey: Self.draftsKey)
+        guard changed else { return }
+        let snapshot = liveDrafts
+        Task.detached(priority: .utility) {
+            UserDefaults.standard.set(snapshot, forKey: Self.draftsKey)
+        }
     }
 
     func clearDraft(for sessionID: String) {
@@ -333,10 +358,14 @@ final class CodeStore {
 
     /// 状态点只信相位：掉线/重连时立刻清掉缓存的「主机在线」，不再绿着骗人。
     private func applyLinkPhase(_ phase: CodeLinkPhase) {
+        let wasConnected = linkPhase.isConnected
         linkPhase = phase
         switch phase {
         case .connected:
             statusError = nil
+            if !wasConnected && !pendingSubmissions.isEmpty {
+                schedulePendingFlush()
+            }
         case .connecting:
             statusError = nil
         case .reconnecting:
@@ -475,6 +504,7 @@ final class CodeStore {
         if listFailure == nil {
             persistIndexSnapshot()
             schedulePreload()
+            refreshWorkingTreeStats(for: sessions)
             Task { [weak self] in await self?.loadFavoriteModels() }
         }
     }
@@ -897,6 +927,27 @@ final class CodeStore {
         persistIndexSnapshot()
     }
 
+    /// 进页前同步命中内存缓存，避免等待网络往返导致首帧白屏。
+    @discardableResult
+    func prepareSessionCache(_ id: String) -> Bool {
+        #if DEBUG
+        if isDebugDemoMode { return true }
+        #endif
+        if activeSession?.id == id, !timeline.isEmpty { return true }
+        guard let ram = cachedTimelines[id], !ram.isEmpty else { return false }
+        let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
+        isLoadingOlderHistory = false
+        pendingApprovals = []
+        queuedRuns = []
+        currentDiff = nil
+        streamingAssistantID = nil
+        activeSession = knownSession
+        timeline = ram
+        hasMoreHistory = cachedHasMoreHistory[id] ?? false
+        isSessionLoading = false
+        return true
+    }
+
     func openSession(_ id: String) async {
         #if DEBUG
         if isDebugDemoMode, let demo = sessions.first(where: { $0.id == id }) {
@@ -1030,7 +1081,10 @@ final class CodeStore {
         resourcesTask = nil
         activeSession = nil
         latestSeq = 0
+        suppressTimelineGroupRebuild = true
         timeline = []
+        suppressTimelineGroupRebuild = false
+        timelineGroups = []
         pendingApprovals = []
         queuedRuns = []
         currentDiff = nil
@@ -1386,18 +1440,24 @@ final class CodeStore {
 
     // MARK: - 定时任务
 
-    /// 列表行的 +N −M：只对当前可见的会话按 cwd 取一次，6 秒内不重复请求。
+    /// 列表行的 +N −M：按会话列表顺序优先刷新最近可见工作区，6 秒内不重复请求。
     func refreshWorkingTreeStats(for sessions: [CodeSessionSummary]) {
         guard T3Settings.isConfigured else { return }
         let now = Date()
-        let cwds = Set(sessions.map(\.cwd).filter { !$0.isEmpty })
-        let stale = cwds.filter { cwd in
+        var orderedCwds: [String] = []
+        var seenCwds = Set<String>()
+        for session in sessions where !session.cwd.isEmpty {
+            if seenCwds.insert(session.cwd).inserted {
+                orderedCwds.append(session.cwd)
+            }
+        }
+        let stale = orderedCwds.filter { cwd in
             guard let at = workingTreeStatsRefreshAt[cwd] else { return true }
             return now.timeIntervalSince(at) > 6
         }
         guard !stale.isEmpty else { return }
         workingTreeStatsTask?.cancel()
-        let batch = Array(stale.prefix(8))
+        let batch = Array(stale.prefix(16))
         workingTreeStatsTask = Task { [weak self] in
             var fetched: [String: CodeTreeStats] = [:]
             await withTaskGroup(of: (String, CodeTreeStats?).self) { group in
@@ -1599,6 +1659,246 @@ final class CodeStore {
             try await T3CodeBackend.shared.resumeQueue(sessionId: sid)
         } catch {
             sessionError = error.localizedDescription
+        }
+    }
+
+    // MARK: - 离线待发件箱（Pending Outbox）
+
+    func pendingSubmissions(for sessionID: String) -> [CodePendingSubmission] {
+        pendingSubmissions.filter { $0.sessionID == sessionID }
+    }
+
+    private func persistPendingSubmissions() {
+        let snapshot = pendingSubmissions
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Self.pendingSubmissionsKey)
+            }
+        }
+    }
+
+    func enqueuePendingSubmission(
+        sessionID: String,
+        text: String,
+        mode: String,
+        attachments: [CodeAttachmentUpload],
+        status: CodePendingSubmissionStatus = .waitingForConnection
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        let entry = CodePendingSubmission(
+            sessionID: sessionID,
+            text: trimmed,
+            mode: mode,
+            attachments: attachments,
+            status: status
+        )
+        pendingSubmissions.append(entry)
+        persistPendingSubmissions()
+        if linkPhase.isConnected {
+            schedulePendingFlush()
+        }
+    }
+
+    func removePendingSubmission(_ id: UUID) {
+        pendingSubmissions.removeAll { $0.id == id }
+        persistPendingSubmissions()
+    }
+
+    func schedulePendingFlush() {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = Task { [weak self] in
+            guard let self else { return }
+            await self.flushPendingSubmissions()
+        }
+    }
+
+    func retryPendingSubmission(_ id: UUID) async {
+        guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return }
+        pendingSubmissions[idx].status = .waitingForConnection
+        persistPendingSubmissions()
+        await flushPendingSubmissions(onlyID: id)
+    }
+
+    func flushPendingSubmissions(onlyID: UUID? = nil) async {
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured else { return }
+        let targetIDs: [UUID] = if let onlyID {
+            [onlyID]
+        } else {
+            pendingSubmissions
+                .filter {
+                    if case .waitingForConnection = $0.status { return true }
+                    return false
+                }
+                .map(\.id)
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        for id in targetIDs {
+            guard !Task.isCancelled else { break }
+            guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
+            var entry = pendingSubmissions[idx]
+            guard !entry.status.isBusy else { continue }
+
+            // 1) 若还有未上传的附件，逐个补传（支持线路切换恢复）。
+            let needsUpload = entry.attachments.contains { $0.uploadedAttachmentId == nil }
+            if needsUpload {
+                pendingSubmissions[idx].status = .uploadingAttachments
+                var updatedAttachments = entry.attachments
+                var uploadFailedError: Error?
+                for aIdx in updatedAttachments.indices where updatedAttachments[aIdx].uploadedAttachmentId == nil {
+                    do {
+                        let res = try await T3CodeBackend.shared.uploadAttachment(updatedAttachments[aIdx])
+                        updatedAttachments[aIdx].uploadedAttachmentId = res.attachmentId
+                        updatedAttachments[aIdx].uploadedSizeBytes = res.sizeBytes
+                        updatedAttachments[aIdx].uploadState = .uploaded
+                    } catch {
+                        uploadFailedError = error
+                        break
+                    }
+                }
+                guard let currentIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
+                pendingSubmissions[currentIdx].attachments = updatedAttachments
+                entry = pendingSubmissions[currentIdx]
+                if let uploadFailedError {
+                    if Self.isTransientNetworkError(uploadFailedError) {
+                        pendingSubmissions[currentIdx].status = .waitingForConnection
+                    } else {
+                        pendingSubmissions[currentIdx].status = .failed(uploadFailedError.localizedDescription)
+                    }
+                    persistPendingSubmissions()
+                    if Self.isTransientNetworkError(uploadFailedError) { break }
+                    continue
+                }
+            }
+
+            // 2) 发送消息本体（已上传附件直接复用 attachmentId）。
+            guard let sendIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
+            pendingSubmissions[sendIdx].status = .sending
+            do {
+                try await T3CodeBackend.shared.sendMessage(
+                    sessionId: entry.sessionID,
+                    text: entry.text,
+                    mode: entry.mode,
+                    attachments: entry.attachments
+                )
+                pendingSubmissions.removeAll { $0.id == id }
+                persistPendingSubmissions()
+                if activeSession?.id == entry.sessionID {
+                    activeSession?.running = true
+                }
+            } catch {
+                guard let failIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
+                if Self.isTransientNetworkError(error) {
+                    pendingSubmissions[failIdx].status = .waitingForConnection
+                    persistPendingSubmissions()
+                    break
+                } else {
+                    pendingSubmissions[failIdx].status = .failed(error.localizedDescription)
+                    persistPendingSubmissions()
+                }
+            }
+        }
+    }
+
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        if let t3 = error as? T3CodeError {
+            switch t3 {
+            case .disconnected, .timeout: return true
+            default: return false
+            }
+        }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    // MARK: - 提示词暂存箱（Prompt Stash）
+
+    func stashedPrompts(for sessionID: String?) -> [CodeStashedPrompt] {
+        guard let sessionID else { return stashedPrompts }
+        let local = stashedPrompts.filter { $0.sessionID == sessionID }
+        let others = stashedPrompts.filter { $0.sessionID != sessionID }
+        return local + others
+    }
+
+    func stashPrompt(_ rawText: String, sessionID: String?) {
+        let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        // 避免重复暂存完全相同的内容：把已有的提到最前。
+        stashedPrompts.removeAll { $0.text == clean }
+        stashedPrompts.insert(CodeStashedPrompt(sessionID: sessionID, text: clean), at: 0)
+        if stashedPrompts.count > 30 {
+            stashedPrompts = Array(stashedPrompts.prefix(30))
+        }
+        persistStashedPrompts()
+    }
+
+    func removeStashedPrompt(_ id: UUID) {
+        stashedPrompts.removeAll { $0.id == id }
+        persistStashedPrompts()
+    }
+
+    private func persistStashedPrompts() {
+        let snapshot = stashedPrompts
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Self.promptStashKey)
+            }
+        }
+    }
+
+    // MARK: - 重新生成标题 & 已处理状态切换
+
+    func regenerateCurrentSessionTitle() async {
+        guard let sid = activeSession?.id else { return }
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        do {
+            try await T3CodeBackend.shared.regenerateTitle(sessionId: sid)
+        } catch {
+            if activeSession?.id == sid {
+                sessionError = "重新生成标题失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func toggleCurrentSessionSettled() async {
+        guard let session = activeSession else { return }
+        let nextSettled = session.settled != true
+        let action = nextSettled ? "settle" : "unsettle"
+        #if DEBUG
+        if isDebugDemoMode {
+            activeSession?.settled = nextSettled
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].settled = nextSettled
+            }
+            return
+        }
+        #endif
+        do {
+            try await T3CodeBackend.shared.organizeThread(id: session.id, action: action)
+            if activeSession?.id == session.id {
+                activeSession?.settled = nextSettled
+            }
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].settled = nextSettled
+            }
+        } catch {
+            if activeSession?.id == session.id {
+                sessionError = error.localizedDescription
+            }
         }
     }
 

@@ -126,7 +126,6 @@ struct TokenBoardApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task {
-                            await ConnectionRouter.shared.refresh()
                             if !splashVisible { await store.load() }
                         }
                     }

@@ -76,9 +76,13 @@ struct ClaudeReplicaRootView: View {
             MacFilePreviewSheet(path: debugPreviewPath ?? NSHomeDirectory())
         }
         .onChange(of: isTrackingDrag) { _, isTracking in
-            // 触摸被系统中断时回到已确认的开合位置。
-            if store.isSidebarOpen, !isTracking, dragProgress != nil {
-                setSidebar(open: store.isSidebarOpen)
+            // 触摸被系统中断时回到已确认的开合位置；延后一拍避免抢在 DragGesture.onEnded 前把侧栏弹回。
+            guard store.isSidebarOpen, !isTracking, dragProgress != nil else { return }
+            Task { @MainActor in
+                await Task.yield()
+                if store.isSidebarOpen, !isTrackingDrag, dragProgress != nil {
+                    setSidebar(open: store.isSidebarOpen)
+                }
             }
         }
         .onChange(of: splashVisible, initial: true) { _, visible in
@@ -435,6 +439,7 @@ struct ClaudeReplicaRootView: View {
                 isSearching: $isCodeSearching,
                 onOpenSidebar: { setSidebar(open: true, feedback: true) },
                 onOpenSession: { sid in
+                    codeStore.prepareSessionCache(sid)
                     pushPage { store.mode = .codeSession(sid) }
                 },
                 onOpenConnectors: { showSettings(.connectors) },
@@ -527,7 +532,7 @@ struct ClaudeReplicaRootView: View {
             if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
         }
         .padding(.bottom, -6)
-        .background(ClaudePalette.canvas)
+        .background(ClaudePalette.canvas.ignoresSafeArea(edges: .bottom))
     }
 
     @ViewBuilder
@@ -792,14 +797,11 @@ struct ClaudeReplicaRootView: View {
                 )
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
-                    .mask {
-                        RoundedRectangle(
-                            cornerRadius: progress > 0.001 ? ClaudePalette.paneCornerRadius : 0,
-                            style: .continuous
-                        )
-                        .padding(.top, -geo.safeAreaInsets.top)
-                        .padding(.bottom, -geo.safeAreaInsets.bottom)
-                    }
+                    .modifier(ClaudePaneClip(
+                        active: progress > 0.001,
+                        topInset: geo.safeAreaInsets.top,
+                        bottomInset: geo.safeAreaInsets.bottom
+                    ))
                     .shadow(color: .black.opacity(0.05 * progress), radius: progress > 0.001 ? 10 : 0, x: -4)
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
@@ -1031,21 +1033,21 @@ private struct ClaudeReturnTransform: ViewModifier {
             }
         }
         if movesWithReturn {
-            let activeShadow = isFront && (motion.offset > 0.5 || sidebarProgress > 0.001)
+            let shadowStrength = isFront && motion.offset > 0.5 ? min(1, motion.offset / 22) : 0
             shadedContent
-                .mask {
-                    RoundedRectangle(
-                        cornerRadius: activeShadow ? ClaudePalette.paneCornerRadius : 0,
-                        style: .continuous
-                    )
-                    .padding(.top, -topInset)
-                    .padding(.bottom, -bottomInset)
+                .overlay(alignment: .leading) {
+                    if shadowStrength > 0.001 {
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.14 * shadowStrength)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 14)
+                        .offset(x: -14)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                    }
                 }
-                .shadow(
-                    color: .black.opacity(activeShadow ? max(0.05 * sidebarProgress, 0.24 * min(1, motion.offset / 22)) : 0),
-                    radius: activeShadow ? 10 : 0,
-                    x: -4
-                )
                 .offset(x: isFront ? motion.offset : 0)
         } else {
             shadedContent.offset(x: !isFront && parallax ? -width * 0.20 * (1 - motion.progress(in: width)) : 0)
@@ -1191,6 +1193,7 @@ private struct ClaudePagePan: UIGestureRecognizerRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var worksAlongsideVerticalScroll = false
         weak var scope: UIView?
+        weak var activeVerticalScrollView: UIScrollView?
         private func isInsidePushedNavigationStack(from view: UIView?) -> Bool {
             var responder: UIResponder? = view
             while let current = responder {
@@ -1202,17 +1205,34 @@ private struct ClaudePagePan: UIGestureRecognizerRepresentable {
             return false
         }
 
+        func cancelConcurrentVerticalScroll() {
+            guard let scroll = activeVerticalScrollView, scroll.isScrollEnabled else { return }
+            activeVerticalScrollView = nil
+            scroll.isScrollEnabled = false
+            scroll.isScrollEnabled = true
+        }
+
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
             let velocity = pan.velocity(in: pan.view)
-            guard velocity.x > 60 && velocity.x > abs(velocity.y) * 1.8 else { return false }
+            let translation = pan.translation(in: pan.view)
+            guard velocity.x > 75 && velocity.x > abs(velocity.y) * 2.0 else { return false }
+            if translation != .zero, abs(translation.x) < abs(translation.y) * 1.25 { return false }
+            activeVerticalScrollView = nil
             if let hit = pan.view?.hitTest(pan.location(in: pan.view), with: nil) {
                 if isInsidePushedNavigationStack(from: hit) { return false }
                 var current: UIView? = hit
                 while let view = current {
-                    if let scroll = view as? UIScrollView,
-                       scroll.isDecelerating || (scroll.isDragging && !worksAlongsideVerticalScroll) {
-                        return false
+                    if let scroll = view as? UIScrollView {
+                        if scroll.isDecelerating { return false }
+                        if scroll.isDragging {
+                            if !worksAlongsideVerticalScroll { return false }
+                            let verticalTravel = abs(scroll.panGestureRecognizer.translation(in: scroll).y)
+                            if verticalTravel > 10 { return false }
+                        }
+                        if worksAlongsideVerticalScroll, scroll.contentSize.width <= scroll.bounds.width + 1 {
+                            activeVerticalScrollView = scroll
+                        }
                     }
                     if view === pan.view { break }
                     current = view.superview
@@ -1292,9 +1312,32 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
         }
 
         @objc private func reportPan(_ gesture: UIPanGestureRecognizer) {
+            if gesture.state == .began {
+                rules.cancelConcurrentVerticalScroll()
+            }
             if let onPan { ClaudePagePan.report(gesture, to: onPan) }
         }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
+    }
+}
+
+/// 仅在侧边栏拖出/打开时才对主面板施加向顶底安全区外延的圆角裁切；关闭时零裁切，确保顶部状态栏与底部 Dock 贴边显示。
+private struct ClaudePaneClip: ViewModifier {
+    let active: Bool
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.mask {
+                RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
+                    .padding(.top, -topInset)
+                    .padding(.bottom, -bottomInset)
+            }
+        } else {
+            content
+        }
     }
 }

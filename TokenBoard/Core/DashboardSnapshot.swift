@@ -1011,7 +1011,7 @@ final class DashboardStore {
             cacheWarningMessage = nil
             async let vpnRefresh: [BalanceAccount] = VpnTrafficStore.shared.refreshAll(force: force)
             if DirectChatSettings.isConfigured {
-                await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: nil)
+                await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: nil, force: force)
             }
             vpnBalances = await vpnRefresh
             await t3Refresh
@@ -1040,7 +1040,7 @@ final class DashboardStore {
         }
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
         if DirectChatSettings.isConfigured {
-            await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: remoteSnapshot)
+            await DirectChatUsageStore.shared.refreshBalance(config: DirectChatSettings.currentConfig, remote: remoteSnapshot, force: force)
         }
         vpnBalances = await vpnRefresh
         await t3Refresh

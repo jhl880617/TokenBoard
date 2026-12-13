@@ -30,6 +30,8 @@ struct CodeSessionComposerHost: View {
     @State private var queuedEditRun: CodeQueuedRun?
     @State private var queuedEditDraft = ""
     @State private var showsQueuedEditAlert = false
+    @State private var showsPromptStash = false
+    @State private var attachmentUploadTasks: [UUID: Task<Void, Never>] = [:]
 
     private static let attachmentLimit = 8 * 1024 * 1024
     private static let attachmentCountLimit = 5
@@ -37,9 +39,26 @@ struct CodeSessionComposerHost: View {
     private var isRunning: Bool { session?.running == true }
     private var readOnly: Bool { session?.readOnly == true }
 
+    private var sessionPendingSubmissions: [CodePendingSubmission] {
+        store.pendingSubmissions(for: sessionID)
+    }
+
+    private var hasPendingOrFailedAttachments: Bool {
+        pendingAttachments.contains { !$0.uploadState.isUploaded }
+    }
+
+    /// 未连接、断网或附件尚未上传完成时进入「等待发送」模式（发送键自动切为 archive-arrow-up）。
+    private var isPendingDeliveryMode: Bool {
+        #if DEBUG
+        if store.isDebugDemoMode { return hasPendingOrFailedAttachments }
+        #endif
+        return !store.linkPhase.isConnected || hasPendingOrFailedAttachments
+    }
+
     private var canSubmit: Bool {
-        !readOnly && !store.isSessionLoading && !isSending && !isUpdatingConfig
-            && store.activeSession?.id == sessionID
+        !readOnly && !isSending && !isUpdatingConfig
+            && (store.activeSession?.id == sessionID || !store.linkPhase.isConnected)
+            && (!store.isSessionLoading || !store.linkPhase.isConnected)
     }
 
     private var slashSuggestions: [CodeSlashCommand] {
@@ -96,6 +115,12 @@ struct CodeSessionComposerHost: View {
                 }
             }
 
+            if !sessionPendingSubmissions.isEmpty, !readOnly {
+                pendingOutboxBar
+                    .padding(.horizontal, 12)
+                    .transition(.opacity)
+            }
+
             if !store.queuedRuns.isEmpty, !readOnly {
                 queuedRunsBar
                     .padding(.horizontal, 12)
@@ -127,14 +152,39 @@ struct CodeSessionComposerHost: View {
         )
         .onAppear { draft = store.draft(for: sessionID) }
         .onChange(of: sessionID) { _, _ in
+            cancelAllAttachmentUploads()
             pendingAttachments.removeAll()
             draft = store.draft(for: sessionID)
+        }
+        .onChange(of: store.linkPhase) { _, phase in
+            if phase.isConnected {
+                retryUnuploadedAttachments()
+            }
         }
         .onChange(of: draft) { _, text in
             store.setDraft(text, for: sessionID)
         }
         .onDisappear {
+            cancelAllAttachmentUploads()
             store.commitDraft(for: sessionID)
+        }
+        .sheet(isPresented: $showsPromptStash) {
+            CodePromptStashSheet(
+                store: store,
+                sessionID: sessionID,
+                onInsert: { text, append in
+                    if append && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        draft += "\n" + text
+                    } else {
+                        draft = text
+                    }
+                    isComposerFocused = true
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.hidden)
+            .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(isPresented: $showsCamera) {
             CodeCameraPicker { image in
@@ -200,6 +250,108 @@ struct CodeSessionComposerHost: View {
                 }
                 queuedEditRun = nil
             }
+        }
+    }
+
+    // MARK: - 等待发送（离线 / 附件未就绪）
+
+    private var pendingOutboxBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image("CodeMenuQueue")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 13, height: 13)
+                Text("等待发送 \(sessionPendingSubmissions.count) 条")
+                    .font(BoardFont.sans(12, weight: .semibold))
+                Spacer()
+                if store.linkPhase.isConnected {
+                    Button("全部重试") {
+                        ClaudeHaptics.impact()
+                        Task { await store.flushPendingSubmissions() }
+                    }
+                    .font(BoardFont.sans(12, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.ink)
+                }
+            }
+            .foregroundStyle(ClaudePalette.secondaryInk)
+
+            ForEach(sessionPendingSubmissions) { entry in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.text.isEmpty ? "（附件消息）" : entry.text)
+                            .font(BoardFont.sans(13))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            if entry.status.isBusy {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(entry.status.label)
+                                .font(BoardFont.sans(11))
+                                .foregroundStyle(
+                                    entry.status == .waitingForConnection || entry.status.isBusy
+                                        ? ClaudePalette.secondaryInk
+                                        : ClaudePalette.destructive
+                                )
+                                .lineLimit(1)
+                        }
+                    }
+                    if !entry.attachments.isEmpty {
+                        Label { Text("\(entry.attachments.count)") } icon: { ClaudeGlyph.paperclip.sized(13) }
+                            .font(BoardFont.sans(11))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    Spacer(minLength: 4)
+                    pendingOutboxMenu(for: entry)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                }
+            }
+        }
+    }
+
+    private func pendingOutboxMenu(for entry: CodePendingSubmission) -> some View {
+        Menu {
+            Button {
+                ClaudeHaptics.impact()
+                Task { await store.retryPendingSubmission(entry.id) }
+            } label: {
+                Label("立即重试发送", image: "CodeMenuQueue")
+            }
+            .disabled(entry.status.isBusy)
+
+            Button {
+                ClaudeHaptics.impact()
+                draft = entry.text
+                pendingAttachments = entry.attachments
+                store.removePendingSubmission(entry.id)
+                isComposerFocused = true
+                if store.linkPhase.isConnected {
+                    retryUnuploadedAttachments()
+                }
+            } label: {
+                Label("编辑回填", image: "ClaudeIconRename")
+            }
+            .disabled(entry.status.isBusy)
+
+            Button(role: .destructive) {
+                ClaudeHaptics.impact()
+                store.removePendingSubmission(entry.id)
+            } label: {
+                Label("取消这条", image: "ClaudeIconTrash")
+            }
+        } label: {
+            ClaudeGlyph.more.sized(15)
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
         }
     }
 
@@ -367,19 +519,39 @@ struct CodeSessionComposerHost: View {
                     guard canSend else { return }
                     ClaudeHaptics.impact()
                     submit(draft, attachments: pendingAttachments, mode: "queue")
-                }
+                },
+                prefersPendingQueueIcon: isPendingDeliveryMode
             )
         }
     }
 
     private func submit(_ text: String, attachments: [CodeAttachmentUpload], mode: String) {
         guard canSubmit else { return }
-        isSending = true
         onSubmitted()
+
+        // 未连接 / 断网 / 附件尚未上传完成时，直接写入本地待发件箱，连上或补传完自动发送。
+        if isPendingDeliveryMode {
+            cancelAllAttachmentUploads()
+            draft = ""
+            store.clearDraft(for: sessionID)
+            pendingAttachments.removeAll()
+            isComposerFocused = false
+            store.enqueuePendingSubmission(
+                sessionID: sessionID,
+                text: text,
+                mode: mode,
+                attachments: attachments,
+                status: .waitingForConnection
+            )
+            return
+        }
+
+        isSending = true
         // 发出的瞬间就清空输入区并收键盘：长草稿若留在屏幕上，等回包再清会让输入区一下子
         // 塔陷几百点，和滚到底抢布局，结果就是整页空白（退出重进才恢复）。
         let keepsComposer = mode == "steer"
         if !keepsComposer {
+            cancelAllAttachmentUploads()
             draft = ""
             store.clearDraft(for: sessionID)
             pendingAttachments.removeAll()
@@ -387,8 +559,34 @@ struct CodeSessionComposerHost: View {
         }
         Task {
             defer { isSending = false }
-            if await store.sendMessage(text, mode: mode, attachments: attachments) { return }
-            // 发送失败把内容还回输入框，不用用户重打。
+            if await store.sendMessage(text, mode: mode, attachments: attachments) {
+                if keepsComposer {
+                    cancelAllAttachmentUploads()
+                    draft = ""
+                    store.clearDraft(for: sessionID)
+                    pendingAttachments.removeAll()
+                }
+                return
+            }
+            // 若因瞬时断网/切网发送失败，自动转入等待发送发件箱，不丢内容也不报错打回。
+            if !store.linkPhase.isConnected {
+                if keepsComposer {
+                    cancelAllAttachmentUploads()
+                    draft = ""
+                    store.clearDraft(for: sessionID)
+                    pendingAttachments.removeAll()
+                }
+                store.sessionError = nil
+                store.enqueuePendingSubmission(
+                    sessionID: sessionID,
+                    text: text,
+                    mode: mode,
+                    attachments: attachments,
+                    status: .waitingForConnection
+                )
+                return
+            }
+            // 其他业务错误把内容还回输入框，不用用户重打。
             if !keepsComposer {
                 draft = text
                 pendingAttachments = attachments
@@ -419,6 +617,30 @@ struct CodeSessionComposerHost: View {
             Label("选择文件", image: "ClaudeIconFolder")
         }
         .disabled(!canSubmit || isImportingPhotos)
+
+        Divider()
+
+        let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasDraft {
+            Button {
+                ClaudeHaptics.impact()
+                store.stashPrompt(draft, sessionID: sessionID)
+                draft = ""
+                store.clearDraft(for: sessionID)
+            } label: {
+                Label("暂存当前输入", image: "CodeMenuQueue")
+            }
+        }
+
+        if !store.stashedPrompts.isEmpty {
+            Button {
+                ClaudeHaptics.impact()
+                isComposerFocused = false
+                showsPromptStash = true
+            } label: {
+                Label("暂存箱（\(store.stashedPrompts.count)）", image: "ClaudeIconNote")
+            }
+        }
     }
 
     private var attachmentStrip: some View {
@@ -426,10 +648,43 @@ struct CodeSessionComposerHost: View {
             HStack(spacing: 8) {
                 ForEach(pendingAttachments) { item in
                     HStack(spacing: 6) {
-                        Label { Text(item.name) } icon: { (item.kind == "image" ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13) }
+                        Group {
+                            switch item.uploadState {
+                            case .uploading:
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 14, height: 14)
+                            case .failed:
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    startBackgroundUpload(for: item.id)
+                                } label: {
+                                    Image("CodeMenuQueue")
+                                        .renderingMode(.template)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 13, height: 13)
+                                        .foregroundStyle(ClaudePalette.destructive)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("重试上传 \(item.name)")
+                            case .idle:
+                                Image("CodeMenuQueue")
+                                    .renderingMode(.template)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 13, height: 13)
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                            case .uploaded:
+                                (item.kind == "image" ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13)
+                            }
+                        }
+                        Text(item.name)
                             .lineLimit(1)
-                            .frame(maxWidth: 150)
+                            .frame(maxWidth: 150, alignment: .leading)
                         Button {
+                            attachmentUploadTasks[item.id]?.cancel()
+                            attachmentUploadTasks.removeValue(forKey: item.id)
                             pendingAttachments.removeAll { $0.id == item.id }
                         } label: {
                             ClaudeGlyph.close.sized(11)
@@ -439,7 +694,7 @@ struct CodeSessionComposerHost: View {
                         .accessibilityLabel("移除 \(item.name)")
                     }
                     .font(BoardFont.sans(12))
-                    .foregroundStyle(ClaudePalette.ink)
+                    .foregroundStyle(item.uploadState.failureMessage != nil ? ClaudePalette.destructive : ClaudePalette.ink)
                     .padding(.leading, 9)
                     .background(ClaudePalette.composerPlusFill, in: Capsule())
                 }
@@ -466,12 +721,72 @@ struct CodeSessionComposerHost: View {
             attachmentError = "每条消息的附件总大小不能超过 8 MB。"
             return
         }
-        pendingAttachments.append(CodeAttachmentUpload(
+        let item = CodeAttachmentUpload(
             kind: isImage ? "image" : "file",
             name: name,
             mimeType: mimeType,
             dataBase64: encoded
-        ))
+        )
+        pendingAttachments.append(item)
+        #if DEBUG
+        if store.isDebugDemoMode {
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == item.id }) {
+                pendingAttachments[idx].uploadState = .uploaded
+            }
+            return
+        }
+        #endif
+        if store.linkPhase.isConnected {
+            startBackgroundUpload(for: item.id)
+        }
+    }
+
+    private func startBackgroundUpload(for id: UUID) {
+        guard let idx = pendingAttachments.firstIndex(where: { $0.id == id }) else { return }
+        guard pendingAttachments[idx].uploadedAttachmentId == nil else {
+            pendingAttachments[idx].uploadState = .uploaded
+            return
+        }
+        attachmentUploadTasks[id]?.cancel()
+        pendingAttachments[idx].uploadState = .uploading
+        let snapshot = pendingAttachments[idx]
+        attachmentUploadTasks[id] = Task {
+            do {
+                let res = try await T3CodeBackend.shared.uploadAttachment(snapshot)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    attachmentUploadTasks.removeValue(forKey: id)
+                    if let curIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+                        pendingAttachments[curIdx].uploadedAttachmentId = res.attachmentId
+                        pendingAttachments[curIdx].uploadedSizeBytes = res.sizeBytes
+                        pendingAttachments[curIdx].uploadState = .uploaded
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    attachmentUploadTasks.removeValue(forKey: id)
+                    if let curIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+                        if CodeStore.isTransientNetworkError(error) {
+                            pendingAttachments[curIdx].uploadState = .idle
+                        } else {
+                            pendingAttachments[curIdx].uploadState = .failed(error.localizedDescription)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func retryUnuploadedAttachments() {
+        for item in pendingAttachments where item.uploadedAttachmentId == nil && !item.uploadState.isUploading {
+            startBackgroundUpload(for: item.id)
+        }
+    }
+
+    private func cancelAllAttachmentUploads() {
+        for task in attachmentUploadTasks.values { task.cancel() }
+        attachmentUploadTasks.removeAll()
     }
 
     private func openCameraIfAuthorized() {
@@ -581,6 +896,132 @@ private struct CodeCameraPicker: UIViewControllerRepresentable {
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
             finish(nil)
+        }
+    }
+}
+
+/// 提示词暂存箱弹窗：支持一键替换回填、追加到末尾或删除暂存条目。
+private struct CodePromptStashSheet: View {
+    @Bindable var store: CodeStore
+    let sessionID: String
+    let onInsert: (_ text: String, _ append: Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var items: [CodeStashedPrompt] {
+        store.stashedPrompts(for: sessionID)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if items.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("暂无暂存内容")
+                            .font(BoardFont.sans(15, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Text("在输入框左下角「+」菜单里点「暂存当前输入」，即可先收起长提示词，稍后随时取回。")
+                            .font(BoardFont.sans(13))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 6) {
+                                        if item.sessionID == sessionID {
+                                            Text("当前会话")
+                                                .font(BoardFont.sans(11, weight: .semibold))
+                                                .foregroundStyle(BoardTheme.accent)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(BoardTheme.accent.opacity(0.12), in: Capsule())
+                                        }
+                                        Spacer()
+                                        Text(item.createdAt, style: .relative)
+                                            .font(BoardFont.mono(11))
+                                            .foregroundStyle(ClaudePalette.tertiaryInk)
+                                    }
+
+                                    Text(item.text)
+                                        .font(BoardFont.sans(14.5))
+                                        .foregroundStyle(ClaudePalette.ink)
+                                        .lineLimit(5)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            ClaudeHaptics.impact()
+                                            onInsert(item.text, false)
+                                            store.removeStashedPrompt(item.id)
+                                            dismiss()
+                                        } label: {
+                                            Text("取回到输入框")
+                                                .font(BoardFont.sans(12.5, weight: .semibold))
+                                                .foregroundStyle(ClaudePalette.ink)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(ClaudePalette.composerPlusFill, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            ClaudeHaptics.impact()
+                                            onInsert(item.text, true)
+                                            dismiss()
+                                        } label: {
+                                            Text("追加保留")
+                                                .font(BoardFont.sans(12.5, weight: .medium))
+                                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(ClaudePalette.surface, in: Capsule())
+                                                .overlay(Capsule().strokeBorder(ClaudePalette.border, lineWidth: 0.5))
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Spacer()
+
+                                        Button(role: .destructive) {
+                                            ClaudeHaptics.impact()
+                                            store.removeStashedPrompt(item.id)
+                                        } label: {
+                                            Image("ClaudeIconTrash")
+                                                .renderingMode(.template)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(width: 15, height: 15)
+                                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                                .frame(width: 30, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("删除暂存")
+                                    }
+                                }
+                                .padding(14)
+                                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                }
+            }
+            .background(ClaudePalette.canvas)
+            .navigationTitle("提示词暂存箱")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
     }
 }

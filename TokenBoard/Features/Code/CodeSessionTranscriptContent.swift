@@ -25,30 +25,25 @@ struct CodeSessionTranscriptContent: View {
     @Binding var selectingText: IdentifiableCodeText?
     @Binding var sharingText: IdentifiableCodeText?
     @Binding var showsScheduledTasks: Bool
-    let onLoadOlderHistory: () -> Void
+    let visibleGroupLimit: Int
+    let onLoadOlderHistory: (_ anchorGroupID: String?, _ hasHiddenLocalGroups: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var groups: [CodeTimelineGroup] { store.timelineGroups }
 
-    /// 中短会话用普通 VStack 提前测量气泡高度，消除从底部上滑时 LazyVStack 估算高度突变引起的跳动；超长历史回退到 LazyVStack。
-    private static let eagerLayoutGroupLimit = 40
-
     var body: some View {
-        let currentGroups = groups
-        if currentGroups.count <= Self.eagerLayoutGroupLimit {
-            VStack(alignment: .leading, spacing: 14) {
-                transcriptItems(currentGroups)
-            }
-        } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                transcriptItems(currentGroups)
-            }
+        // 固定使用 VStack + 有界尾部窗口：进页只排版最近一段（不卡），全量真实高度（上滑绝不跳变），不切容器也不触发 iOS 26 LazyVStack 白屏。
+        let allGroups = groups
+        let hiddenLocalCount = max(0, allGroups.count - visibleGroupLimit)
+        let visibleGroups = hiddenLocalCount > 0 ? Array(allGroups.suffix(visibleGroupLimit)) : allGroups
+        VStack(alignment: .leading, spacing: 14) {
+            transcriptItems(visibleGroups, hiddenLocalCount: hiddenLocalCount)
         }
     }
 
     @ViewBuilder
-    private func transcriptItems(_ currentGroups: [CodeTimelineGroup]) -> some View {
+    private func transcriptItems(_ currentGroups: [CodeTimelineGroup], hiddenLocalCount: Int) -> some View {
         if let err = store.sessionError {
             Text(err)
                 .font(BoardFont.sans(13))
@@ -62,8 +57,8 @@ struct CodeSessionTranscriptContent: View {
                 )
         }
 
-        if store.hasMoreHistory || store.isLoadingOlderHistory {
-            olderHistoryHeader
+        if hiddenLocalCount > 0 || store.hasMoreHistory || store.isLoadingOlderHistory {
+            olderHistoryHeader(anchorGroupID: currentGroups.first?.id, hiddenLocalCount: hiddenLocalCount)
         }
 
         let waitingForHistory = store.isSessionLoading && currentGroups.isEmpty
@@ -87,13 +82,12 @@ struct CodeSessionTranscriptContent: View {
             .id(Self.bottomAnchor)
     }
 
-    private var olderHistoryHeader: some View {
+    private func olderHistoryHeader(anchorGroupID: String?, hiddenLocalCount: Int) -> some View {
         HStack {
             Spacer()
             Button {
                 ClaudeHaptics.impact()
-                onLoadOlderHistory()
-                Task { await store.loadOlderHistory() }
+                onLoadOlderHistory(anchorGroupID, hiddenLocalCount > 0)
             } label: {
                 HStack(spacing: 6) {
                     if store.isLoadingOlderHistory {
@@ -101,7 +95,7 @@ struct CodeSessionTranscriptContent: View {
                         Text("正在载入更早记录…")
                     } else {
                         ClaudeGlyph.up.sized(11)
-                        Text("加载更早消息")
+                        Text(hiddenLocalCount > 0 ? "展开更早消息（还有 \(hiddenLocalCount) 段）" : "加载更早消息")
                     }
                 }
                 .font(BoardFont.sans(12.5, weight: .medium))
@@ -162,11 +156,14 @@ struct CodeSessionTranscriptContent: View {
     @ViewBuilder
     private func conversationRows(_ groups: [CodeTimelineGroup]) -> some View {
         ForEach(groups) { group in
-            if group.isResponse {
-                responseGroup(group, running: isRunning && groups.last?.id == group.id)
-            } else if let item = group.items.first {
-                timelineRow(item)
+            Group {
+                if group.isResponse {
+                    responseGroup(group, running: isRunning && groups.last?.id == group.id)
+                } else if let item = group.items.first {
+                    timelineRow(item)
+                }
             }
+            .id(group.id)
         }
         if isRunning, groups.last?.isResponse != true {
             ClaudeActivityRow(title: "正在处理…", isRunning: true) {

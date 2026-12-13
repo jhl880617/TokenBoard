@@ -481,7 +481,22 @@ private enum ClaudeCodeHighlighter {
         return c
     }()
 
+    private static let plainUI = UIColor(plain)
+    private static let keywordUI = UIColor(keyword)
+    private static let stringUI = UIColor(string)
+    private static let commentUI = UIColor(comment)
+    private static let numberUI = UIColor(number)
+    private static let typeUI = UIColor(type)
+
+    /// 超长代码块跳过逐字高亮，避免主线程卡顿。
+    private static let maxHighlightUTF16Length = 12_000
+
     static func highlightCached(_ code: String, language: String) -> AttributedString {
+        if code.utf16.count > maxHighlightUTF16Length {
+            var plainAttr = AttributedString(code)
+            plainAttr.foregroundColor = plain
+            return plainAttr
+        }
         let key = "\(language.lowercased())\u{0}\(code)" as NSString
         if let hit = highlightCache.object(forKey: key) {
             return hit.value
@@ -492,103 +507,109 @@ private enum ClaudeCodeHighlighter {
     }
 
     static func highlight(_ code: String, language: String) -> AttributedString {
+        if code.utf16.count > maxHighlightUTF16Length {
+            var plainAttr = AttributedString(code)
+            plainAttr.foregroundColor = plain
+            return plainAttr
+        }
         let lang = language.lowercased()
         let usesHash = hashLangs.contains(lang)
-        let chars = Array(code)
-        let count = chars.count
-        var out = AttributedString()
+        let nsCode = code as NSString
+        let length = nsCode.length
+        let mutable = NSMutableAttributedString(string: code, attributes: [.foregroundColor: plainUI])
         var i = 0
 
-        func emit(_ from: Int, _ to: Int, _ color: Color) {
-            guard to > from else { return }
-            var piece = AttributedString(String(chars[from..<to]))
-            piece.foregroundColor = color
-            out.append(piece)
+        @inline(__always) func charAt(_ idx: Int) -> unichar { nsCode.character(at: idx) }
+        @inline(__always) func isDigit(_ c: unichar) -> Bool { c >= 0x30 && c <= 0x39 }
+        @inline(__always) func isUpper(_ c: unichar) -> Bool { c >= 0x41 && c <= 0x5A }
+        @inline(__always) func isLetter(_ c: unichar) -> Bool {
+            (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
         }
-
-        func endOfLine(_ k: Int) -> Int {
+        @inline(__always) func isIdent(_ c: unichar) -> Bool {
+            isLetter(c) || isDigit(c) || c == 0x5F
+        }
+        @inline(__always) func endOfLine(_ k: Int) -> Int {
             var e = k
-            while e < count && chars[e] != "\n" { e += 1 }
+            while e < length && charAt(e) != 0x0A { e += 1 }
             return e
         }
+        @inline(__always) func paint(_ from: Int, _ to: Int, _ color: UIColor) {
+            guard to > from else { return }
+            mutable.addAttribute(.foregroundColor, value: color, range: NSRange(location: from, length: to - from))
+        }
 
-        while i < count {
-            let c = chars[i]
+        while i < length {
+            let c = charAt(i)
 
-            if usesHash && c == "#" {
+            if usesHash && c == 0x23 { // #
                 let end = endOfLine(i)
-                emit(i, end, comment)
+                paint(i, end, commentUI)
                 i = end
                 continue
             }
-            if !usesHash && c == "/" && i + 1 < count && chars[i + 1] == "/" {
+            if !usesHash && c == 0x2F && i + 1 < length && charAt(i + 1) == 0x2F { // //
                 let end = endOfLine(i)
-                emit(i, end, comment)
+                paint(i, end, commentUI)
                 i = end
                 continue
             }
-            if !usesHash && c == "/" && i + 1 < count && chars[i + 1] == "*" {
+            if !usesHash && c == 0x2F && i + 1 < length && charAt(i + 1) == 0x2A { // /*
                 var end = i + 2
-                while end + 1 < count && !(chars[end] == "*" && chars[end + 1] == "/") {
+                while end + 1 < length && !(charAt(end) == 0x2A && charAt(end + 1) == 0x2F) {
                     end += 1
                 }
-                end = min(count, end + 2)
-                emit(i, end, comment)
+                end = min(length, end + 2)
+                paint(i, end, commentUI)
                 i = end
                 continue
             }
-            if c == "\"" || c == "'" {
+            if c == 0x22 || c == 0x27 { // " or '
                 let quote = c
                 var end = i + 1
-                while end < count {
-                    if chars[end] == "\\" && end + 1 < count {
+                while end < length {
+                    let ch = charAt(end)
+                    if ch == 0x5C && end + 1 < length {
                         end += 2
                         continue
                     }
-                    if chars[end] == quote || chars[end] == "\n" {
+                    if ch == quote || ch == 0x0A {
                         end += 1
                         break
                     }
                     end += 1
                 }
-                emit(i, end, string)
+                paint(i, end, stringUI)
                 i = end
                 continue
             }
-            if c.isNumber && (i == 0 || !chars[i - 1].isLetter) {
+            if isDigit(c) && (i == 0 || !isLetter(charAt(i - 1))) {
                 var end = i + 1
-                while end < count && (chars[end].isNumber || chars[end] == "." || chars[end] == "_") {
-                    end += 1
+                while end < length {
+                    let ch = charAt(end)
+                    if isDigit(ch) || ch == 0x2E || ch == 0x5F { end += 1 } else { break }
                 }
-                emit(i, end, number)
+                paint(i, end, numberUI)
                 i = end
                 continue
             }
-            if c.isLetter || c == "_" || c == "@" {
+            if isLetter(c) || c == 0x5F || c == 0x40 { // letter, _, @
                 var end = i + 1
-                while end < count && (chars[end].isLetter || chars[end].isNumber || chars[end] == "_") {
-                    end += 1
-                }
-                let word = String(chars[i..<end])
-                if keywords.contains(word) || word.hasPrefix("@") {
-                    emit(i, end, keyword)
-                } else if let first = word.first, first.isUppercase {
-                    emit(i, end, type)
+                while end < length && isIdent(charAt(end)) { end += 1 }
+                if c == 0x40 {
+                    paint(i, end, keywordUI)
                 } else {
-                    emit(i, end, plain)
+                    let word = nsCode.substring(with: NSRange(location: i, length: end - i))
+                    if keywords.contains(word) {
+                        paint(i, end, keywordUI)
+                    } else if isUpper(c) {
+                        paint(i, end, typeUI)
+                    }
                 }
                 i = end
                 continue
             }
-            var end = i + 1
-            while end < count && !chars[end].isLetter && !chars[end].isNumber
-                    && chars[end] != "_" && chars[end] != "@" && chars[end] != "\""
-                    && chars[end] != "'" && chars[end] != "/" && !(usesHash && chars[end] == "#") {
-                end += 1
-            }
-            emit(i, end, plain)
-            i = end
+            i += 1
         }
-        return out
+        return AttributedString(mutable)
     }
 }
