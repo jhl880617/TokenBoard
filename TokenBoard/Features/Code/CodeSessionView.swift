@@ -28,7 +28,8 @@ struct CodeSessionView: View {
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
     @State private var transcriptLanded = false
-    @State private var visibleGroupLimit = 18
+    @State private var visibleGroupLimit = 6
+    @State private var hasUserExpandedHistory = false
     @State private var lastStreamScrollAt: Date = .distantPast
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
@@ -72,10 +73,11 @@ struct CodeSessionView: View {
                 showsScheduledTasks: $showsScheduledTasks,
                 visibleGroupLimit: visibleGroupLimit,
                 onLoadOlderHistory: { anchorGroupID, hasHiddenLocalGroups in
+                    hasUserExpandedHistory = true
                     isReadingWithGesture = false
                     followsLatest = false
                     if hasHiddenLocalGroups {
-                        visibleGroupLimit += 18
+                        visibleGroupLimit += 8
                         if let anchorGroupID {
                             Task {
                                 await Task.yield()
@@ -83,7 +85,7 @@ struct CodeSessionView: View {
                             }
                         }
                     } else {
-                        visibleGroupLimit += 30
+                        visibleGroupLimit += 12
                         Task {
                             await store.loadOlderHistory()
                             if let anchorGroupID, !Task.isCancelled {
@@ -108,7 +110,10 @@ struct CodeSessionView: View {
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
-            if store.activeSession?.id == sessionID && !store.timeline.isEmpty {
+            if store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty {
+                if !hasUserExpandedHistory {
+                    visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+                }
                 transcriptLanded = true
             }
         }
@@ -141,21 +146,24 @@ struct CodeSessionView: View {
             followsLatest = true
             Task { await pinToBottom(proxy) }
         }
-        .onChange(of: store.timeline.isEmpty) { wasEmpty, isEmpty in
+        .onChange(of: store.timelineGroups.isEmpty) { wasEmpty, isEmpty in
             if wasEmpty && !isEmpty {
+                if !hasUserExpandedHistory {
+                    visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+                }
                 if !debugScrollToTop && followsLatest && !isReadingWithGesture {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 }
                 transcriptLanded = true
             }
         }
-        .onChange(of: store.timeline.first?.id) { oldID, newID in
+        .onChange(of: store.timelineGroups.first?.id) { oldID, newID in
             // 顶部补拉历史或缓存升级为完整时间线时，若用户仍在底部，立即无动画锁底，避免视口被顶飞到最旧消息。
             guard oldID != nil, newID != nil, oldID != newID else { return }
             guard followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         }
-        .onChange(of: store.timeline.last?.id) { oldID, newID in
+        .onChange(of: store.timelineGroups.last?.id) { oldID, newID in
             guard newID != nil, oldID != newID else { return }
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
             if transcriptLanded && oldID != nil {
@@ -166,7 +174,7 @@ struct CodeSessionView: View {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
             }
         }
-        .onChange(of: store.timeline.last?.text) { _, _ in
+        .onChange(of: store.streamScrollTick) { _, _ in
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
             let now = Date()
             guard now.timeIntervalSince(lastStreamScrollAt) >= 0.09 else { return }
@@ -174,7 +182,8 @@ struct CodeSessionView: View {
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
         }
         .onChange(of: sessionID) { _, _ in
-            visibleGroupLimit = 18
+            hasUserExpandedHistory = false
+            visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             transcriptLanded = debugScrollToTop
             followsLatest = !debugScrollToTop
             awayFromBottom = false
@@ -227,8 +236,9 @@ struct CodeSessionView: View {
             }
         }
         .task(id: sessionID) {
-            visibleGroupLimit = 18
+            hasUserExpandedHistory = false
             let hasCache = store.prepareSessionCache(sessionID)
+            visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             transcriptLanded = debugScrollToTop || hasCache
             followsLatest = !debugScrollToTop
             awayFromBottom = false
@@ -237,6 +247,9 @@ struct CodeSessionView: View {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
             }
             await store.openSession(sessionID)
+            if !hasUserExpandedHistory {
+                visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+            }
             if !debugScrollToTop && followsLatest && !isReadingWithGesture {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 try? await Task.sleep(nanoseconds: 36_000_000)

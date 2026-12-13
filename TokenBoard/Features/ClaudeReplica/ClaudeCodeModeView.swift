@@ -698,7 +698,24 @@ struct ClaudeCodeModeView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
-                if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
+                if !codeStore.linkPhase.isConnected && codeStore.isConfigured {
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { await codeStore.forceReconnectNow() }
+                    } label: {
+                        Text("重试")
+                            .font(BoardFont.sans(12.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(ClaudePalette.surface, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(ClaudePalette.border.opacity(0.55), lineWidth: 0.5)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                } else if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
                     statusPill("\(pending) 待审批", tint: ClaudePalette.claudeCoral)
                 } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
                     statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)

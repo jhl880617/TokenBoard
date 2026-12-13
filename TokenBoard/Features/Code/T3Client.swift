@@ -197,10 +197,11 @@ actor T3Client {
         baseURL: URL,
         accessToken: String,
         session: URLSession = .shared,
-        timeoutInterval: TimeInterval? = nil
+        timeoutInterval: TimeInterval? = 4.0
     ) async throws -> String {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/auth/websocket-ticket/rpc"))
         request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         if let timeoutInterval {
             request.timeoutInterval = timeoutInterval
@@ -267,17 +268,27 @@ actor T3Client {
     }
 
     func probeConnection(timeoutSeconds: TimeInterval = 2.0) async -> Bool {
-        guard socket != nil else { return false }
-        sendRaw(#"{"_tag":"Ping"}"#)
+        guard let currentSocket = socket else { return false }
+        let probeStartedAt = Date()
+        do {
+            try await currentSocket.send(.string(#"{"_tag":"Ping"}"#))
+        } catch {
+            // 系统已明确感知底层 TCP/Socket 失效，立刻返回 false，无需傻等超时。
+            return false
+        }
+        guard socket === currentSocket else { return false }
+        if lastActivityAt >= probeStartedAt { return true }
         let timer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.2, timeoutSeconds) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(max(0.15, timeoutSeconds) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await self?.resolveActivityWaiters(alive: false)
         }
         defer { timer.cancel() }
         return await withCheckedContinuation { continuation in
-            if socket == nil {
+            if socket !== currentSocket {
                 continuation.resume(returning: false)
+            } else if lastActivityAt >= probeStartedAt {
+                continuation.resume(returning: true)
             } else {
                 activityWaiters.append(continuation)
             }

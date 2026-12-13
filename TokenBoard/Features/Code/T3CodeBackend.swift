@@ -107,11 +107,18 @@ actor T3CodeBackend {
         var queueSignature = ""
     }
 
-    private let session: URLSession = {
+    private static func makeURLSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 15
+        configuration.waitsForConnectivity = false
+        configuration.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: configuration)
-    }()
+    }
+
+    private var session: URLSession = T3CodeBackend.makeURLSession()
+    private var isInBackground = false
+    private var backgroundedAt: Date?
 
     private var client: T3Client?
     private var activeBaseURL: URL?
@@ -169,15 +176,45 @@ actor T3CodeBackend {
         }
     }
 
-    /// 前台唤醒时轻探 WebSocket 活性；若已半开假死则主动断开以便立刻重连，若已断线/退避中则立刻重连。
+    /// 退入后台时暂停重连退避并取消在途冷连接，避免挂起期间把退避拖到 30 秒或遗留半死连接任务。
+    func handleDidEnterBackground() {
+        isInBackground = true
+        backgroundedAt = Date()
+        cancelReconnectLoop()
+        connecting?.cancel()
+        connecting = nil
+    }
+
+    /// 后台长挂起或切网后重建 URLSession，彻底丢弃 iOS 连接池里已失效的半开 TCP 套接字。
+    private func recycleURLSession() {
+        session.invalidateAndCancel()
+        session = Self.makeURLSession()
+    }
+
+    /// 前台唤醒时极速探活；若底层已断则刷新 URLSession 连接池并立刻发起重连（零退避）。
     func verifyConnectionOnForeground() async {
+        isInBackground = false
+        let awayDuration = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
         startPathMonitorIfNeeded()
+
+        if awayDuration >= 5, let staleConnecting = connecting {
+            staleConnecting.cancel()
+            connecting = nil
+        }
+
         if let current = client {
-            let alive = await current.probeConnection(timeoutSeconds: 0.8)
+            // 短暂切后台（<15s）宽限 0.55s，长后台唤醒后仅宽限 0.35s：活链路通常 15~150ms 即回 Pong，死链立即失败。
+            let probeTimeout: TimeInterval = awayDuration >= 15 ? 0.35 : 0.55
+            let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
             if !alive {
+                recycleURLSession()
                 await handleUnexpectedDrop(for: current)
             }
         } else if T3Settings.isConfigured, reconnectTask != nil || !linkPhase.isConnected {
+            if awayDuration >= 5 {
+                recycleURLSession()
+            }
             cancelReconnectLoop()
             startReconnectLoop()
         }
@@ -268,12 +305,14 @@ actor T3CodeBackend {
             return
         }
         if let current = client {
-            let alive = await current.probeConnection(timeoutSeconds: 0.8)
+            let alive = await current.probeConnection(timeoutSeconds: 0.5)
             if !alive {
-                await handleUnexpectedDrop()
+                recycleURLSession()
+                await handleUnexpectedDrop(for: current)
             }
-        } else if reconnectTask != nil || linkPhase != .offline {
-            // 网络恢复或切网时跳过退避等待，立刻重连。
+        } else if !isInBackground, reconnectTask != nil || linkPhase != .offline {
+            // 网络恢复或切网时丢弃旧连接池并跳过退避等待，立刻重连。
+            recycleURLSession()
             cancelReconnectLoop()
             startReconnectLoop()
         }
@@ -304,20 +343,47 @@ actor T3CodeBackend {
         approvalContexts.removeAll()
         await current?.disconnect()
         notifyShellObservers()
-        startReconnectLoop()
+        if !isInBackground {
+            startReconnectLoop()
+        }
+    }
+
+    private func isRetryableError(_ error: Error) -> Bool {
+        if let codeError = error as? T3CodeError {
+            switch codeError {
+            case .notConfigured, .missingToken:
+                return false
+            case .httpStatus(let code, _) where code == 401 || code == 403:
+                return false
+            default:
+                return true
+            }
+        }
+        if let clientError = error as? T3ClientError {
+            switch clientError {
+            case .unsupportedProtocol:
+                return false
+            case .httpStatus(let code, _) where code == 401 || code == 403:
+                return false
+            default:
+                return true
+            }
+        }
+        return true
     }
 
     private func startReconnectLoop() {
-        guard reconnectTask == nil else { return }
+        guard !isInBackground, reconnectTask == nil else { return }
         reconnectTask = Task { [weak self] in
             await self?.runReconnectLoop()
         }
     }
 
     private func runReconnectLoop() async {
-        let delays: [Double] = [2, 3, 5, 8, 13, 21, 30]
+        // 前台唤醒或 T3 短暂抽风时持续自动重试，直到连上或退后台，绝不卡死在无反应的死状态。
+        let delays: [Double] = [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0]
         var attempt = 0
-        while !Task.isCancelled {
+        while !Task.isCancelled, !isInBackground {
             attempt += 1
             setPhase(.reconnecting(attempt: attempt))
             do {
@@ -328,7 +394,17 @@ actor T3CodeBackend {
                 reconnectTask = nil
                 return
             } catch {
-                lastConnectError = mapped(error).localizedDescription
+                let failure = mapped(error)
+                lastConnectError = failure.localizedDescription
+                if !isRetryableError(failure) {
+                    setPhase(.failed(failure.localizedDescription))
+                    reconnectTask = nil
+                    return
+                }
+                if attempt == 1 || attempt % 3 == 0 {
+                    // 定期刷新 URLSession 连接池，防止半开套接字一直拖慢后续重试。
+                    recycleURLSession()
+                }
             }
             let delay = delays[min(attempt - 1, delays.count - 1)]
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -359,19 +435,30 @@ actor T3CodeBackend {
 
     private func connectNow() async throws {
         let candidates = T3Settings.candidateURLs
-        guard !candidates.isEmpty else { throw T3CodeError.notConfigured }
+        guard !candidates.isEmpty else {
+            setPhase(.offline)
+            throw T3CodeError.notConfigured
+        }
         let token: String
-        do { token = try T3Settings.token() } catch { throw T3CodeError.missingToken }
+        do {
+            token = try T3Settings.token()
+        } catch {
+            setPhase(.failed(T3CodeError.missingToken.localizedDescription))
+            throw T3CodeError.missingToken
+        }
 
         if !linkPhase.isBusy { setPhase(.connecting) }
-        var lastError: Error = T3CodeError.notConfigured
-        // 直接在共享 session 上并发竞速换取 WebSocket 票据：复用同一条热 TCP/TLS 连接，省去冷探活和 .well-known 往返。
+        var lastError: Error = T3CodeError.timeout
+        // 非结构化并发竞速：任意一条线路拿到票据立刻胜出，绝不被死掉的 .local / 局域网 DNS 任务拖住。
         let raced = await raceWebSocketTickets(candidates, token: token)
         for (candidate, failure) in raced.failures {
             routeFailures[candidate] = mapped(failure).localizedDescription
             lastError = mapped(failure)
         }
-        for candidate in raced.ordered {
+        // 竞速阶段所有线路都拿不到票据时，立刻快速失败交由外层短退避复试；
+        // 绝不再逐条串行 12s 超时重跑死线路（否则 3 条线路会卡满 36 秒）。
+        let viableCandidates = raced.ordered.filter { raced.tickets[$0] != nil }
+        for candidate in viableCandidates {
             guard let url = URL(string: candidate) else { continue }
             let newClient = T3Client(
                 credentials: T3Credentials(baseURL: url, accessToken: token),
@@ -390,13 +477,13 @@ actor T3CodeBackend {
                 routeFailures[candidate] = nil
                 lastConnectError = nil
                 T3Settings.lastGoodURL = candidate
-                cancelReconnectLoop()
-                try await waitForShell()
+                try await waitForShell(timeout: 6)
                 // shell（项目与会话列表）一到即可就绪；config 最多宽限 250ms，避免因服务端慢算额度把连接卡死 5 秒。
                 if config == nil {
                     try? await waitForConfig(timeout: 0.25)
                 }
                 persistRoutes()
+                cancelReconnectLoop()
                 setPhase(.connected)
                 // 后台顺手刷新一次服务端版本号，不阻塞主链路。
                 let bgSession = session
@@ -423,9 +510,19 @@ actor T3CodeBackend {
                 await newClient.disconnect()
             }
         }
-        lastConnectError = lastError.localizedDescription
-        setPhase(.failed(mapped(lastError).localizedDescription))
-        throw lastError
+        let mappedFailure = mapped(lastError)
+        lastConnectError = mappedFailure.localizedDescription
+        // 冷启动或首次建连遇到可重试错误（如 T3 抽风/超时/网络刚恢复）时，自动接力后台重连循环，
+        // 避免页面停死在无反应状态，等 T3 恢复后自动秒连。
+        if isRetryableError(mappedFailure), !isInBackground {
+            if reconnectTask == nil {
+                setPhase(.reconnecting(attempt: 1))
+                startReconnectLoop()
+            }
+        } else {
+            setPhase(.failed(mappedFailure.localizedDescription))
+        }
+        throw mappedFailure
     }
 
     // MARK: - 线路状态
@@ -448,6 +545,7 @@ actor T3CodeBackend {
     /// 断开后按顺序重试全部线路，返回每条线路的结果。
     func reconnect() async -> T3ConnectionSnapshot {
         await teardown()
+        recycleURLSession()
         routeFailures.removeAll()
         lastConnectError = nil
         do {
@@ -458,7 +556,8 @@ actor T3CodeBackend {
         return connectionSnapshot()
     }
 
-    /// 上次连通的线路排最前，直接并发换取 WebSocket 票据（复用共享 URLSession 的热连接）；最先拿到票据的线路立刻胜出。
+    /// 上次连通的线路排最前，使用非结构化 URLSessionDataTask 并发竞速并设 3.0s 硬上限：
+    /// 任意线路拿到票据立即胜出返回，彻底杜绝 .local mDNS 或死局域网 IP 拖慢 withTaskGroup。
     private func raceWebSocketTickets(
         _ candidates: [String],
         token: String
@@ -469,44 +568,127 @@ actor T3CodeBackend {
             ordered.insert(ordered.remove(at: index), at: 0)
         }
         let sharedSession = session
-        var winner: String?
-        var tickets: [String: String] = [:]
-        var failures: [String: Error] = [:]
-        await withTaskGroup(of: (String, Result<String, Error>).self) { group in
-            for candidate in ordered {
-                group.addTask {
-                    guard let url = URL(string: candidate) else {
-                        return (candidate, .failure(T3ClientError.invalidURL))
+
+        final class TicketRaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var finished = false
+            var remaining: Int
+            var tasks: [URLSessionDataTask] = []
+            var failures: [String: Error] = [:]
+            var continuation: CheckedContinuation<(ordered: [String], tickets: [String: String], failures: [String: Error]), Never>?
+            let ordered: [String]
+
+            init(ordered: [String]) {
+                self.ordered = ordered
+                self.remaining = ordered.count
+            }
+
+            func finish(winner: String?, ticket: String?) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let tasksToCancel = tasks
+                let capturedFailures = failures
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+
+                for task in tasksToCancel { task.cancel() }
+                if let winner, let ticket {
+                    let resultOrder = [winner] + ordered.filter { $0 != winner }
+                    cont?.resume(returning: (resultOrder, [winner: ticket], capturedFailures))
+                } else {
+                    var finalFailures = capturedFailures
+                    if finalFailures.isEmpty {
+                        for candidate in ordered { finalFailures[candidate] = T3CodeError.timeout }
                     }
-                    do {
-                        let ticket = try await T3Client.fetchWebSocketTicket(
-                            baseURL: url,
-                            accessToken: token,
-                            session: sharedSession,
-                            timeoutInterval: 3.5
-                        )
-                        return (candidate, .success(ticket))
-                    } catch {
-                        return (candidate, .failure(error))
-                    }
+                    cont?.resume(returning: (ordered, [:], finalFailures))
                 }
             }
-            for await (candidate, result) in group {
-                switch result {
-                case .success(let ticket):
-                    tickets[candidate] = ticket
-                    winner = candidate
-                    group.cancelAll()
-                case .failure(let error):
-                    if !(error is CancellationError) {
-                        failures[candidate] = error
-                    }
+
+            func recordFailure(candidate: String, error: Error) {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    return
                 }
-                if winner != nil { break }
+                failures[candidate] = error
+                remaining -= 1
+                let allFailed = remaining <= 0
+                lock.unlock()
+                if allFailed {
+                    finish(winner: nil, ticket: nil)
+                }
             }
         }
-        guard let winner else { return (ordered, tickets, failures) }
-        return ([winner] + ordered.filter { $0 != winner }, tickets, failures)
+
+        guard !ordered.isEmpty else { return ([], [:], [:]) }
+        let state = TicketRaceState(ordered: ordered)
+        struct TicketPayload: Decodable { let ticket: String }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                state.lock.lock()
+                state.continuation = continuation
+                state.lock.unlock()
+
+                let deadlineWork = DispatchWorkItem {
+                    state.finish(winner: nil, ticket: nil)
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0, execute: deadlineWork)
+
+                for candidate in ordered {
+                    guard let baseURL = URL(string: candidate) else {
+                        state.recordFailure(candidate: candidate, error: T3ClientError.invalidURL)
+                        continue
+                    }
+                    var request = URLRequest(url: baseURL.appendingPathComponent("api/auth/websocket-ticket/rpc"))
+                    request.httpMethod = "POST"
+                    request.cachePolicy = .reloadIgnoringLocalCacheData
+                    request.timeoutInterval = 2.8
+                    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+                    let task = sharedSession.dataTask(with: request) { data, response, error in
+                        if let error {
+                            let nsErr = error as NSError
+                            if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCancelled {
+                                return
+                            }
+                            state.recordFailure(candidate: candidate, error: error)
+                            return
+                        }
+                        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                            let detail = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                            state.recordFailure(candidate: candidate, error: T3ClientError.httpStatus(code, detail))
+                            return
+                        }
+                        guard let data,
+                              let decoded = try? JSONDecoder().decode(TicketPayload.self, from: data),
+                              !decoded.ticket.isEmpty else {
+                            state.recordFailure(candidate: candidate, error: T3CodeError.invalidResponse)
+                            return
+                        }
+                        deadlineWork.cancel()
+                        state.finish(winner: candidate, ticket: decoded.ticket)
+                    }
+                    state.lock.lock()
+                    let alreadyFinished = state.finished
+                    if !alreadyFinished { state.tasks.append(task) }
+                    state.lock.unlock()
+                    if alreadyFinished {
+                        task.cancel()
+                    } else {
+                        task.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            state.finish(winner: nil, ticket: nil)
+        }
     }
 
     private func resumeShellWaiters() {
@@ -614,6 +796,8 @@ actor T3CodeBackend {
 
     private func teardown() async {
         cancelReconnectLoop()
+        connecting?.cancel()
+        connecting = nil
         let current = client
         client = nil
         activeBaseURL = nil

@@ -11,6 +11,35 @@ struct CodeSessionTranscriptContent: View {
     /// 滚到底用的锚点：ScrollViewReader 只认稳定 id，比 ScrollPosition(edge:) 稳。
     static let bottomAnchor = "code-bottom-anchor"
 
+    /// 参考 T3 长对话折叠策略：按最近消息体量自适应决定首屏展开段数（4~8 段），
+    /// 避免首帧挂载过多重型 Markdown/代码块，同时保证屏幕内内容充实。
+    static func initialVisibleGroupCount(for groups: [CodeTimelineGroup]) -> Int {
+        guard !groups.isEmpty else { return 6 }
+        let minGroups = 4
+        let maxGroups = 8
+        let charBudget = 4_500
+        var count = 0
+        var budgetUsed = 0
+        for group in groups.reversed() {
+            count += 1
+            if group.isResponse {
+                budgetUsed += 200
+                for item in group.items where group.visibleCompletedIDs.contains(item.id) {
+                    budgetUsed += item.text.utf16.count
+                }
+            } else {
+                budgetUsed += 120
+                for item in group.items {
+                    budgetUsed += item.text.utf16.count
+                }
+            }
+            if count >= maxGroups || (count >= minGroups && budgetUsed >= charBudget) {
+                break
+            }
+        }
+        return max(minGroups, count)
+    }
+
     @Bindable var store: CodeStore
     let sessionID: String
     let isRunning: Bool
@@ -44,7 +73,25 @@ struct CodeSessionTranscriptContent: View {
 
     @ViewBuilder
     private func transcriptItems(_ currentGroups: [CodeTimelineGroup], hiddenLocalCount: Int) -> some View {
-        if let err = store.sessionError {
+        if store.linkPhase.isBusy, store.sessionError != nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini)
+                Text(reconnectingHintText)
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ClaudePalette.surface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(ClaudePalette.border.opacity(0.45), lineWidth: 0.5)
+            }
+        } else if let err = store.sessionError {
             Text(err)
                 .font(BoardFont.sans(13))
                 .foregroundStyle(ClaudePalette.destructive)
@@ -65,13 +112,13 @@ struct CodeSessionTranscriptContent: View {
         if waitingForHistory {
             HStack(spacing: 10) {
                 ProgressView()
-                Text("正在载入会话时间线…")
+                Text(loadingTimelineHintText)
                     .font(BoardFont.sans(14))
                     .foregroundStyle(ClaudePalette.secondaryInk)
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 60)
-        } else if store.timeline.isEmpty {
+        } else if currentGroups.isEmpty {
             emptyConversationHint
         } else {
             conversationRows(currentGroups)
@@ -82,6 +129,28 @@ struct CodeSessionTranscriptContent: View {
             .id(Self.bottomAnchor)
     }
 
+    private var reconnectingHintText: String {
+        switch store.linkPhase {
+        case .reconnecting(let attempt):
+            return attempt <= 1 ? "连接波动，正在自动重连…" : "连接波动，正在自动重连（第 \(attempt) 次）…"
+        case .connecting:
+            return "正在连接主机…"
+        default:
+            return "正在重新连接…"
+        }
+    }
+
+    private var loadingTimelineHintText: String {
+        switch store.linkPhase {
+        case .connecting:
+            return "正在连接主机…"
+        case .reconnecting(let attempt):
+            return attempt <= 1 ? "正在重连主机…" : "正在重连主机（第 \(attempt) 次）…"
+        default:
+            return "正在载入会话时间线…"
+        }
+    }
+
     private func olderHistoryHeader(anchorGroupID: String?, hiddenLocalCount: Int) -> some View {
         HStack {
             Spacer()
@@ -89,26 +158,32 @@ struct CodeSessionTranscriptContent: View {
                 ClaudeHaptics.impact()
                 onLoadOlderHistory(anchorGroupID, hiddenLocalCount > 0)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     if store.isLoadingOlderHistory {
                         ProgressView().controlSize(.mini)
-                        Text("正在载入更早记录…")
+                        Text("正在加载更早的活动…")
                     } else {
-                        ClaudeGlyph.up.sized(11)
-                        Text(hiddenLocalCount > 0 ? "展开更早消息（还有 \(hiddenLocalCount) 段）" : "加载更早消息")
+                        ClaudeGlyph.up.sized(12)
+                        Text("加载更早的活动")
                     }
                 }
-                .font(BoardFont.sans(12.5, weight: .medium))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(ClaudePalette.composerPlusFill.opacity(0.85), in: Capsule())
+                .font(BoardFont.sans(13.5, weight: .medium))
+                .foregroundStyle(ClaudePalette.ink)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(ClaudePalette.surface, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(ClaudePalette.border.opacity(0.45), lineWidth: 0.5)
+                }
+                .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
             }
             .buttonStyle(.plain)
             .disabled(store.isLoadingOlderHistory)
             Spacer()
         }
         .padding(.top, 4)
+        .padding(.bottom, 2)
     }
 
     private var emptyConversationHint: some View {
@@ -155,10 +230,42 @@ struct CodeSessionTranscriptContent: View {
 
     @ViewBuilder
     private func conversationRows(_ groups: [CodeTimelineGroup]) -> some View {
+        let lastGroupID = groups.last?.id
         ForEach(groups) { group in
             Group {
                 if group.isResponse {
-                    responseGroup(group, running: isRunning && groups.last?.id == group.id)
+                    let copiedInGroup: String? = if let copiedItemID, group.items.contains(where: { $0.id == copiedItemID }) {
+                        copiedItemID
+                    } else {
+                        nil
+                    }
+                    CodeResponseGroupRow(
+                        group: group,
+                        running: isRunning && lastGroupID == group.id,
+                        fileRoot: fileRoot,
+                        copiedItemIDInGroup: copiedInGroup,
+                        onOpenActivity: { activityID = group.id },
+                        onCopy: { item in
+                            UIPasteboard.general.string = item.text
+                            ClaudeHaptics.impact()
+                            withAnimation(.snappy) { copiedItemID = item.id }
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if copiedItemID == item.id {
+                                    withAnimation(.snappy) { copiedItemID = nil }
+                                }
+                            }
+                        },
+                        onSelectText: { text in
+                            ClaudeHaptics.impact()
+                            selectingText = IdentifiableCodeText(text: text)
+                        },
+                        onShareText: { text in
+                            ClaudeHaptics.impact()
+                            sharingText = IdentifiableCodeText(text: text)
+                        }
+                    )
+                    .equatable()
                 } else if let item = group.items.first {
                     timelineRow(item)
                 }
@@ -219,7 +326,120 @@ struct CodeSessionTranscriptContent: View {
         }
     }
 
-    private func responseGroup(_ group: CodeTimelineGroup, running: Bool) -> some View {
+
+
+    @ViewBuilder
+    private func automationUserBubble(_ item: CodeTimelineItem) -> some View {
+        let expanded = expandedAutomationIDs.contains(item.id)
+        let resolvedTitle = item.scheduledTaskId.flatMap { taskID in
+            store.scheduledTasks.first(where: { $0.id == taskID })?.title
+        } ?? item.automationTitle ?? firstNonEmptyLine(item.text)
+        let summary = resolvedTitle.isEmpty ? "定时触发执行" : resolvedTitle
+
+        VStack(alignment: .trailing, spacing: 4) {
+            userAttachments(item)
+            HStack {
+                Spacer(minLength: expanded ? 24 : 42)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                            if expanded {
+                                expandedAutomationIDs.remove(item.id)
+                            } else {
+                                expandedAutomationIDs.insert(item.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image("ClaudeIconHistory")
+                                .renderingMode(.template)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 15, height: 15)
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            Text("自动化")
+                                .font(BoardFont.sans(13.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            Text(summary)
+                                .font(BoardFont.sans(14.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            ClaudeGlyph.chevron.sized(11)
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if expanded {
+                        ClaudeDivider(leading: 14, trailing: 14)
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !item.text.isEmpty {
+                                Text(item.text)
+                                    .font(BoardFont.sans(14.5))
+                                    .foregroundStyle(ClaudePalette.ink)
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if item.scheduledTaskId != nil {
+                                HStack {
+                                    Spacer()
+                                    Button("查看定时任务") {
+                                        ClaudeHaptics.impact()
+                                        showsScheduledTasks = true
+                                    }
+                                    .font(BoardFont.sans(12.5, weight: .medium))
+                                    .foregroundStyle(BoardTheme.accent)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                }
+                .background(ClaudePalette.warmSand, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.5)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func firstNonEmptyLine(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+    }
+}
+
+/// 独立 Equatable 回复行：流式输出或复制某一条时，其他未变化的历史回复完全跳过 SwiftUI body 重算。
+private struct CodeResponseGroupRow: View, Equatable {
+    let group: CodeTimelineGroup
+    let running: Bool
+    let fileRoot: String?
+    let copiedItemIDInGroup: String?
+    let onOpenActivity: () -> Void
+    let onCopy: (CodeTimelineItem) -> Void
+    let onSelectText: (String) -> Void
+    let onShareText: (String) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.group == rhs.group
+            && lhs.running == rhs.running
+            && lhs.fileRoot == rhs.fileRoot
+            && lhs.copiedItemIDInGroup == rhs.copiedItemIDInGroup
+    }
+
+    var body: some View {
         let tools = running ? group.items.compactMap(\.toolCall) : group.tools
         let visibleIDs = running
             ? CodeTimelineItem.visibleResponseItemIDs(in: group.items, isRunning: true)
@@ -235,12 +455,13 @@ struct CodeSessionTranscriptContent: View {
             : group.hasFoldedProcessCompleted
         let showsActivity = running || !tools.isEmpty || hasFoldedProcess
         let elapsed = running ? groupElapsedLabel(for: group.items) : group.elapsedLabel
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             if running {
                 ClaudeActivityRow(
                     title: liveActivityTitle(group: group, tools: tools),
-                    isRunning: true
-                ) { activityID = group.id }
+                    isRunning: true,
+                    action: onOpenActivity
+                )
             } else if showsActivity {
                 ClaudeActivityRow(
                     title: activityTitle(
@@ -251,8 +472,9 @@ struct CodeSessionTranscriptContent: View {
                         running: false,
                         elapsed: elapsed
                     ),
-                    isRunning: false
-                ) { activityID = group.id }
+                    isRunning: false,
+                    action: onOpenActivity
+                )
             } else if let elapsed {
                 Text("耗时 \(elapsed)")
                     .font(BoardFont.sans(12))
@@ -272,18 +494,10 @@ struct CodeSessionTranscriptContent: View {
     }
 
     private func assistantActionRow(_ item: CodeTimelineItem) -> some View {
-        let copied = copiedItemID == item.id
+        let copied = copiedItemIDInGroup == item.id
         return HStack(spacing: 16) {
             Button {
-                UIPasteboard.general.string = item.text
-                ClaudeHaptics.impact()
-                withAnimation(.snappy) { copiedItemID = item.id }
-                Task {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    if copiedItemID == item.id {
-                        withAnimation(.snappy) { copiedItemID = nil }
-                    }
-                }
+                onCopy(item)
             } label: {
                 HStack(spacing: 4) {
                     ClaudeResponseActionIcon(action: copied ? .checked : .copy)
@@ -300,8 +514,7 @@ struct CodeSessionTranscriptContent: View {
             .accessibilityLabel("复制回复")
 
             Button {
-                ClaudeHaptics.impact()
-                selectingText = IdentifiableCodeText(text: item.text)
+                onSelectText(item.text)
             } label: {
                 Image("ClaudeIconMessageSelection")
                     .renderingMode(.template)
@@ -316,8 +529,7 @@ struct CodeSessionTranscriptContent: View {
             .accessibilityLabel("选择文本")
 
             Button {
-                ClaudeHaptics.impact()
-                sharingText = IdentifiableCodeText(text: item.text)
+                onShareText(item.text)
             } label: {
                 Image("ClaudeIconMessageForward")
                     .renderingMode(.template)
@@ -436,97 +648,5 @@ struct CodeSessionTranscriptContent: View {
     private func activityTitle(tools: [CodeToolCall], isThinking: Bool, running: Bool, elapsed: String?) -> String {
         if let elapsed { return "工作了 \(elapsed)\(tools.isEmpty ? "" : " · \(tools.count) 步")" }
         return tools.isEmpty ? "思考过程" : "\(tools.count) 个步骤"
-    }
-
-    @ViewBuilder
-    private func automationUserBubble(_ item: CodeTimelineItem) -> some View {
-        let expanded = expandedAutomationIDs.contains(item.id)
-        let resolvedTitle = item.scheduledTaskId.flatMap { taskID in
-            store.scheduledTasks.first(where: { $0.id == taskID })?.title
-        } ?? item.automationTitle ?? firstNonEmptyLine(item.text)
-        let summary = resolvedTitle.isEmpty ? "定时触发执行" : resolvedTitle
-
-        VStack(alignment: .trailing, spacing: 4) {
-            userAttachments(item)
-            HStack {
-                Spacer(minLength: expanded ? 24 : 42)
-                VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                            if expanded {
-                                expandedAutomationIDs.remove(item.id)
-                            } else {
-                                expandedAutomationIDs.insert(item.id)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image("ClaudeIconHistory")
-                                .renderingMode(.template)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 15, height: 15)
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                            Text("自动化")
-                                .font(BoardFont.sans(13.5, weight: .medium))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                            Text(summary)
-                                .font(BoardFont.sans(14.5, weight: .medium))
-                                .foregroundStyle(ClaudePalette.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            ClaudeGlyph.chevron.sized(11)
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .rotationEffect(.degrees(expanded ? 90 : 0))
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if expanded {
-                        ClaudeDivider(leading: 14, trailing: 14)
-                        VStack(alignment: .leading, spacing: 10) {
-                            if !item.text.isEmpty {
-                                Text(item.text)
-                                    .font(BoardFont.sans(14.5))
-                                    .foregroundStyle(ClaudePalette.ink)
-                                    .lineSpacing(4)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            if item.scheduledTaskId != nil {
-                                HStack {
-                                    Spacer()
-                                    Button("查看定时任务") {
-                                        ClaudeHaptics.impact()
-                                        showsScheduledTasks = true
-                                    }
-                                    .font(BoardFont.sans(12.5, weight: .medium))
-                                    .foregroundStyle(BoardTheme.accent)
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    }
-                }
-                .background(ClaudePalette.warmSand, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.5)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    private func firstNonEmptyLine(_ text: String) -> String {
-        text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
     }
 }

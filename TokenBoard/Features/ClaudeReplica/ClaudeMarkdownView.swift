@@ -12,6 +12,42 @@ struct ClaudeMarkdownView: View, Equatable {
         lhs.text == rhs.text && lhs.bodySize == rhs.bodySize && lhs.fileRoot == rhs.fileRoot
     }
 
+    /// 后台预热路径链接、Markdown 分块、行内富文本与代码高亮缓存，避免进页首帧卡在主线程。
+    nonisolated static func prewarm(texts: [String], fileRoot: String?, bodySize: CGFloat = ClaudeChatTypography.bodySize) {
+        for raw in texts where !raw.isEmpty {
+            let linked = ClaudePathLinker.link(raw, root: fileRoot)
+            let blocks = ClaudeMarkdownParser.parseCached(linked)
+            for block in blocks {
+                switch block {
+                case .paragraph(let s):
+                    ClaudeInlineMarkdown.prewarm(s, baseSize: bodySize)
+                case .heading(let level, let s):
+                    let size: CGFloat = level == 1 ? 21 : (level == 2 ? 19 : (level == 3 ? 18 : bodySize))
+                    ClaudeInlineMarkdown.prewarm(s, baseSize: size, defaultWeight: .semibold)
+                case .bullet(let items), .numbered(let items):
+                    for item in items {
+                        ClaudeInlineMarkdown.prewarm(item, baseSize: bodySize)
+                    }
+                case .quote(let s):
+                    ClaudeInlineMarkdown.prewarm(s, baseSize: max(14, bodySize - 1))
+                case .rule:
+                    break
+                case .code(let lang, let code):
+                    _ = ClaudeCodeHighlighter.highlightCached(code, language: lang)
+                case .table(let header, _, let rows):
+                    for cell in header {
+                        ClaudeInlineMarkdown.prewarm(cell, baseSize: 14, defaultWeight: .semibold)
+                    }
+                    for row in rows {
+                        for cell in row {
+                            ClaudeInlineMarkdown.prewarm(cell, baseSize: 14)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             ForEach(Array(ClaudeMarkdownParser.parseCached(ClaudePathLinker.link(text, root: fileRoot)).enumerated()), id: \.offset) { _, block in
@@ -116,12 +152,16 @@ private enum ClaudeInlineMarkdown {
         return cache
     }()
 
-    static func text(_ s: String, baseSize: CGFloat = ClaudeChatTypography.bodySize, defaultWeight: UIFont.Weight = .regular) -> Text {
+    nonisolated static func prewarm(_ s: String, baseSize: CGFloat = ClaudeChatTypography.bodySize, defaultWeight: UIFont.Weight = .regular) {
+        _ = attributed(s, baseSize: baseSize, defaultWeight: defaultWeight)
+    }
+
+    nonisolated private static func attributed(_ s: String, baseSize: CGFloat, defaultWeight: UIFont.Weight) -> AttributedString? {
         let key: NSString? = s.utf16.count <= 4000
             ? "\(Int((baseSize * 10).rounded()))|\(defaultWeight.rawValue)|\(s)" as NSString
             : nil
         if let key, let cached = cache.object(forKey: key) {
-            return Text(cached.value)
+            return cached.value
         }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
@@ -140,6 +180,13 @@ private enum ClaudeInlineMarkdown {
             if let key {
                 cache.setObject(ClaudeCachedAttributedText(attr), forKey: key)
             }
+            return attr
+        }
+        return nil
+    }
+
+    static func text(_ s: String, baseSize: CGFloat = ClaudeChatTypography.bodySize, defaultWeight: UIFont.Weight = .regular) -> Text {
+        if let attr = attributed(s, baseSize: baseSize, defaultWeight: defaultWeight) {
             return Text(attr)
         }
         return Text(s).font(BoardFont.font(baseSize, weight: defaultWeight))
@@ -283,13 +330,13 @@ private enum ClaudeMarkdownParser {
         init(_ blocks: [ClaudeMDBlock]) { self.blocks = blocks }
     }
 
-    private static let cache: NSCache<NSString, CachedBlocks> = {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, CachedBlocks> = {
         let c = NSCache<NSString, CachedBlocks>()
-        c.countLimit = 180
+        c.countLimit = 240
         return c
     }()
 
-    static func parseCached(_ text: String) -> [ClaudeMDBlock] {
+    nonisolated static func parseCached(_ text: String) -> [ClaudeMDBlock] {
         let key = text as NSString
         if let hit = cache.object(forKey: key) {
             return hit.blocks
@@ -475,9 +522,9 @@ private enum ClaudeCodeHighlighter {
         init(_ value: AttributedString) { self.value = value }
     }
 
-    private static let highlightCache: NSCache<NSString, HighlightBox> = {
+    nonisolated(unsafe) private static let highlightCache: NSCache<NSString, HighlightBox> = {
         let c = NSCache<NSString, HighlightBox>()
-        c.countLimit = 200
+        c.countLimit = 260
         return c
     }()
 
@@ -491,7 +538,7 @@ private enum ClaudeCodeHighlighter {
     /// 超长代码块跳过逐字高亮，避免主线程卡顿。
     private static let maxHighlightUTF16Length = 12_000
 
-    static func highlightCached(_ code: String, language: String) -> AttributedString {
+    nonisolated static func highlightCached(_ code: String, language: String) -> AttributedString {
         if code.utf16.count > maxHighlightUTF16Length {
             var plainAttr = AttributedString(code)
             plainAttr.foregroundColor = plain

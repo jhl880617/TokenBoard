@@ -25,6 +25,7 @@ final class CodeStore {
         }
     }
     private(set) var timelineGroups: [CodeTimelineGroup] = []
+    private(set) var streamScrollTick: Int = 0
     var pendingApprovals: [CodeApprovalRequest] = []
     var queuedRuns: [CodeQueuedRun] = []
     /// 离线 / 未连接 / 附件未上传完时的本地待发件箱（持久化，重连后自动补发）。
@@ -104,6 +105,7 @@ final class CodeStore {
     @ObservationIgnored private var liveDrafts: [String: String] = [:]
     @ObservationIgnored private var preparedSessionID: String?
     @ObservationIgnored private var cachedTimelines: [String: [CodeTimelineItem]] = [:]
+    @ObservationIgnored private var cachedTimelineGroups: [String: [CodeTimelineGroup]] = [:]
     @ObservationIgnored private var cachedHasMoreHistory: [String: Bool] = [:]
     @ObservationIgnored private var cachedTimelineOrder: [String] = []
     @ObservationIgnored private var workspaceLoadGeneration = 0
@@ -188,6 +190,7 @@ final class CodeStore {
         workspaceLoadGeneration += 1
         isWorkspacesLoading = false
         cachedTimelines.removeAll()
+        cachedTimelineGroups.removeAll()
         cachedHasMoreHistory.removeAll()
         cachedTimelineOrder.removeAll()
     }
@@ -296,24 +299,40 @@ final class CodeStore {
     func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            let wasBackground = !isForeground
             isForeground = true
             startShellObservation()
             Task {
                 await T3CodeBackend.shared.verifyConnectionOnForeground()
+                guard isForeground else { return }
                 if let sid = activeSession?.id {
                     if streamTask == nil && !isSessionLoading {
                         await openSession(sid)
+                    }
+                } else if wasBackground {
+                    // 从后台恢复时若刚重建连接，绕过 10s 防抖立即同步最新列表。
+                    if !linkPhase.isConnected {
+                        await refreshAll(silent: true)
+                    } else {
+                        await refreshAllIfAuto()
                     }
                 } else {
                     await refreshAllIfAuto()
                 }
             }
-        case .inactive, .background:
+        case .inactive:
+            // 控制中心 / 通知栏 / 面容弹窗短暂失活时仅落盘草稿，不断开长连接。
+            flushAllDrafts()
+        case .background:
             isForeground = false
             flushAllDrafts()
             stopEventStream()
             stopShellObservation()
             cancelPreload()
+            refreshTask?.cancel()
+            refreshTask = nil
+            isRefreshing = false
+            Task { await T3CodeBackend.shared.handleDidEnterBackground() }
         @unknown default:
             break
         }
@@ -363,8 +382,24 @@ final class CodeStore {
         switch phase {
         case .connected:
             statusError = nil
-            if !wasConnected && !pendingSubmissions.isEmpty {
-                schedulePendingFlush()
+            if !wasConnected {
+                if !pendingSubmissions.isEmpty {
+                    schedulePendingFlush()
+                }
+                if let sid = activeSession?.id {
+                    // 在会话页遇到 T3 抽风/断线后一旦重连成功，自动重新拉取并恢复实时流，无需退出重进。
+                    if streamTask == nil || timeline.isEmpty || sessionError != nil {
+                        Task { [weak self] in
+                            guard let self, self.activeSession?.id == sid, !self.isSessionLoading else { return }
+                            await self.openSession(sid)
+                        }
+                    }
+                } else {
+                    scheduleShellSync()
+                    if sessions.isEmpty || hostStatus == nil {
+                        Task { [weak self] in await self?.refreshAll(silent: true) }
+                    }
+                }
             }
         case .connecting:
             statusError = nil
@@ -377,6 +412,19 @@ final class CodeStore {
         case .offline:
             hostStatus = nil
             activeRouteLabel = "未连接"
+        }
+    }
+
+    /// 用户手动点「重试」时，立刻丢弃旧连接池并重建连接与数据。
+    func forceReconnectNow() async {
+        guard isConfigured else { return }
+        statusError = nil
+        linkPhase = .connecting
+        _ = await T3CodeBackend.shared.reconnect()
+        if let sid = activeSession?.id {
+            await openSession(sid)
+        } else {
+            await refreshAll(silent: false)
         }
     }
 
@@ -716,15 +764,59 @@ final class CodeStore {
         return Array(items.suffix(12))
     }
 
-    private func storeInRAMCache(id: String, items: [CodeTimelineItem], hasMore: Bool) {
+    /// 后台预构建时间线分组，并预热尾部可见回复的 Markdown / 路径链接 / 语法高亮缓存。
+    nonisolated private static func buildAndPrewarmGroups(
+        items: [CodeTimelineItem],
+        fileRoot: String?,
+        prewarmTailGroups: Int
+    ) -> [CodeTimelineGroup] {
+        let groups = CodeTimelineGroup.build(from: items)
+        if prewarmTailGroups > 0, !groups.isEmpty {
+            var texts: [String] = []
+            for group in groups.suffix(prewarmTailGroups) where group.isResponse {
+                for item in group.items where group.visibleCompletedIDs.contains(item.id) {
+                    if !item.text.isEmpty { texts.append(item.text) }
+                }
+            }
+            if !texts.isEmpty {
+                ClaudeMarkdownView.prewarm(texts: texts, fileRoot: fileRoot)
+            }
+        }
+        return groups
+    }
+
+    private func setTimeline(_ items: [CodeTimelineItem], prebuiltGroups: [CodeTimelineGroup]?) {
+        if let prebuiltGroups {
+            suppressTimelineGroupRebuild = true
+            timeline = items
+            suppressTimelineGroupRebuild = false
+            timelineGroups = prebuiltGroups
+        } else {
+            timeline = items
+        }
+    }
+
+    private func storeInRAMCache(
+        id: String,
+        items: [CodeTimelineItem],
+        groups: [CodeTimelineGroup]? = nil,
+        hasMore: Bool
+    ) {
         guard !items.isEmpty else { return }
-        cachedTimelines[id] = items.count > 500 ? Array(items.suffix(500)) : items
+        let capped = items.count > 500 ? Array(items.suffix(500)) : items
+        cachedTimelines[id] = capped
+        if let groups, items.count <= 500 {
+            cachedTimelineGroups[id] = groups
+        } else {
+            cachedTimelineGroups[id] = nil
+        }
         cachedHasMoreHistory[id] = hasMore
         cachedTimelineOrder.removeAll { $0 == id }
         cachedTimelineOrder.append(id)
         while cachedTimelineOrder.count > 30 {
             let evicted = cachedTimelineOrder.removeFirst()
             cachedTimelines[evicted] = nil
+            cachedTimelineGroups[evicted] = nil
             cachedHasMoreHistory[evicted] = nil
         }
     }
@@ -788,24 +880,31 @@ final class CodeStore {
 
         preloadTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(800))
-            for session in candidates {
+            for (index, session) in candidates.enumerated() {
                 guard let self,
                       !Task.isCancelled,
                       self.isForeground,
                       self.activeSession == nil,
                       self.isConfigured else { return }
 
+                let prewarmTail = index < 6 ? 6 : 0
                 let freshOnDisk = await CodeDiskCache.shared.isSessionFresh(
                     id: session.id,
                     updatedAt: session.updatedAt
                 )
                 if freshOnDisk {
-                    if self.cachedTimelines[session.id] == nil,
+                    if (self.cachedTimelines[session.id] == nil || self.cachedTimelineGroups[session.id] == nil),
                        let disk = await CodeDiskCache.shared.loadSession(id: session.id),
                        !Task.isCancelled,
                        self.activeSession == nil,
                        !disk.timeline.isEmpty {
-                        self.storeInRAMCache(id: session.id, items: disk.timeline, hasMore: disk.hasMoreHistory)
+                        let capped = disk.timeline.count > 500 ? Array(disk.timeline.suffix(500)) : disk.timeline
+                        let fileRoot = session.cwd
+                        let groups = await Task.detached(priority: .utility) {
+                            Self.buildAndPrewarmGroups(items: capped, fileRoot: fileRoot, prewarmTailGroups: prewarmTail)
+                        }.value
+                        guard !Task.isCancelled, self.activeSession == nil else { return }
+                        self.storeInRAMCache(id: session.id, items: capped, groups: groups, hasMore: disk.hasMoreHistory)
                     }
                     continue
                 }
@@ -817,7 +916,13 @@ final class CodeStore {
                     continue
                 }
                 if !items.isEmpty {
-                    self.storeInRAMCache(id: session.id, items: items, hasMore: false)
+                    let capped = items.count > 500 ? Array(items.suffix(500)) : items
+                    let fileRoot = session.cwd
+                    let groups = await Task.detached(priority: .utility) {
+                        Self.buildAndPrewarmGroups(items: capped, fileRoot: fileRoot, prewarmTailGroups: prewarmTail)
+                    }.value
+                    guard !Task.isCancelled, self.activeSession == nil else { return }
+                    self.storeInRAMCache(id: session.id, items: capped, groups: groups, hasMore: false)
                     self.persistSessionRecord(id: session.id, session: session, timeline: items, hasMore: false)
                 }
                 try? await Task.sleep(for: .milliseconds(200))
@@ -891,6 +996,7 @@ final class CodeStore {
             sessions.removeAll { $0.id == id }
             archivedSessions.removeAll { $0.id == id }
             cachedTimelines[id] = nil
+            cachedTimelineGroups[id] = nil
             cachedHasMoreHistory[id] = nil
             cachedTimelineOrder.removeAll { $0 == id }
             clearDraft(for: id)
@@ -942,7 +1048,10 @@ final class CodeStore {
         currentDiff = nil
         streamingAssistantID = nil
         activeSession = knownSession
-        timeline = ram
+        setTimeline(ram, prebuiltGroups: cachedTimelineGroups[id])
+        if cachedTimelineGroups[id] == nil {
+            cachedTimelineGroups[id] = timelineGroups
+        }
         hasMoreHistory = cachedHasMoreHistory[id] ?? false
         isSessionLoading = false
         return true
@@ -979,11 +1088,14 @@ final class CodeStore {
         if activeSession?.id != id {
             let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
             if let ram = cachedTimelines[id], !ram.isEmpty {
-                timeline = ram
+                setTimeline(ram, prebuiltGroups: cachedTimelineGroups[id])
+                if cachedTimelineGroups[id] == nil {
+                    cachedTimelineGroups[id] = timelineGroups
+                }
                 hasMoreHistory = cachedHasMoreHistory[id] ?? false
                 isSessionLoading = false
             } else {
-                timeline = []
+                setTimeline([], prebuiltGroups: [])
                 hasMoreHistory = false
                 isSessionLoading = true
             }
@@ -1005,9 +1117,15 @@ final class CodeStore {
             if timeline.isEmpty, let disk = await CodeDiskCache.shared.loadSession(id: id) {
                 guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
                 if !disk.timeline.isEmpty {
-                    timeline = disk.timeline
+                    let fileRoot = knownSession?.cwd ?? disk.session?.cwd
+                    let diskItems = disk.timeline
+                    let groups = await Task.detached(priority: .userInitiated) {
+                        Self.buildAndPrewarmGroups(items: diskItems, fileRoot: fileRoot, prewarmTailGroups: 8)
+                    }.value
+                    guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
+                    setTimeline(diskItems, prebuiltGroups: groups)
                     hasMoreHistory = disk.hasMoreHistory
-                    storeInRAMCache(id: id, items: disk.timeline, hasMore: disk.hasMoreHistory)
+                    storeInRAMCache(id: id, items: diskItems, groups: groups, hasMore: disk.hasMoreHistory)
                     if activeSession == nil { activeSession = disk.session }
                     isSessionLoading = false
                 }
@@ -1018,9 +1136,26 @@ final class CodeStore {
         do {
             let (detail, route) = try await T3CodeBackend.shared.getSessionDetail(id: id, withResources: false)
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
+            let prebuiltGroups: [CodeTimelineGroup]? = if timeline != detail.timeline {
+                await Task.detached(priority: .userInitiated) {
+                    Self.buildAndPrewarmGroups(
+                        items: detail.timeline,
+                        fileRoot: detail.session.cwd,
+                        prewarmTailGroups: 8
+                    )
+                }.value
+            } else {
+                nil
+            }
+            guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
             activeRouteLabel = route
-            applyDetail(detail)
-            storeInRAMCache(id: id, items: detail.timeline, hasMore: detail.hasMoreHistory ?? false)
+            applyDetail(detail, prebuiltGroups: prebuiltGroups)
+            storeInRAMCache(
+                id: id,
+                items: detail.timeline,
+                groups: prebuiltGroups ?? timelineGroups,
+                hasMore: detail.hasMoreHistory ?? false
+            )
             persistSessionRecord(
                 id: id,
                 session: detail.session,
@@ -1068,7 +1203,12 @@ final class CodeStore {
         if let id = activeSession?.id {
             commitDraft(for: id)
             if !timeline.isEmpty {
-                storeInRAMCache(id: id, items: timeline, hasMore: hasMoreHistory)
+                storeInRAMCache(
+                    id: id,
+                    items: timeline,
+                    groups: timeline.count <= 500 ? timelineGroups : nil,
+                    hasMore: hasMoreHistory
+                )
                 persistSessionRecord(id: id, session: activeSession, timeline: timeline, hasMore: hasMoreHistory)
             }
         }
@@ -1081,17 +1221,18 @@ final class CodeStore {
         resourcesTask = nil
         activeSession = nil
         latestSeq = 0
-        suppressTimelineGroupRebuild = true
-        timeline = []
-        suppressTimelineGroupRebuild = false
-        timelineGroups = []
+        setTimeline([], prebuiltGroups: [])
         pendingApprovals = []
         queuedRuns = []
         currentDiff = nil
         sessionError = nil
         streamingAssistantID = nil
         if hasPendingShellSync {
-            Task { await self.syncFromShellCache() }
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, self.activeSession == nil, self.hasPendingShellSync else { return }
+                await self.syncFromShellCache()
+            }
         }
         schedulePreload()
     }
@@ -1109,9 +1250,14 @@ final class CodeStore {
         do {
             let page = try await T3CodeBackend.shared.loadOlderHistory(sessionId: sid)
             guard activeSession?.id == sid else { return }
-            timeline = page.items
+            let fileRoot = activeSession?.cwd
+            let groups = await Task.detached(priority: .userInitiated) {
+                Self.buildAndPrewarmGroups(items: page.items, fileRoot: fileRoot, prewarmTailGroups: 0)
+            }.value
+            guard activeSession?.id == sid else { return }
+            setTimeline(page.items, prebuiltGroups: groups)
             hasMoreHistory = page.hasMore
-            storeInRAMCache(id: sid, items: page.items, hasMore: page.hasMore)
+            storeInRAMCache(id: sid, items: page.items, groups: groups, hasMore: page.hasMore)
             persistSessionRecord(id: sid, session: activeSession, timeline: page.items, hasMore: page.hasMore)
         } catch {
             if activeSession?.id == sid { sessionError = error.localizedDescription }
@@ -1985,10 +2131,13 @@ final class CodeStore {
 
     // MARK: - Private SSE Stream Handling
 
-    private func applyDetail(_ detail: CodeSessionDetailResponse) {
+    private func applyDetail(
+        _ detail: CodeSessionDetailResponse,
+        prebuiltGroups: [CodeTimelineGroup]? = nil
+    ) {
         activeSession = detail.session
         if timeline != detail.timeline {
-            timeline = detail.timeline
+            setTimeline(detail.timeline, prebuiltGroups: prebuiltGroups)
         }
         hasMoreHistory = detail.hasMoreHistory ?? false
         pendingApprovals = detail.pendingApprovals
@@ -2349,6 +2498,7 @@ final class CodeStore {
         } else {
             mutate(&timeline[idx])
         }
+        streamScrollTick &+= 1
     }
 
     private func ensureAssistantItem(id: String, timestamp: String?) {
