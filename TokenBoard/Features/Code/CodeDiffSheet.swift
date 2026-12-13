@@ -132,8 +132,7 @@ struct CodeDiffSheet: View {
 
     private func emptyMessage(_ message: String) -> some View {
         VStack(spacing: 10) {
-            ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
-                .font(.system(size: 32, weight: .light))
+            ClaudeGlyph.check.sized(32)
                 .foregroundStyle(ClaudePalette.secondaryInk)
             Text(message)
                 .font(BoardFont.sans(15))

@@ -107,18 +107,32 @@ actor T3CodeBackend {
         var queueSignature = ""
     }
 
-    private static func makeURLSession() -> URLSession {
+    /// 短连接 HTTP 会话：用于票据竞速、附件上传下载与历史分页，避免死连接长时间阻塞。
+    private static func makeHTTPSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 8
-        configuration.timeoutIntervalForResource = 15
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
         configuration.waitsForConnectivity = false
         configuration.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: configuration)
     }
 
-    private var session: URLSession = T3CodeBackend.makeURLSession()
+    /// 长连接 WebSocket 会话：绝不设 15s 的 timeoutIntervalForResource，防止 5G / 隧道长连被系统定时强杀。
+    private static func makeWebSocketSession() -> URLSession {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 60 * 60 * 24 * 7
+        configuration.waitsForConnectivity = false
+        configuration.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: configuration)
+    }
+
+    private var session: URLSession = T3CodeBackend.makeHTTPSession()
+    private var wsSession: URLSession = T3CodeBackend.makeWebSocketSession()
     private var isInBackground = false
     private var backgroundedAt: Date?
+    private var isNetworkSatisfied = true
+    private var isOnCellularOnly = false
 
     private var client: T3Client?
     private var activeBaseURL: URL?
@@ -133,6 +147,7 @@ actor T3CodeBackend {
     private var threadStreams: [String: ThreadStream] = [:]
     private var approvalContexts: [String: T3Mapping.ApprovalContext] = [:]
     private var shellConsumers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var usageAccountsConsumers: [UUID: AsyncStream<[ProviderAccount]>.Continuation] = [:]
     private var routeFailures: [String: String] = [:]
     private var lastConnectError: String?
     private var linkPhase: CodeLinkPhase = .offline
@@ -176,6 +191,39 @@ actor T3CodeBackend {
         }
     }
 
+    /// 实时订阅 T3 服务端推送的 CLI 额度窗口变化（供 T3UsageStore 自动同步最新额度）。
+    nonisolated func observeUsageAccounts() -> AsyncStream<[ProviderAccount]> {
+        let (stream, continuation) = AsyncStream<[ProviderAccount]>.makeStream()
+        let token = UUID()
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeUsageAccountsObserver(token: token) }
+        }
+        Task { await self.addUsageAccountsObserver(token: token, continuation: continuation) }
+        return stream
+    }
+
+    private func addUsageAccountsObserver(token: UUID, continuation: AsyncStream<[ProviderAccount]>.Continuation) {
+        usageAccountsConsumers[token] = continuation
+        if config != nil {
+            let accounts = T3Mapping.usageLimitAccounts(config: config)
+            if !accounts.isEmpty {
+                continuation.yield(accounts)
+            }
+        }
+    }
+
+    private func removeUsageAccountsObserver(token: UUID) {
+        usageAccountsConsumers.removeValue(forKey: token)
+    }
+
+    private func notifyUsageAccountsObservers() {
+        guard !usageAccountsConsumers.isEmpty else { return }
+        let accounts = T3Mapping.usageLimitAccounts(config: config)
+        for continuation in usageAccountsConsumers.values {
+            continuation.yield(accounts)
+        }
+    }
+
     /// 退入后台时暂停重连退避并取消在途冷连接，避免挂起期间把退避拖到 30 秒或遗留半死连接任务。
     func handleDidEnterBackground() {
         isInBackground = true
@@ -185,13 +233,15 @@ actor T3CodeBackend {
         connecting = nil
     }
 
-    /// 后台长挂起或切网后重建 URLSession，彻底丢弃 iOS 连接池里已失效的半开 TCP 套接字。
+    /// 后台长挂起、切网或重连失败后重建双 URLSession，彻底丢弃 iOS 连接池里已失效的半开 TCP/QUIC 套接字。
     private func recycleURLSession() {
         session.invalidateAndCancel()
-        session = Self.makeURLSession()
+        session = Self.makeHTTPSession()
+        wsSession.invalidateAndCancel()
+        wsSession = Self.makeWebSocketSession()
     }
 
-    /// 前台唤醒时极速探活；若底层已断则刷新 URLSession 连接池并立刻发起重连（零退避）。
+    /// 前台唤醒时探活；若底层已断则刷新 URLSession 连接池并立刻发起重连（零退避）。
     func verifyConnectionOnForeground() async {
         isInBackground = false
         let awayDuration = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -201,22 +251,31 @@ actor T3CodeBackend {
         if awayDuration >= 5, let staleConnecting = connecting {
             staleConnecting.cancel()
             connecting = nil
+            recycleURLSession()
         }
 
         if let current = client {
-            // 短暂切后台（<15s）宽限 0.55s，长后台唤醒后仅宽限 0.35s：活链路通常 15~150ms 即回 Pong，死链立即失败。
-            let probeTimeout: TimeInterval = awayDuration >= 15 ? 0.35 : 0.55
+            // 5G/隧道 RTT 常在 300~900ms，给足宽限窗口避免误杀健康长连接。
+            let probeTimeout: TimeInterval = isOnCellularOnly ? 1.5 : (awayDuration >= 15 ? 0.9 : 1.2)
             let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
             if !alive {
                 recycleURLSession()
                 await handleUnexpectedDrop(for: current)
             }
-        } else if T3Settings.isConfigured, reconnectTask != nil || !linkPhase.isConnected {
-            if awayDuration >= 5 {
-                recycleURLSession()
+        } else if T3Settings.isConfigured {
+            guard isNetworkSatisfied else {
+                cancelReconnectLoop()
+                setPhase(.offline)
+                return
             }
+            // 冷启动或前序调用刚刚发起建连时直接复用在途任务，绝不 recycleURLSession 误杀。
+            if let inFlight = connecting {
+                _ = try? await inFlight.value
+                return
+            }
+            recycleURLSession()
             cancelReconnectLoop()
-            startReconnectLoop()
+            _ = try? await ensureConnected(attempt: 1)
         }
     }
 
@@ -286,39 +345,59 @@ actor T3CodeBackend {
         guard !isMonitoringPath else { return }
         isMonitoringPath = true
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            let signature = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(path.usesInterfaceType(.wiredEthernet))"
             let satisfied = path.status == .satisfied
-            Task { await self?.handleNetworkPathChange(signature: signature, satisfied: satisfied) }
+            let hasWifi = path.usesInterfaceType(.wifi)
+            let hasCellular = path.usesInterfaceType(.cellular)
+            let hasWired = path.usesInterfaceType(.wiredEthernet)
+            let cellularOnly = satisfied && hasCellular && !hasWifi && !hasWired
+            let signature = "\(path.status)|\(hasWifi)|\(hasCellular)|\(hasWired)"
+            Task {
+                await self?.handleNetworkPathChange(
+                    signature: signature,
+                    satisfied: satisfied,
+                    cellularOnly: cellularOnly
+                )
+            }
         }
         pathMonitor.start(queue: pathQueue)
     }
 
-    private func handleNetworkPathChange(signature: String, satisfied: Bool) async {
+    private func handleNetworkPathChange(signature: String, satisfied: Bool, cellularOnly: Bool) async {
+        isNetworkSatisfied = satisfied
+        isOnCellularOnly = cellularOnly
         let previous = lastPathSignature
         lastPathSignature = signature
         guard previous != nil, previous != signature else { return }
         guard T3Settings.isConfigured else { return }
         if !satisfied {
+            // 无网络时立刻停止无效重连并切到离线态，待网络恢复再自动拉起。
+            cancelReconnectLoop()
+            connecting?.cancel()
+            connecting = nil
             if client != nil {
                 await handleUnexpectedDrop()
             }
+            setPhase(.offline)
             return
         }
         if let current = client {
-            let alive = await current.probeConnection(timeoutSeconds: 0.5)
+            let probeTimeout: TimeInterval = cellularOnly ? 1.2 : 0.8
+            let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
             if !alive {
                 recycleURLSession()
                 await handleUnexpectedDrop(for: current)
             }
-        } else if !isInBackground, reconnectTask != nil || linkPhase != .offline {
-            // 网络恢复或切网时丢弃旧连接池并跳过退避等待，立刻重连。
+        } else if !isInBackground {
+            // 网络恢复或 Wi-Fi/5G 切换：取消绑定旧网卡的在途建连，清空连接池并零退避立刻重连。
+            connecting?.cancel()
+            connecting = nil
             recycleURLSession()
             cancelReconnectLoop()
             startReconnectLoop()
         }
     }
 
-    /// socket 或常驻订阅意外断开：清理残余订阅、立刻把状态推到「重连中」并自动重连。
+    /// socket 或常驻订阅意外断开：清理残余订阅、立刻把状态推到「重连中」（或离线）并自动重连。
     private func handleUnexpectedDrop(for droppedClient: T3Client? = nil) async {
         if let droppedClient, let current = client, current !== droppedClient { return }
         guard client != nil || linkPhase.isConnected else { return }
@@ -343,7 +422,10 @@ actor T3CodeBackend {
         approvalContexts.removeAll()
         await current?.disconnect()
         notifyShellObservers()
-        if !isInBackground {
+        if !isNetworkSatisfied {
+            cancelReconnectLoop()
+            setPhase(.offline)
+        } else if !isInBackground {
             startReconnectLoop()
         }
     }
@@ -374,20 +456,29 @@ actor T3CodeBackend {
 
     private func startReconnectLoop() {
         guard !isInBackground, reconnectTask == nil else { return }
+        guard isNetworkSatisfied else {
+            setPhase(.offline)
+            return
+        }
         reconnectTask = Task { [weak self] in
             await self?.runReconnectLoop()
         }
     }
 
     private func runReconnectLoop() async {
-        // 前台唤醒或 T3 短暂抽风时持续自动重试，直到连上或退后台，绝不卡死在无反应的死状态。
-        let delays: [Double] = [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0]
+        // 前台唤醒或网络抖动时持续自动重试，直到连上、断网暂停或退后台，绝不卡死在半开套接字里。
+        let delays: [Double] = [0.6, 1.2, 2.0, 3.0, 5.0, 8.0, 10.0]
         var attempt = 0
         while !Task.isCancelled, !isInBackground {
+            guard isNetworkSatisfied else {
+                setPhase(.offline)
+                reconnectTask = nil
+                return
+            }
             attempt += 1
             setPhase(.reconnecting(attempt: attempt))
             do {
-                try await ensureConnected()
+                try await ensureConnected(attempt: attempt)
                 lastConnectError = nil
                 setPhase(.connected)
                 notifyShellObservers()
@@ -401,10 +492,8 @@ actor T3CodeBackend {
                     reconnectTask = nil
                     return
                 }
-                if attempt == 1 || attempt % 3 == 0 {
-                    // 定期刷新 URLSession 连接池，防止半开套接字一直拖慢后续重试。
-                    recycleURLSession()
-                }
+                // 每次失败都重建 URLSession 连接池，彻底根治 5G 下复用死 TCP/QUIC 套接字导致反复空转的问题。
+                recycleURLSession()
             }
             let delay = delays[min(attempt - 1, delays.count - 1)]
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -423,21 +512,25 @@ actor T3CodeBackend {
         await teardown()
     }
 
-    private func ensureConnected() async throws {
+    private func ensureConnected(attempt: Int = 1) async throws {
         startPathMonitorIfNeeded()
         if client != nil { return }
         if let connecting { return try await connecting.value }
-        let task = Task { try await self.connectNow() }
+        let task = Task { try await self.connectNow(attempt: attempt) }
         connecting = task
         defer { connecting = nil }
         try await task.value
     }
 
-    private func connectNow() async throws {
-        let candidates = T3Settings.candidateURLs
-        guard !candidates.isEmpty else {
+    private func connectNow(attempt: Int = 1) async throws {
+        let allCandidates = T3Settings.candidateURLs
+        guard !allCandidates.isEmpty else {
             setPhase(.offline)
             throw T3CodeError.notConfigured
+        }
+        guard isNetworkSatisfied else {
+            setPhase(.offline)
+            throw T3CodeError.disconnected
         }
         let token: String
         do {
@@ -447,22 +540,39 @@ actor T3CodeBackend {
             throw T3CodeError.missingToken
         }
 
+        // 纯蜂窝网络下优先直连非局域网（隧道）线路，避免局域网/mDNS 无谓占用连接或触发权限弹窗。
+        let candidates: [String]
+        if isOnCellularOnly {
+            let remoteOnly = allCandidates.filter { !T3Route(url: $0, origin: .discovered).isLAN }
+            candidates = remoteOnly.isEmpty ? allCandidates : remoteOnly
+        } else {
+            candidates = allCandidates
+        }
+
         if !linkPhase.isBusy { setPhase(.connecting) }
         var lastError: Error = T3CodeError.timeout
-        // 非结构化并发竞速：任意一条线路拿到票据立刻胜出，绝不被死掉的 .local / 局域网 DNS 任务拖住。
-        let raced = await raceWebSocketTickets(candidates, token: token)
+        let ticketTimeout: Double = attempt <= 1 ? 5.0 : 8.0
+        let shellTimeout: Double = attempt <= 1 ? 10.0 : 14.0
+        // 非结构化并发竞速：快线路仍会在 50~300ms 立刻胜出，同时给 5G / 隧道冷建连留足上限。
+        let raced = await raceWebSocketTickets(candidates, token: token, timeout: ticketTimeout)
         for (candidate, failure) in raced.failures {
             routeFailures[candidate] = mapped(failure).localizedDescription
             lastError = mapped(failure)
         }
-        // 竞速阶段所有线路都拿不到票据时，立刻快速失败交由外层短退避复试；
-        // 绝不再逐条串行 12s 超时重跑死线路（否则 3 条线路会卡满 36 秒）。
-        let viableCandidates = raced.ordered.filter { raced.tickets[$0] != nil }
+        // 若竞速胜出者存在，先用预取票据连它；若其 WebSocket 升级失败，再顺次尝试其余未报死错误（非失败）的候选线路。
+        let viableCandidates: [String]
+        if !raced.tickets.isEmpty {
+            let winnerFirst = raced.ordered.filter { raced.tickets[$0] != nil }
+            let fallbacks = raced.ordered.filter { raced.tickets[$0] == nil && raced.failures[$0] == nil }
+            viableCandidates = winnerFirst + fallbacks
+        } else {
+            viableCandidates = []
+        }
         for candidate in viableCandidates {
             guard let url = URL(string: candidate) else { continue }
             let newClient = T3Client(
                 credentials: T3Credentials(baseURL: url, accessToken: token),
-                session: session
+                session: wsSession
             )
             do {
                 let preFetchedTicket = raced.tickets[candidate]
@@ -477,10 +587,10 @@ actor T3CodeBackend {
                 routeFailures[candidate] = nil
                 lastConnectError = nil
                 T3Settings.lastGoodURL = candidate
-                try await waitForShell(timeout: 6)
-                // shell（项目与会话列表）一到即可就绪；config 最多宽限 250ms，避免因服务端慢算额度把连接卡死 5 秒。
+                try await waitForShell(timeout: shellTimeout)
+                // shell（项目与会话列表）一到即可就绪；config 最多宽限 300ms，避免因服务端慢算额度卡住建连。
                 if config == nil {
-                    try? await waitForConfig(timeout: 0.25)
+                    try? await waitForConfig(timeout: 0.3)
                 }
                 persistRoutes()
                 cancelReconnectLoop()
@@ -514,11 +624,13 @@ actor T3CodeBackend {
         lastConnectError = mappedFailure.localizedDescription
         // 冷启动或首次建连遇到可重试错误（如 T3 抽风/超时/网络刚恢复）时，自动接力后台重连循环，
         // 避免页面停死在无反应状态，等 T3 恢复后自动秒连。
-        if isRetryableError(mappedFailure), !isInBackground {
+        if isRetryableError(mappedFailure), !isInBackground, isNetworkSatisfied {
             if reconnectTask == nil {
                 setPhase(.reconnecting(attempt: 1))
                 startReconnectLoop()
             }
+        } else if !isNetworkSatisfied {
+            setPhase(.offline)
         } else {
             setPhase(.failed(mappedFailure.localizedDescription))
         }
@@ -556,11 +668,12 @@ actor T3CodeBackend {
         return connectionSnapshot()
     }
 
-    /// 上次连通的线路排最前，使用非结构化 URLSessionDataTask 并发竞速并设 3.0s 硬上限：
+    /// 上次连通的线路排最前，使用非结构化 URLSessionDataTask 并发竞速并设自适应硬上限：
     /// 任意线路拿到票据立即胜出返回，彻底杜绝 .local mDNS 或死局域网 IP 拖慢 withTaskGroup。
     private func raceWebSocketTickets(
         _ candidates: [String],
-        token: String
+        token: String,
+        timeout: Double = 5.0
     ) async -> (ordered: [String], tickets: [String: String], failures: [String: Error]) {
         var ordered = candidates
         if let last = T3Settings.lastGoodURL,
@@ -638,7 +751,7 @@ actor T3CodeBackend {
                 let deadlineWork = DispatchWorkItem {
                     state.finish(winner: nil, ticket: nil)
                 }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0, execute: deadlineWork)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: deadlineWork)
 
                 for candidate in ordered {
                     guard let baseURL = URL(string: candidate) else {
@@ -648,15 +761,12 @@ actor T3CodeBackend {
                     var request = URLRequest(url: baseURL.appendingPathComponent("api/auth/websocket-ticket/rpc"))
                     request.httpMethod = "POST"
                     request.cachePolicy = .reloadIgnoringLocalCacheData
-                    request.timeoutInterval = 2.8
+                    request.timeoutInterval = max(2.8, timeout - 0.2)
                     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
                     let task = sharedSession.dataTask(with: request) { data, response, error in
                         if let error {
-                            let nsErr = error as NSError
-                            if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCancelled {
-                                return
-                            }
+                            // 若竞速已结束，recordFailure 会直接忽略；若外部使 session 失效，则立刻收口而非死等超时。
                             state.recordFailure(candidate: candidate, error: error)
                             return
                         }
@@ -955,6 +1065,7 @@ actor T3CodeBackend {
             resumeConfigWaiters()
             persistRoutes()
             notifyShellObservers()
+            notifyUsageAccountsObservers()
             return
         }
         guard let payload = value.field("payload") else { return }
@@ -979,6 +1090,7 @@ actor T3CodeBackend {
         current["providers"] = .array(existing)
         config = .object(current)
         notifyShellObservers()
+        notifyUsageAccountsObservers()
     }
 
     private func mergedConfig(base: CodeJSONValue?, incoming: CodeJSONValue) -> CodeJSONValue {
@@ -996,7 +1108,7 @@ actor T3CodeBackend {
                     continue
                 }
                 var provider = existing[index].objectValue ?? [:]
-                for (key, value) in update.objectValue ?? [:] where provider[key] == nil || key == "status" {
+                for (key, value) in update.objectValue ?? [:] {
                     provider[key] = value
                 }
                 existing[index] = .object(provider)
@@ -1587,10 +1699,27 @@ actor T3CodeBackend {
         return try await call("server.getUsageSummary", payload: payload)
     }
 
-    /// 读取 T3 服务端配置里自带的各 CLI 额度窗口（`providers[].usageLimits`）。
-    func fetchProviderUsageAccounts() async -> [ProviderAccount] {
-        if config == nil {
+    /// 读取 T3 服务端配置里自带的各 CLI 额度窗口（`providers[].usageLimits`）；
+    /// `forceRefresh == true` 时主动向 T3 触发 `server.refreshProviders({ limitsOnly: true, fresh: true })` 并同步最新 config。
+    func fetchProviderUsageAccounts(forceRefresh: Bool = false) async -> [ProviderAccount] {
+        if config == nil || forceRefresh {
             try? await ensureConnected()
+        }
+        if forceRefresh, client != nil {
+            _ = try? await call(
+                "server.refreshProviders",
+                payload: .object(["limitsOnly": .bool(true), "fresh": .bool(true)])
+            )
+            if let fresh = try? await call("server.getConfig", payload: .object([:])) {
+                let nextConfig = fresh.field("config") ?? fresh
+                if config == nil {
+                    config = nextConfig
+                } else {
+                    config = mergedConfig(base: config, incoming: nextConfig)
+                }
+                notifyShellObservers()
+                notifyUsageAccountsObservers()
+            }
         }
         return T3Mapping.usageLimitAccounts(config: config)
     }
@@ -2277,13 +2406,14 @@ actor T3CodeBackend {
         let projectId = try await resolveProject(cwd: cwd)
         let selection = modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = trimmedTitle.isEmpty ? "新会话" : trimmedTitle
         let result = try await call(
             "orchestration.launchThread",
             payload: .object([
                 "commandId": .string(UUID().uuidString),
                 "creationSource": .string("mobile"),
                 "projectId": .string(projectId),
-                "title": .string(trimmedTitle),
+                "title": .string(resolvedTitle),
                 "generateTitle": .bool(trimmedTitle.isEmpty),
                 "modelSelection": selection.json,
                 "runtimeMode": .string(defaultRuntimeMode(provider: selection.instanceId)),
@@ -2605,14 +2735,14 @@ actor T3CodeBackend {
         title: String? = nil
     ) async throws {
         try await ensureConnected()
-        if let title, !title.isEmpty {
+        if let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty {
             _ = try await call(
                 "orchestration.dispatchCommand",
                 payload: .object([
                     "commandId": .string(UUID().uuidString),
                     "type": .string("thread.metadata.update"),
                     "threadId": .string(sessionId),
-                    "title": .string(title),
+                    "title": .string(rawTitle),
                 ])
             )
         }

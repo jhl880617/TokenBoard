@@ -405,7 +405,7 @@ actor T3Client {
 
     private func pingLoop() async {
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled else { return }
             guard let socket else { return }
             if unansweredPings >= 2 {

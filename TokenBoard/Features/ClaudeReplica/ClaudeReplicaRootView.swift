@@ -447,7 +447,7 @@ struct ClaudeReplicaRootView: View {
                     pushPage { store.mode = .codeSession(sid) }
                 },
                 onOpenConnectors: { showSettings(.connectors) },
-                showsLANNotice: (connectionStage == .lanOnly || (connectionStage == .t3Only && !T3Settings.hasRemoteRoute)) && !dismissedLANNotice,
+                showsLANNotice: T3Settings.isConfigured && !T3Settings.hasRemoteRoute && !dismissedLANNotice,
                 onDismissLANNotice: { dismissedLANNotice = true }
             )
         case .codeSession(let sid):

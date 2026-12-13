@@ -635,6 +635,13 @@ final class CodeStore {
         }
     }
 
+    /// 仅返回当前宿主中已就绪 CLI 的收藏模型，过滤已移除或未启用的提供方。
+    var activeFavoriteModels: [CodeFavoriteModel] {
+        guard let engines = hostStatus?.engines, !engines.isEmpty else { return favoriteModels }
+        let readyIDs = Set(engines.filter(\.ready).map(\.engine))
+        return favoriteModels.filter { readyIDs.contains($0.engine) }
+    }
+
     private func resolvedFavoriteKey(engine: String?, modelID: String?) -> String? {
         guard let raw = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         let resolvedEngine = engine ?? activeSession?.engine ?? ""

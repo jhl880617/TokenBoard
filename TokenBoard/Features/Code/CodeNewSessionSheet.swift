@@ -35,9 +35,9 @@ struct CodeNewSessionSheet: View {
         return filtered.isEmpty ? ready : filtered
     }
 
-    /// 展示所有已从 T3 同步的收藏模型，一键同时选定 CLI 与模型。
+    /// 仅展示当前已就绪 CLI 的 T3 收藏模型，一键同时选定 CLI 与模型。
     private var quickFavorites: [CodeFavoriteModel] {
-        store.favoriteModels
+        store.activeFavoriteModels
     }
 
     /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
@@ -417,7 +417,7 @@ struct CodeModelSelectionSheet: View {
     }
 
     private var visibleFavorites: [CodeFavoriteModel] {
-        store.favoriteModels
+        store.activeFavoriteModels
     }
 
     private var filteredModels: [CodeModelOption] {
