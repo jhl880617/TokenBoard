@@ -797,12 +797,11 @@ struct ClaudeReplicaRootView: View {
                 )
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
-                    .modifier(ClaudePaneClip(
-                        active: progress > 0.001,
+                    .modifier(ClaudePaneCornerMask(
+                        progress: progress,
                         topInset: geo.safeAreaInsets.top,
                         bottomInset: geo.safeAreaInsets.bottom
                     ))
-                    .shadow(color: .black.opacity(0.05 * progress), radius: progress > 0.001 ? 10 : 0, x: -4)
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
                             dockQuickMenuOverlay(for: menuTab, viewportWidth: viewportWidth)
@@ -903,6 +902,7 @@ struct ClaudeReplicaRootView: View {
                         width: viewportWidth,
                         sidebarProgress: progress,
                         isFront: front,
+                        isPushing: isPushing,
                         parallax: false,
                         movesWithReturn: true,
                         topInset: insets.top,
@@ -1019,6 +1019,7 @@ private struct ClaudeReturnTransform: ViewModifier {
     let width: CGFloat
     let sidebarProgress: CGFloat
     let isFront: Bool
+    var isPushing: Bool = false
     let parallax: Bool
     let movesWithReturn: Bool
     var topInset: CGFloat = 0
@@ -1033,25 +1034,80 @@ private struct ClaudeReturnTransform: ViewModifier {
             }
         }
         if movesWithReturn {
-            let shadowStrength = isFront && motion.offset > 0.5 ? min(1, motion.offset / 22) : 0
             shadedContent
-                .overlay(alignment: .leading) {
-                    if shadowStrength > 0.001 {
-                        LinearGradient(
-                            colors: [.clear, .black.opacity(0.14 * shadowStrength)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                        .frame(width: 14)
-                        .offset(x: -14)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                    }
-                }
+                .modifier(ClaudeReturnCornerMask(
+                    offset: isFront ? motion.offset : 0,
+                    sidebarProgress: isFront ? sidebarProgress : 0,
+                    forceActive: isFront && isPushing,
+                    topInset: topInset,
+                    bottomInset: bottomInset
+                ))
                 .offset(x: isFront ? motion.offset : 0)
         } else {
             shadedContent.offset(x: !isFront && parallax ? -width * 0.20 * (1 - motion.progress(in: width)) : 0)
         }
+    }
+}
+
+/// 逐帧插值驱动主面板圆角与阴影，避免点按开合侧边栏时圆角在滑动中途 0↔56 变形。
+private struct ClaudePaneCornerMask: AnimatableModifier {
+    var progress: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let active = progress > 0.001
+        content
+            .mask {
+                RoundedRectangle(
+                    cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
+                    style: .continuous
+                )
+                .padding(.top, -topInset)
+                .padding(.bottom, -bottomInset)
+            }
+            .shadow(color: .black.opacity(0.05 * progress), radius: active ? 10 : 0, x: -4)
+    }
+}
+
+/// 逐帧插值驱动前景页返回/推入时的圆角与阴影，确保取消回弹、点返回键与 Push 转场全程保持连续圆角。
+private struct ClaudeReturnCornerMask: AnimatableModifier {
+    var offset: CGFloat
+    var sidebarProgress: CGFloat
+    let forceActive: Bool
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(offset, sidebarProgress) }
+        set {
+            offset = newValue.first
+            sidebarProgress = newValue.second
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let active = forceActive || offset > 0.5 || sidebarProgress > 0.001
+        let shadowStrength = forceActive ? 1 : (offset > 0.5 ? min(1, offset / 22) : 0)
+        content
+            .mask {
+                RoundedRectangle(
+                    cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
+                    style: .continuous
+                )
+                .padding(.top, -topInset)
+                .padding(.bottom, -bottomInset)
+            }
+            .shadow(
+                color: .black.opacity(active ? max(0.05 * sidebarProgress, 0.22 * shadowStrength) : 0),
+                radius: active ? 10 : 0,
+                x: -4
+            )
     }
 }
 
@@ -1322,22 +1378,4 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
     }
 }
 
-/// 仅在侧边栏拖出/打开时才对主面板施加向顶底安全区外延的圆角裁切；关闭时零裁切，确保顶部状态栏与底部 Dock 贴边显示。
-private struct ClaudePaneClip: ViewModifier {
-    let active: Bool
-    let topInset: CGFloat
-    let bottomInset: CGFloat
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if active {
-            content.mask {
-                RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
-                    .padding(.top, -topInset)
-                    .padding(.bottom, -bottomInset)
-            }
-        } else {
-            content
-        }
-    }
-}

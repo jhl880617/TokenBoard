@@ -269,11 +269,12 @@ struct CodeInlineDiffBlock: View {
             ClaudeDivider()
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(visibleLines.enumerated()), id: \.offset) { _, line in
                         Text(line.isEmpty ? " " : line)
                             .font(BoardFont.mono(11.5))
                             .foregroundStyle(lineColor(for: line))
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
