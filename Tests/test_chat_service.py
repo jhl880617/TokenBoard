@@ -943,5 +943,160 @@ class PiBackendTests(unittest.TestCase):
             self.assertIn("Documents", err_buf.getvalue())
 
 
+class ChatAttachmentsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "chat_sessions.sqlite3"
+        self.store = chat_service.ChatStore(self.db_path)
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_validate_attachments_rules_and_lightweight_persistence(self):
+        import base64
+
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        thumb_b64 = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
+        normalized, persisted = chat_service.validate_attachments([
+            {
+                "id": "img-1",
+                "kind": "image",
+                "name": "photo.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 12,
+                "dataBase64": png_b64,
+                "thumbnailBase64": thumb_b64,
+            },
+            {
+                "id": "doc-1",
+                "kind": "file",
+                "name": "notes.md",
+                "mimeType": "text/markdown",
+                "sizeBytes": 11,
+                "textContent": "hello world",
+            },
+        ])
+        self.assertEqual(len(normalized), 2)
+        self.assertEqual(normalized[0]["dataBase64"], png_b64)
+        self.assertEqual(normalized[1]["textContent"], "hello world")
+        self.assertNotIn("dataBase64", persisted[0])
+        self.assertEqual(persisted[0]["thumbnailBase64"], thumb_b64)
+        self.assertNotIn("textContent", persisted[1])
+
+        with self.assertRaises(ValueError):
+            chat_service.validate_attachments([{"kind": "image", "name": f"f{i}.jpg", "mimeType": "image/jpeg", "sizeBytes": 1} for i in range(6)])
+        with self.assertRaises(ValueError):
+            chat_service.validate_attachments([{"kind": "video", "name": "a.mp4", "mimeType": "video/mp4", "sizeBytes": 1}])
+        with self.assertRaises(ValueError):
+            chat_service.validate_attachments([{"kind": "image", "name": "bad.jpg", "mimeType": "image/jpeg", "sizeBytes": 1, "dataBase64": "!!!not-base64!!!"}])
+
+    def test_http_multimodal_payload_and_empty_message_with_attachment(self):
+        import base64
+        from contextlib import nullcontext
+
+        img_b64 = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
+        captured = []
+
+        class MockOpener:
+            def open(self, request, timeout):
+                captured.append(json.loads(request.data))
+                return nullcontext(iter([
+                    'data: {"choices":[{"delta":{"content":"看到了图片和文件"}}]}\n'.encode("utf-8"),
+                    b"data: [DONE]\n",
+                ]))
+
+        attachments = [
+            {
+                "id": "img-1",
+                "kind": "image",
+                "name": "shot.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 4,
+                "dataBase64": img_b64,
+                "thumbnailBase64": img_b64,
+            },
+            {
+                "id": "txt-1",
+                "kind": "file",
+                "name": "readme.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 5,
+                "textContent": "abcde",
+            },
+        ]
+        with patch.dict(os.environ, {"TOKENBOARD_CHAT_BACKEND": "http"}):
+            with patch.object(chat_service.urllib.request, "build_opener", return_value=MockOpener()):
+                events = list(chat_service.stream_chat(self.store, message="", attachments=attachments))
+
+        self.assertEqual(events[0]["type"], "session")
+        self.assertEqual(events[0]["title"], "shot.jpg")
+        self.assertEqual(events[-1]["type"], "done")
+
+        user_msg = captured[0]["messages"][-1]
+        self.assertEqual(user_msg["role"], "user")
+        self.assertIsInstance(user_msg["content"], list)
+        self.assertEqual(user_msg["content"][0]["type"], "text")
+        self.assertIn("【附件：readme.txt】", user_msg["content"][0]["text"])
+        self.assertEqual(user_msg["content"][1]["type"], "image_url")
+        self.assertEqual(user_msg["content"][1]["image_url"]["url"], f"data:image/jpeg;base64,{img_b64}")
+
+        saved = self.store.get_session(events[0]["sessionId"])
+        saved_atts = saved["messages"][0]["details"]["attachments"]
+        self.assertEqual(len(saved_atts), 2)
+        self.assertNotIn("dataBase64", saved_atts[0])
+        self.assertNotIn("textContent", saved_atts[1])
+
+    def test_pi_attachment_temp_file_args_and_cleanup(self):
+        import base64
+
+        args_log = Path(self.tmp_dir.name) / "pi_att_args.json"
+        seen_exists_log = Path(self.tmp_dir.name) / "pi_att_exists.json"
+        fake_pi = Path(self.tmp_dir.name) / "fake-pi-att"
+        fake_pi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            f"open({str(args_log)!r}, 'w', encoding='utf-8').write(json.dumps(args, ensure_ascii=False))\n"
+            "at_paths = [a[1:] for a in args if a.startswith('@')]\n"
+            f"open({str(seen_exists_log)!r}, 'w', encoding='utf-8').write(json.dumps([os.path.isfile(p) for p in at_paths]))\n"
+            "print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': '收到附件'}}), flush=True)\n"
+            "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop'}}), flush=True)\n"
+            "print(json.dumps({'type': 'agent_end'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_pi.chmod(0o755)
+
+        img_b64 = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
+        attachments = [
+            {
+                "id": "img-1",
+                "kind": "image",
+                "name": "photo.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 4,
+                "dataBase64": img_b64,
+            },
+            {
+                "id": "code-1",
+                "kind": "file",
+                "name": "hello.py",
+                "mimeType": "text/x-python",
+                "sizeBytes": 12,
+                "textContent": "print('hi')",
+            },
+        ]
+        with patch.dict(os.environ, {"TOKENBOARD_CHAT_BACKEND": "pi", "TOKENBOARD_PI_BIN": str(fake_pi)}, clear=False):
+            events = list(chat_service.stream_chat(self.store, message="看看这两个", attachments=attachments))
+
+        self.assertEqual(events[-1]["type"], "done")
+        recorded = json.loads(args_log.read_text(encoding="utf-8"))
+        at_args = [a for a in recorded if a.startswith("@")]
+        self.assertEqual(len(at_args), 1)
+        self.assertEqual(json.loads(seen_exists_log.read_text(encoding="utf-8")), [True])
+        self.assertFalse(os.path.exists(at_args[0][1:]))
+        self.assertIn("【附件：hello.py】", recorded[-1])
+        self.assertIn("print('hi')", recorded[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,8 @@
+import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum ClaudeChatTypography {
     static let bodySize: CGFloat = 17
@@ -45,6 +48,17 @@ struct ClaudeChatView: View {
     @State private var outgoingInFlight = false
     @State private var isPreparingToSend = false
     @State private var greetingText = ClaudeChatView.nextGreeting()
+    @State private var pendingAttachments: [ClaudeChatAttachment] = []
+    @State private var isImportingPhotos = false
+    @State private var showsCamera = false
+    @State private var showsPhotoPicker = false
+    @State private var showsFileImporter = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var attachmentError: String?
+    @State private var showsCameraPermissionAlert = false
+    private static let attachmentLimit = 8 * 1024 * 1024
+    private static let attachmentCountLimit = 5
+    private static let inlineTextLimit = 64 * 1024
     private let toolbarHeight: CGFloat = 48
     private let toolbarTopPadding: CGFloat = -2
     private let toolbarBottomPadding: CGFloat = 8
@@ -114,8 +128,15 @@ struct ClaudeChatView: View {
         .onChange(of: store.welcomeVisit) { _, _ in
             greetingText = Self.nextGreeting(excluding: greetingText)
             cancelEditing()
+            pendingAttachments.removeAll()
         }
-        .onChange(of: store.isIncognito) { _, _ in cancelEditing() }
+        .onChange(of: store.isIncognito) { _, _ in
+            cancelEditing()
+            pendingAttachments.removeAll()
+        }
+        .onChange(of: store.activeSessionId) { _, _ in
+            pendingAttachments.removeAll()
+        }
         .onChange(of: store.failedEditID) { _, id in
             guard let id, let submittedEdit, submittedEdit.id == id else { return }
             self.submittedEdit = nil
@@ -160,6 +181,61 @@ struct ClaudeChatView: View {
                         }
                 }
             }
+        }
+        .sheet(isPresented: $showsCamera) {
+            ChatCameraPicker { image in
+                importPhoto(image)
+            }
+            .ignoresSafeArea()
+        }
+        .photosPicker(
+            isPresented: $showsPhotoPicker,
+            selection: $selectedPhotos,
+            maxSelectionCount: Self.attachmentCountLimit,
+            matching: .images
+        )
+        .onChange(of: selectedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotos = []
+            isImportingPhotos = true
+            Task {
+                defer { isImportingPhotos = false }
+                for item in items {
+                    guard pendingAttachments.count < Self.attachmentCountLimit else {
+                        attachmentError = "每条消息最多可附加 5 项。"
+                        break
+                    }
+                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                        importPhoto(image)
+                    } else {
+                        attachmentError = "无法读取所选照片。"
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): importFiles(urls)
+            case .failure(let error): attachmentError = error.localizedDescription
+            }
+        }
+        .alert("附件", isPresented: Binding(
+            get: { attachmentError != nil },
+            set: { if !$0 { attachmentError = nil } }
+        )) {
+            Button("好", role: .cancel) { attachmentError = nil }
+        } message: {
+            Text(attachmentError ?? "")
+        }
+        .alert("需要相机权限", isPresented: $showsCameraPermissionAlert) {
+            Button("前往设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请在系统设置中允许 TokenBoard 访问相机后再拍照上传。")
         }
     }
 
@@ -210,6 +286,7 @@ struct ClaudeChatView: View {
 
     private var footer: some View {
         @Bindable var store = store
+        let hasChatAttachments = editingMessage == nil && !pendingAttachments.isEmpty
         return VStack(spacing: 0) {
             if let errorBanner = store.errorBanner {
                 errorBannerView(errorBanner)
@@ -218,11 +295,17 @@ struct ClaudeChatView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
+            if hasChatAttachments {
+                chatAttachmentStrip
+            }
+
             ClaudeComposerView(
                 draft: editingMessage == nil ? $store.draft : $editDraft,
                 isStreaming: store.isStreaming,
-                allowsSending: store.canSubmit,
-                forceExpanded: debugForceExpanded,
+                allowsSending: store.canSubmit && !isImportingPhotos,
+                hasAttachments: hasChatAttachments,
+                additionalInputActions: editingMessage == nil ? AnyView(chatAttachmentActions) : nil,
+                forceExpanded: debugForceExpanded || hasChatAttachments,
                 modelLabel: store.modelDisplayName,
                 thinkingLabel: store.thinkingEffort.title,
                 contextTokens: store.latestContextTokens,
@@ -288,21 +371,249 @@ struct ClaudeChatView: View {
         let id = UUID().uuidString
         let text = (editingMessage == nil ? store.draft : editDraft)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !store.isStreaming, store.canSubmit else { return }
+        let attachments = editingMessage == nil ? pendingAttachments : []
+        guard (!text.isEmpty || !attachments.isEmpty), !store.isStreaming, store.canSubmit, !isImportingPhotos else { return }
         followsLatest = true
         isReadingWithGesture = false
-        if !reduceMotion && !source.isEmpty {
+        if !reduceMotion && !source.isEmpty && !text.isEmpty && attachments.isEmpty {
             outgoingTarget = nil
             outgoingInFlight = false
             outgoing = ClaudeOutgoingBubble(id: id, text: text, source: source)
         }
-        guard store.sendMessage(id: id, edit: editingMessage.map { ($0, text) }) else {
+        guard store.sendMessage(id: id, attachments: attachments, edit: editingMessage.map { ($0, text) }) else {
             finishOutgoingBubble(id)
             return
+        }
+        if editingMessage == nil {
+            pendingAttachments.removeAll()
         }
         submittedEdit = store.isIncognito ? nil : editingMessage.map { (id, $0, text) }
         cancelEditing()
         isComposerFocused = false
+    }
+
+    // MARK: - Attachments
+
+    @ViewBuilder
+    private var chatAttachmentActions: some View {
+        Button {
+            isComposerFocused = false
+            openCameraIfAuthorized()
+        } label: {
+            Label("拍照", image: "CodeMenuCamera")
+        }
+        .disabled(store.isStreaming || isImportingPhotos || !UIImagePickerController.isSourceTypeAvailable(.camera))
+
+        Button {
+            isComposerFocused = false
+            showsPhotoPicker = true
+        } label: {
+            Label("从相册选取", image: "CodeMenuPhoto")
+        }
+        .disabled(store.isStreaming || isImportingPhotos)
+
+        Button {
+            isComposerFocused = false
+            showsFileImporter = true
+        } label: {
+            Label("选择文件", image: "ClaudeIconFolder")
+        }
+        .disabled(store.isStreaming || isImportingPhotos)
+    }
+
+    private var chatAttachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingAttachments) { item in
+                    HStack(spacing: 6) {
+                        if item.isImage,
+                           let b64 = item.thumbnailBase64 ?? item.dataBase64,
+                           let data = Data(base64Encoded: b64),
+                           let uiImage = UIImage(data: data) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 22, height: 22)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        } else {
+                            (item.isImage ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13)
+                        }
+                        Text(item.name)
+                            .lineLimit(1)
+                            .frame(maxWidth: 150, alignment: .leading)
+                        Button {
+                            ClaudeHaptics.impact()
+                            pendingAttachments.removeAll { $0.id == item.id }
+                        } label: {
+                            ClaudeGlyph.close.sized(11)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除 \(item.name)")
+                    }
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .padding(.leading, item.isImage ? 4 : 9)
+                    .padding(.vertical, 3)
+                    .background(ClaudePalette.composerPlusFill, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 2)
+        .disabled(store.isStreaming)
+    }
+
+    private func openCameraIfAuthorized() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showsCamera = true
+        case .notDetermined:
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                await MainActor.run {
+                    if granted {
+                        showsCamera = true
+                    } else {
+                        showsCameraPermissionAlert = true
+                    }
+                }
+            }
+        case .denied, .restricted:
+            showsCameraPermissionAlert = true
+        @unknown default:
+            showsCameraPermissionAlert = true
+        }
+    }
+
+    private func importPhoto(_ image: UIImage) {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > 0 else { return }
+        let scale = min(1, 1600 / longest)
+        let size = CGSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let jpeg = resized.jpegData(compressionQuality: 0.78) else {
+            attachmentError = "无法处理所选图片。"
+            return
+        }
+        let thumb = makeThumbnailBase64(from: resized)
+        addAttachment(
+            data: jpeg,
+            name: "图片-\(UUID().uuidString.prefix(8)).jpg",
+            mimeType: "image/jpeg",
+            isImage: true,
+            thumbnailBase64: thumb,
+            textContent: nil
+        )
+    }
+
+    private func importFiles(_ urls: [URL]) {
+        for url in urls {
+            guard pendingAttachments.count < Self.attachmentCountLimit else {
+                attachmentError = "每条消息最多可附加 5 项。"
+                break
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .contentTypeKey])
+                guard info.isRegularFile == true, let count = info.fileSize else {
+                    attachmentError = "请选择普通文件。"
+                    continue
+                }
+                guard count <= Self.attachmentLimit else {
+                    attachmentError = "\(url.lastPathComponent) 超过 8 MB。"
+                    continue
+                }
+                let data = try Data(contentsOf: url)
+                let type = info.contentType ?? UTType(filenameExtension: url.pathExtension)
+                let isImage = type?.conforms(to: .image) == true
+                if isImage, let uiImage = UIImage(data: data) {
+                    importPhoto(uiImage)
+                    continue
+                }
+                let mimeType = type?.preferredMIMEType ?? "application/octet-stream"
+                let inlineText = extractInlineText(data: data, mimeType: mimeType, fileExtension: url.pathExtension)
+                addAttachment(
+                    data: data,
+                    name: url.lastPathComponent,
+                    mimeType: mimeType,
+                    isImage: false,
+                    thumbnailBase64: nil,
+                    textContent: inlineText
+                )
+            } catch {
+                attachmentError = "无法读取 \(url.lastPathComponent)。"
+            }
+        }
+    }
+
+    private func addAttachment(
+        data: Data,
+        name: String,
+        mimeType: String,
+        isImage: Bool,
+        thumbnailBase64: String?,
+        textContent: String?
+    ) {
+        guard pendingAttachments.count < Self.attachmentCountLimit else {
+            attachmentError = "每条消息最多可附加 5 项。"
+            return
+        }
+        let encoded = data.base64EncodedString()
+        let alreadyEncoded = pendingAttachments.reduce(0) { $0 + ($1.dataBase64?.utf8.count ?? 0) }
+        guard alreadyEncoded + encoded.utf8.count <= 4 * ((Self.attachmentLimit + 2) / 3) else {
+            attachmentError = "每条消息的附件总大小不能超过 8 MB。"
+            return
+        }
+        let item = ClaudeChatAttachment(
+            kind: isImage ? .image : .file,
+            name: name,
+            mimeType: mimeType,
+            sizeBytes: data.count,
+            dataBase64: encoded,
+            thumbnailBase64: thumbnailBase64,
+            textContent: textContent
+        )
+        pendingAttachments.append(item)
+    }
+
+    private func makeThumbnailBase64(from image: UIImage) -> String? {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > 0 else { return nil }
+        let scale = min(1, 240 / longest)
+        let size = CGSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let thumb = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return thumb.jpegData(compressionQuality: 0.65)?.base64EncodedString()
+    }
+
+    private func extractInlineText(data: Data, mimeType: String, fileExtension: String) -> String? {
+        let ext = fileExtension.lowercased()
+        let mime = mimeType.lowercased()
+        let textExts: Set<String> = [
+            "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "tsv",
+            "swift", "py", "js", "ts", "tsx", "jsx", "html", "css", "scss", "sql", "sh",
+            "zsh", "bash", "c", "h", "cpp", "hpp", "m", "mm", "go", "rs", "java", "kt",
+            "rb", "php", "ini", "conf", "env", "log", "plist", "gitignore"
+        ]
+        let isTextLike = mime.hasPrefix("text/")
+            || mime == "application/json"
+            || mime == "application/xml"
+            || mime == "application/javascript"
+            || textExts.contains(ext)
+        guard isTextLike, !data.isEmpty else { return nil }
+        let slice = data.prefix(Self.inlineTextLimit)
+        guard let text = String(data: slice, encoding: .utf8), !text.isEmpty else { return nil }
+        return data.count > Self.inlineTextLimit ? text + "\n…（文件较长，已截断前 64 KB）" : text
     }
 
     @ViewBuilder private var outgoingBubble: some View {
@@ -819,7 +1130,16 @@ struct ClaudeMessageRow: View {
     }
 
     @ViewBuilder private var userBubble: some View {
-        let bubble = ClaudeUserBubble(text: message.content)
+        let attachments = message.resolvedAttachments
+        let hasText = !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let bubble = VStack(alignment: .trailing, spacing: 6) {
+            if !attachments.isEmpty {
+                ClaudeMessageAttachmentsView(attachments: attachments)
+            }
+            if hasText {
+                ClaudeUserBubble(text: message.content)
+            }
+        }
         if isPreview {
             bubble
         } else if let outgoingFrame {
@@ -835,19 +1155,21 @@ struct ClaudeMessageRow: View {
             bubble
                 .contentShape(.contextMenuPreview, ClaudeUserBubble.shape)
                 .contextMenu {
-                    Button {
-                        UIPasteboard.general.string = message.content
-                        ClaudeHaptics.impact()
-                    } label: {
-                        Label("复制", image: "ClaudeIconCopy")
+                    if hasText {
+                        Button {
+                            UIPasteboard.general.string = message.content
+                            ClaudeHaptics.impact()
+                        } label: {
+                            Label("复制", image: "ClaudeIconCopy")
+                        }
+                        Button { onShare() } label: {
+                            Label("发送到", image: "ClaudeIconMessageForward")
+                        }
+                        Button { onSelectText() } label: {
+                            Label("选择文本", image: "ClaudeIconMessageSelection")
+                        }
                     }
-                    Button { onShare() } label: {
-                        Label("发送到", image: "ClaudeIconMessageForward")
-                    }
-                    Button { onSelectText() } label: {
-                        Label("选择文本", image: "ClaudeIconMessageSelection")
-                    }
-                    if let onEdit {
+                    if let onEdit, hasText {
                         Button { onEdit() } label: {
                             Label("编辑", image: "ClaudeIconRename")
                         }
@@ -1382,5 +1704,120 @@ private struct ClaudeIncognitoInfoSheet: View {
                 .lineSpacing(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ClaudeMessageAttachmentsView: View {
+    let attachments: [ClaudeChatAttachment]
+
+    var body: some View {
+        let images = attachments.filter(\.isImage)
+        let files = attachments.filter { !$0.isImage }
+        VStack(alignment: .trailing, spacing: 6) {
+            if !images.isEmpty {
+                let tileSize: CGFloat = images.count == 1 ? 140 : (images.count == 2 ? 104 : 84)
+                let columns = Array(repeating: GridItem(.fixed(tileSize), spacing: 6), count: min(images.count, 3))
+                LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
+                    ForEach(images) { item in
+                        imageCard(item, size: tileSize)
+                    }
+                }
+            }
+            ForEach(files) { item in
+                HStack(spacing: 8) {
+                    ClaudeGlyph.paperclip.sized(13)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.name)
+                            .font(BoardFont.sans(13, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                        Text(item.formattedSize)
+                            .font(BoardFont.sans(11))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func imageCard(_ item: ClaudeChatAttachment, size: CGFloat) -> some View {
+        if let b64 = item.thumbnailBase64 ?? item.dataBase64,
+           let data = Data(base64Encoded: b64),
+           let uiImage = UIImage(data: data) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                }
+        } else {
+            HStack(spacing: 6) {
+                ClaudeGlyph.photo.sized(13)
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                Text(item.name)
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+            }
+        }
+    }
+}
+
+private struct ChatCameraPicker: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let onCapture: (UIImage) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator { image in
+            if let image { onCapture(image) }
+            dismiss()
+        }
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let finish: (UIImage?) -> Void
+
+        init(finish: @escaping (UIImage?) -> Void) {
+            self.finish = finish
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            finish(info[.originalImage] as? UIImage)
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            finish(nil)
+        }
     }
 }

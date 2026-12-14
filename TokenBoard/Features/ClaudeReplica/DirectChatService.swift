@@ -1196,6 +1196,7 @@ enum DirectChatClient {
     static func streamCompletion(
         history: [(role: String, content: String)],
         userMessage: String,
+        attachments: [ClaudeChatAttachment] = [],
         systemPrompt: String?,
         thinking: String,
         webSearch: Bool,
@@ -1257,6 +1258,7 @@ enum DirectChatClient {
                             cfg: cfg,
                             history: history,
                             userMessage: userMessage,
+                            attachments: attachments,
                             systemPrompt: effectiveSystemPrompt.isEmpty ? nil : effectiveSystemPrompt,
                             thinking: thinking,
                             webSearch: webSearch,
@@ -1289,6 +1291,7 @@ enum DirectChatClient {
                             cfg: cfg,
                             history: history,
                             userMessage: userMessage,
+                            attachments: attachments,
                             systemPrompt: effectiveSystemPrompt.isEmpty ? nil : effectiveSystemPrompt,
                             thinking: thinking,
                             webSearch: webSearch,
@@ -1315,6 +1318,7 @@ enum DirectChatClient {
         cfg: DirectChatConfig,
         history: [(role: String, content: String)],
         userMessage: String,
+        attachments: [ClaudeChatAttachment] = [],
         systemPrompt: String?,
         thinking: String,
         webSearch: Bool,
@@ -1338,6 +1342,7 @@ enum DirectChatClient {
             cfg: cfg,
             history: history,
             userMessage: userMessage,
+            attachments: attachments,
             systemPrompt: systemPrompt,
             thinking: thinking,
             webSearch: webSearch,
@@ -1390,10 +1395,37 @@ enum DirectChatClient {
         }
     }
 
+    private static func composedUserText(
+        _ userMessage: String,
+        attachments: [ClaudeChatAttachment],
+        nativePDFSupported: Bool
+    ) -> String {
+        var sections: [String] = []
+        let trimmed = userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            sections.append(trimmed)
+        }
+        for attachment in attachments where !attachment.isImage {
+            if nativePDFSupported && attachment.isPDF && attachment.dataBase64 != nil {
+                continue
+            }
+            if let text = attachment.textContent, !text.isEmpty {
+                sections.append("【附件：\(attachment.name)】\n\(text)")
+            } else {
+                sections.append("【附件：\(attachment.name)（\(attachment.mimeType)，\(attachment.formattedSize)）】")
+            }
+        }
+        if sections.isEmpty && !attachments.isEmpty {
+            return "请结合附件内容回答。"
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
     private static func buildPayload(
         cfg: DirectChatConfig,
         history: [(role: String, content: String)],
         userMessage: String,
+        attachments: [ClaudeChatAttachment] = [],
         systemPrompt: String?,
         thinking: String,
         webSearch: Bool,
@@ -1411,7 +1443,31 @@ enum DirectChatClient {
                     guard !content.isEmpty else { return nil }
                     return ["role": entry.role == "assistant" ? "assistant" : "user", "content": content]
                 }
-                inputItems.append(["role": "user", "content": userMessage])
+                if attachments.isEmpty {
+                    inputItems.append(["role": "user", "content": userMessage])
+                } else {
+                    var parts: [[String: Any]] = []
+                    let textBody = composedUserText(userMessage, attachments: attachments, nativePDFSupported: true)
+                    if !textBody.isEmpty {
+                        parts.append(["type": "input_text", "text": textBody])
+                    }
+                    for att in attachments {
+                        guard let b64 = att.dataBase64, !b64.isEmpty else { continue }
+                        if att.isImage {
+                            parts.append([
+                                "type": "input_image",
+                                "image_url": "data:\(att.mimeType);base64,\(b64)",
+                            ])
+                        } else if att.isPDF {
+                            parts.append([
+                                "type": "input_file",
+                                "filename": att.name,
+                                "file_data": "data:application/pdf;base64,\(b64)",
+                            ])
+                        }
+                    }
+                    inputItems.append(["role": "user", "content": parts])
+                }
                 var body: [String: Any] = [
                     "model": modelID,
                     "input": inputItems,
@@ -1429,7 +1485,7 @@ enum DirectChatClient {
                 return body
             }
 
-            var messages: [[String: String]] = []
+            var messages: [[String: Any]] = []
             if let systemPrompt, !systemPrompt.isEmpty {
                 messages.append(["role": "system", "content": systemPrompt])
             }
@@ -1438,7 +1494,23 @@ enum DirectChatClient {
                 guard !content.isEmpty else { continue }
                 messages.append(["role": entry.role == "assistant" ? "assistant" : "user", "content": content])
             }
-            messages.append(["role": "user", "content": userMessage])
+            if attachments.isEmpty {
+                messages.append(["role": "user", "content": userMessage])
+            } else {
+                var parts: [[String: Any]] = []
+                let textBody = composedUserText(userMessage, attachments: attachments, nativePDFSupported: false)
+                if !textBody.isEmpty {
+                    parts.append(["type": "text", "text": textBody])
+                }
+                for att in attachments where att.isImage {
+                    guard let b64 = att.dataBase64, !b64.isEmpty else { continue }
+                    parts.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:\(att.mimeType);base64,\(b64)"],
+                    ])
+                }
+                messages.append(["role": "user", "content": parts])
+            }
 
             var body: [String: Any] = [
                 "model": modelID,
@@ -1458,8 +1530,42 @@ enum DirectChatClient {
             return body
 
         case .anthropic:
-            let merged = normalizedAlternatingHistory(history, userMessage: userMessage, assistantRole: "assistant")
-            let messages: [[String: Any]] = merged.map { ["role": $0.role, "content": $0.content] }
+            var messages: [[String: Any]]
+            if attachments.isEmpty {
+                let merged = normalizedAlternatingHistory(history, userMessage: userMessage, assistantRole: "assistant")
+                messages = merged.map { ["role": $0.role, "content": $0.content] }
+            } else {
+                let prior = normalizedAlternatingHistory(history, userMessage: nil, assistantRole: "assistant")
+                messages = prior.map { ["role": $0.role, "content": $0.content] }
+                var blocks: [[String: Any]] = []
+                let supportedImageMimes: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
+                for att in attachments {
+                    guard let b64 = att.dataBase64, !b64.isEmpty else { continue }
+                    if att.isImage {
+                        let mediaType = supportedImageMimes.contains(att.mimeType.lowercased()) ? att.mimeType.lowercased() : "image/jpeg"
+                        blocks.append([
+                            "type": "image",
+                            "source": ["type": "base64", "media_type": mediaType, "data": b64],
+                        ])
+                    } else if att.isPDF {
+                        blocks.append([
+                            "type": "document",
+                            "source": ["type": "base64", "media_type": "application/pdf", "data": b64],
+                        ])
+                    }
+                }
+                let textBody = composedUserText(userMessage, attachments: attachments, nativePDFSupported: true)
+                if !textBody.isEmpty {
+                    blocks.append(["type": "text", "text": textBody])
+                }
+                if let last = messages.last, (last["role"] as? String) == "user",
+                   let prevText = last["content"] as? String {
+                    blocks.insert(["type": "text", "text": prevText], at: 0)
+                    messages[messages.count - 1] = ["role": "user", "content": blocks]
+                } else {
+                    messages.append(["role": "user", "content": blocks])
+                }
+            }
 
             var body: [String: Any] = [
                 "model": modelID,
@@ -1487,9 +1593,40 @@ enum DirectChatClient {
             return body
 
         case .gemini:
-            let merged = normalizedAlternatingHistory(history, userMessage: userMessage, assistantRole: "model")
-            let contents: [[String: Any]] = merged.map {
-                ["role": $0.role, "parts": [["text": $0.content]]]
+            var contents: [[String: Any]]
+            if attachments.isEmpty {
+                let merged = normalizedAlternatingHistory(history, userMessage: userMessage, assistantRole: "model")
+                contents = merged.map {
+                    ["role": $0.role, "parts": [["text": $0.content]]]
+                }
+            } else {
+                let prior = normalizedAlternatingHistory(history, userMessage: nil, assistantRole: "model")
+                contents = prior.map {
+                    ["role": $0.role, "parts": [["text": $0.content]]]
+                }
+                var parts: [[String: Any]] = []
+                for att in attachments {
+                    guard let b64 = att.dataBase64, !b64.isEmpty else { continue }
+                    if att.isImage || att.isPDF {
+                        parts.append([
+                            "inline_data": [
+                                "mime_type": att.isPDF ? "application/pdf" : att.mimeType,
+                                "data": b64,
+                            ],
+                        ])
+                    }
+                }
+                let textBody = composedUserText(userMessage, attachments: attachments, nativePDFSupported: true)
+                if !textBody.isEmpty {
+                    parts.append(["text": textBody])
+                }
+                if let last = contents.last, (last["role"] as? String) == "user",
+                   var prevParts = last["parts"] as? [[String: Any]] {
+                    prevParts.append(contentsOf: parts)
+                    contents[contents.count - 1] = ["role": "user", "parts": prevParts]
+                } else {
+                    contents.append(["role": "user", "parts": parts])
+                }
             }
 
             var body: [String: Any] = ["contents": contents]
@@ -1520,11 +1657,14 @@ enum DirectChatClient {
 
     private static func normalizedAlternatingHistory(
         _ history: [(role: String, content: String)],
-        userMessage: String,
+        userMessage: String?,
         assistantRole: String
     ) -> [(role: String, content: String)] {
         var result: [(role: String, content: String)] = []
-        let allEntries = history + [(role: "user", content: userMessage)]
+        var allEntries = history
+        if let userMessage {
+            allEntries.append((role: "user", content: userMessage))
+        }
         for entry in allEntries {
             let content = entry.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !content.isEmpty else { continue }

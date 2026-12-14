@@ -1371,7 +1371,7 @@ def make_handler(source, secret, chat_store=None):
                 return self._send(404, b"{}")
             if not self._authorized():
                 return self._send(401, b"{}")
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=12 * 1024 * 1024)
             if body is None:
                 return
             qs = parse_qs(parts.query)
@@ -1451,10 +1451,17 @@ def make_handler(source, secret, chat_store=None):
             session_id = body.get("sessionId")
             if session_id is not None and not isinstance(session_id, str):
                 return self._send(400, b'{"error":"bad sessionId"}')
+            attachments = body.get("attachments")
+            if attachments is not None:
+                try:
+                    chat_service.validate_attachments(attachments)
+                except ValueError:
+                    return self._send(400, b'{"error":"bad attachments"}')
+            has_attachments = bool(attachments)
             message = body.get("message")
             if (
                 not isinstance(message, str)
-                or not message.strip()
+                or (not message.strip() and not has_attachments)
                 or len(message) > chat_service.MAX_MESSAGE_CHARS
             ):
                 return self._send(400, b'{"error":"bad message"}')
@@ -1511,6 +1518,7 @@ def make_handler(source, secret, chat_store=None):
                 **options,
                 session_id=session_id or None,
                 message=message,
+                attachments=attachments,
                 history=history,
                 incognito=incognito,
                 model=model,

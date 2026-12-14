@@ -316,6 +316,66 @@ struct ClaudeChatSource: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+struct ClaudeChatAttachment: Identifiable, Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case image
+        case file
+    }
+
+    let id: String
+    let kind: Kind
+    let name: String
+    let mimeType: String
+    let sizeBytes: Int
+    var dataBase64: String?
+    var thumbnailBase64: String?
+    var textContent: String?
+
+    init(
+        id: String = UUID().uuidString,
+        kind: Kind,
+        name: String,
+        mimeType: String,
+        sizeBytes: Int,
+        dataBase64: String? = nil,
+        thumbnailBase64: String? = nil,
+        textContent: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.dataBase64 = dataBase64
+        self.thumbnailBase64 = thumbnailBase64
+        self.textContent = textContent
+    }
+
+    var isImage: Bool { kind == .image }
+
+    var isPDF: Bool {
+        mimeType.lowercased() == "application/pdf" || name.lowercased().hasSuffix(".pdf")
+    }
+
+    /// 持久化到缓存或历史记录时的轻量副本：去掉大体积原图/原文数据，仅保留缩略图与元信息。
+    var persistedCopy: ClaudeChatAttachment {
+        ClaudeChatAttachment(
+            id: id,
+            kind: kind,
+            name: name,
+            mimeType: mimeType,
+            sizeBytes: sizeBytes,
+            dataBase64: nil,
+            thumbnailBase64: thumbnailBase64,
+            textContent: nil
+        )
+    }
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(max(0, sizeBytes)), countStyle: .file)
+    }
+}
+
 struct ClaudeChatDetails: Codable, Equatable, Sendable {
     var thinkingSeconds: Int?
     var summary: [String]?
@@ -323,6 +383,7 @@ struct ClaudeChatDetails: Codable, Equatable, Sendable {
     var searchQueries: [String]?
     var contextTokens: Int?
     var contextWindow: Int?
+    var attachments: [ClaudeChatAttachment]?
 }
 
 struct ClaudeActiveRun: Codable, Equatable, Sendable {
@@ -354,6 +415,7 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
     var isStreaming: Bool
     var errorMessage: String?
     var details: ClaudeChatDetails
+    var attachments: [ClaudeChatAttachment]?
 
     init(
         id: String = UUID().uuidString,
@@ -363,7 +425,8 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
         createdAt: Date = Date(),
         isStreaming: Bool = false,
         errorMessage: String? = nil,
-        details: ClaudeChatDetails = .init()
+        details: ClaudeChatDetails = .init(),
+        attachments: [ClaudeChatAttachment]? = nil
     ) {
         self.id = id
         self.role = role
@@ -373,6 +436,7 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.isStreaming = isStreaming
         self.errorMessage = errorMessage
         self.details = details
+        self.attachments = attachments
     }
 
     enum CodingKeys: String, CodingKey {
@@ -382,6 +446,7 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
         case content
         case thinking
         case details
+        case attachments
         case createdAt
         case created_at
     }
@@ -395,6 +460,8 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
         content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
         thinking = try container.decodeIfPresent(String.self, forKey: .thinking) ?? ""
         details = try container.decodeIfPresent(ClaudeChatDetails.self, forKey: .details) ?? .init()
+        let decodedAttachments = try container.decodeIfPresent([ClaudeChatAttachment].self, forKey: .attachments)
+        attachments = decodedAttachments ?? details.attachments
         if let d = try? container.decodeIfPresent(Date.self, forKey: .createdAt) {
             createdAt = d
         } else if let s = try? container.decodeIfPresent(String.self, forKey: .createdAt),
@@ -418,7 +485,12 @@ struct ClaudeChatMessage: Identifiable, Codable, Equatable, Sendable {
         try container.encode(content, forKey: .content)
         try container.encode(thinking, forKey: .thinking)
         try container.encode(details, forKey: .details)
+        try container.encodeIfPresent(attachments, forKey: .attachments)
         try container.encode(createdAt, forKey: .createdAt)
+    }
+
+    var resolvedAttachments: [ClaudeChatAttachment] {
+        attachments ?? details.attachments ?? []
     }
 
     var sourceLinks: [ClaudeChatSource] {

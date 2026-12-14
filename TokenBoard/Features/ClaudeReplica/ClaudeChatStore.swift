@@ -982,9 +982,13 @@ final class ClaudeChatStore {
     }
 
     @discardableResult
-    func sendMessage(id: String = UUID().uuidString, edit: (ClaudeChatMessage, String)? = nil) -> Bool {
+    func sendMessage(
+        id: String = UUID().uuidString,
+        attachments: [ClaudeChatAttachment] = [],
+        edit: (ClaudeChatMessage, String)? = nil
+    ) -> Bool {
         let trimmed = (edit?.1 ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStreaming, canSubmit else { return false }
+        guard (!trimmed.isEmpty || !attachments.isEmpty), !isStreaming, canSubmit else { return false }
         if let sid = activeSessionId, pendingFirstSessionIds.contains(sid) {
             loadActiveSession(sid)
             return false
@@ -999,7 +1003,7 @@ final class ClaudeChatStore {
             draft = ""
         }
         ClaudeHaptics.impact()
-        sendPrompt(trimmed, userID: id, editingMessageID: edit?.0.serverID)
+        sendPrompt(trimmed, attachments: edit == nil ? attachments : [], userID: id, editingMessageID: edit?.0.serverID)
         return true
     }
 
@@ -1074,6 +1078,7 @@ final class ClaudeChatStore {
 
     private func sendPrompt(
         _ prompt: String,
+        attachments: [ClaudeChatAttachment] = [],
         userID: String = UUID().uuidString,
         editingMessageID: String? = nil,
         retryMessageID: String? = nil,
@@ -1088,7 +1093,13 @@ final class ClaudeChatStore {
             : nil
         let directHistoryEntries = messages.suffix(20).map { (role: $0.role.rawValue, content: $0.content) }
 
-        let userMessage = ClaudeChatMessage(id: userID, role: .user, content: prompt)
+        let persistedAttachments = attachments.isEmpty ? nil : attachments.map(\.persistedCopy)
+        let userMessage = ClaudeChatMessage(
+            id: userID,
+            role: .user,
+            content: prompt,
+            attachments: persistedAttachments
+        )
         let assistantId = UUID().uuidString
         let assistantPlaceholder = ClaudeChatMessage(
             id: assistantId,
@@ -1106,12 +1117,13 @@ final class ClaudeChatStore {
         activeRunIncognito = isIncognito
         thinkingStartedAt = nil
 
+        let titleSeed = prompt.isEmpty ? (attachments.first?.name ?? "新对话") : prompt
         let targetSessionId = (isIncognito || restoringFirstSession != nil || isCrossChannelDirectToGateway) ? nil : activeSessionId
         let firstSessionId = !isIncognito && targetSessionId == nil
             ? (restoringFirstSession ?? (isDirectMode ? "direct-" : "") + UUID().uuidString.lowercased())
             : nil
         if let firstSessionId {
-            let title = String(prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(24))
+            let title = String(titleSeed.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(24))
             let now = Date()
             activeSessionId = firstSessionId
             activeSessionTitle = title.isEmpty ? "新对话" : title
@@ -1145,7 +1157,7 @@ final class ClaudeChatStore {
                         try? await self.loadProfile()
                     }
                     let resolvedSID = targetSessionId ?? firstSessionId ?? "direct-\(UUID().uuidString.lowercased())"
-                    let collapsed = prompt.split(whereSeparator: \.isNewline).joined(separator: " ")
+                    let collapsed = titleSeed.split(whereSeparator: \.isNewline).joined(separator: " ")
                     let initialTitle = targetSessionId == nil
                         ? (collapsed.isEmpty ? "新对话" : String(collapsed.prefix(24)))
                         : (self.activeSessionTitle ?? "新对话")
@@ -1164,7 +1176,7 @@ final class ClaudeChatStore {
                             assistantId: assistantId,
                             userID: userID,
                             incognito: incognitoFlag,
-                            prompt: prompt,
+                            prompt: titleSeed,
                             requestedSessionID: targetSessionId
                         )
                     }
@@ -1172,6 +1184,7 @@ final class ClaudeChatStore {
                     let directStream = DirectChatClient.streamCompletion(
                         history: directHistoryEntries,
                         userMessage: prompt,
+                        attachments: attachments,
                         systemPrompt: directSystemPrompt,
                         thinking: selectedThinking,
                         webSearch: webSearchEnabled,
@@ -1191,7 +1204,7 @@ final class ClaudeChatStore {
                             assistantId: assistantId,
                             userID: userID,
                             incognito: incognitoFlag,
-                            prompt: prompt,
+                            prompt: titleSeed,
                             requestedSessionID: targetSessionId
                         )
                     }
@@ -1201,6 +1214,7 @@ final class ClaudeChatStore {
                         sessionId: targetSessionId,
                         newSessionId: firstSessionId,
                         message: prompt,
+                        attachments: attachments,
                         history: historyForRequest,
                         incognito: incognitoFlag,
                         editingMessageId: incognitoFlag ? nil : editingMessageID,
@@ -1231,7 +1245,7 @@ final class ClaudeChatStore {
                             assistantId: assistantId,
                             userID: userID,
                             incognito: incognitoFlag,
-                            prompt: prompt,
+                            prompt: titleSeed,
                             requestedSessionID: targetSessionId
                         )
                         try await self.consumeEventStream(
@@ -1241,7 +1255,7 @@ final class ClaudeChatStore {
                             assistantId: assistantId,
                             userID: userID,
                             incognito: incognitoFlag,
-                            prompt: prompt,
+                            prompt: titleSeed,
                             requestedSessionID: targetSessionId
                         )
                     case .legacyStream(let stream):
@@ -1249,7 +1263,7 @@ final class ClaudeChatStore {
                             guard !Task.isCancelled, self.activeReplyID == assistantId else { return }
                             self.handleSSEEvent(
                                 event, assistantId: assistantId, userID: userID, incognito: incognitoFlag,
-                                prompt: prompt, requestedSessionID: targetSessionId
+                                prompt: titleSeed, requestedSessionID: targetSessionId
                             )
                         }
                     }

@@ -3,7 +3,10 @@
 """TokenBoard native Claude iOS replica Chat service (SQLite + SSE streaming)."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -39,6 +42,9 @@ DEFAULT_PI_SYSTEM_PROMPT = (
 )
 MAX_MESSAGE_CHARS = 32000
 MAX_HISTORY_ITEMS = 20
+MAX_ATTACHMENTS = 5
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+MAX_ATTACHMENT_INLINE_TEXT = 64 * 1024
 
 _PI_MODEL_CACHE_LOCK = threading.Lock()
 _PI_MODEL_CACHE: dict[str, object] = {"checked_at": 0.0, "ok": False, "model": DEFAULT_CHAT_MODEL, "context_window": None}
@@ -280,9 +286,109 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _auto_title(message: str) -> str:
+def _auto_title(message: str, attachments: list[dict] | None = None) -> str:
     collapsed = " ".join(message.split())
-    return collapsed[:24] if collapsed else "新对话"
+    if collapsed:
+        return collapsed[:24]
+    if attachments:
+        first_name = str(attachments[0].get("name") or "").strip()
+        if first_name:
+            return first_name[:24]
+    return "新对话"
+
+
+def validate_attachments(attachments: object) -> tuple[list[dict], list[dict]]:
+    """Validate and normalize chat attachments; returns (full_items, persisted_lightweight_items)."""
+    if attachments is None:
+        return [], []
+    if not isinstance(attachments, list):
+        raise ValueError("attachments must be a list")
+    if len(attachments) > MAX_ATTACHMENTS:
+        raise ValueError(f"at most {MAX_ATTACHMENTS} attachments allowed")
+    normalized: list[dict] = []
+    persisted: list[dict] = []
+    total_decoded_bytes = 0
+    for idx, raw in enumerate(attachments):
+        if not isinstance(raw, dict):
+            raise ValueError("each attachment must be an object")
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind not in ("image", "file"):
+            raise ValueError("attachment kind must be 'image' or 'file'")
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            raise ValueError("attachment name must be non-empty")
+        name = name[:240]
+        mime = str(raw.get("mimeType") or "application/octet-stream").strip()[:120] or "application/octet-stream"
+        size_raw = raw.get("sizeBytes", 0)
+        if isinstance(size_raw, bool) or not isinstance(size_raw, int) or size_raw < 0:
+            raise ValueError("attachment sizeBytes must be a non-negative integer")
+        att_id = str(raw.get("id") or f"att-{idx}-{uuid.uuid4().hex[:8]}").strip()[:80]
+        data_b64 = raw.get("dataBase64")
+        decoded_bytes: bytes | None = None
+        if data_b64 is not None:
+            if not isinstance(data_b64, str):
+                raise ValueError("attachment dataBase64 must be a string")
+            if data_b64:
+                try:
+                    decoded_bytes = base64.b64decode(data_b64, validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise ValueError("attachment dataBase64 is invalid") from exc
+                total_decoded_bytes += len(decoded_bytes)
+                if total_decoded_bytes > MAX_ATTACHMENT_BYTES:
+                    raise ValueError("attachments exceed 8 MB limit")
+        thumb_b64 = raw.get("thumbnailBase64")
+        if thumb_b64 is not None:
+            if not isinstance(thumb_b64, str) or len(thumb_b64) > 384 * 1024:
+                raise ValueError("attachment thumbnailBase64 is invalid")
+        text_content = raw.get("textContent")
+        if text_content is not None:
+            if not isinstance(text_content, str):
+                raise ValueError("attachment textContent must be a string")
+            if len(text_content) > MAX_ATTACHMENT_INLINE_TEXT + 128:
+                text_content = text_content[:MAX_ATTACHMENT_INLINE_TEXT]
+        size_bytes = size_raw or (len(decoded_bytes) if decoded_bytes is not None else 0)
+        full_entry = {
+            "id": att_id,
+            "kind": kind,
+            "name": name,
+            "mimeType": mime,
+            "sizeBytes": size_bytes,
+        }
+        if data_b64:
+            full_entry["dataBase64"] = data_b64
+        if thumb_b64:
+            full_entry["thumbnailBase64"] = thumb_b64
+        if text_content:
+            full_entry["textContent"] = text_content
+        normalized.append(full_entry)
+
+        light_entry = {
+            "id": att_id,
+            "kind": kind,
+            "name": name,
+            "mimeType": mime,
+            "sizeBytes": size_bytes,
+        }
+        if thumb_b64:
+            light_entry["thumbnailBase64"] = thumb_b64
+        persisted.append(light_entry)
+    return normalized, persisted
+
+
+def _compose_user_text_with_attachments(text: str, attachments: list[dict], *, include_binary_notes: bool = True) -> str:
+    parts: list[str] = []
+    trimmed = text.strip()
+    if trimmed:
+        parts.append(trimmed)
+    for att in attachments:
+        if att.get("kind") == "image":
+            continue
+        inline = str(att.get("textContent") or "").strip()
+        if inline:
+            parts.append(f"【附件：{att['name']}】\n{inline}")
+        elif include_binary_notes:
+            parts.append(f"【附件：{att['name']}（{att['mimeType']}，{att['sizeBytes']} 字节）】")
+    return "\n\n".join(parts)
 
 
 def _session_dict(row: sqlite3.Row) -> dict:
@@ -467,6 +573,7 @@ class ChatStore:
         *,
         session_id: str | None = None,
         first_message: tuple[str, str] | None = None,
+        first_details: dict | None = None,
     ) -> dict:
         clean_title = " ".join(title.split()) if isinstance(title, str) else ""
         if not clean_title:
@@ -483,8 +590,8 @@ class ChatStore:
                     message_id, content = first_message
                     conn.execute(
                         "INSERT INTO messages (id, session_id, role, content, thinking, details_json, created_at, seq) "
-                        "VALUES (?, ?, 'user', ?, '', '{}', ?, 1)",
-                        (message_id, sid, content, now),
+                        "VALUES (?, ?, 'user', ?, '', ?, ?, 1)",
+                        (message_id, sid, content, json.dumps(first_details or {}, ensure_ascii=False), now),
                     )
                 conn.commit()
         return {"id": sid, "title": clean_title, "createdAt": now, "updatedAt": now}
@@ -760,6 +867,7 @@ def stream_chat(
     *,
     session_id: str | None = None,
     message: str = "",
+    attachments: list | None = None,
     history: list | None = None,
     incognito: bool = False,
     base_url: str | None = None,
@@ -774,7 +882,8 @@ def stream_chat(
     project_instructions: str | None = None,
 ):
     """Validate input and return an SSE event generator."""
-    if not isinstance(message, str) or not message.strip():
+    normalized_attachments, persisted_attachments = validate_attachments(attachments)
+    if not isinstance(message, str) or (not message.strip() and not normalized_attachments):
         raise ValueError("message must be a non-empty string")
     if len(message) > MAX_MESSAGE_CHARS:
         raise ValueError(f"message exceeds {MAX_MESSAGE_CHARS} characters")
@@ -798,6 +907,8 @@ def stream_chat(
         store,
         session_id=session_id,
         message=message,
+        attachments=normalized_attachments,
+        persisted_attachments=persisted_attachments,
         history=history,
         incognito=bool(incognito),
         base_url=base_url,
@@ -886,6 +997,7 @@ def _build_pi_command(
     model: str | None = None,
     thinking: str | None = None,
     enable_search: bool = True,
+    attachment_args: list[str] | None = None,
 ) -> list[str]:
     resolved_thinking = (thinking or os.environ.get("TOKENBOARD_PI_THINKING", DEFAULT_PI_THINKING)).strip().lower()
     if resolved_thinking not in VALID_THINKING_LEVELS:
@@ -908,7 +1020,7 @@ def _build_pi_command(
         cmd.extend(["--model", model])
     if enable_search and ANYSEARCH_EXTENSION_PATH.is_file():
         cmd.extend(["-e", str(ANYSEARCH_EXTENSION_PATH)])
-    cmd.extend(["--system-prompt", system_prompt, "--", prompt_text])
+    cmd.extend(["--system-prompt", system_prompt, "--", *(attachment_args or []), prompt_text])
     return cmd
 
 
@@ -933,6 +1045,7 @@ def _is_search_tool(tool_name: str) -> bool:
 def _stream_from_pi(
     upstream_messages: list[dict],
     *,
+    attachments: list[dict] | None = None,
     model: str | None = None,
     thinking: str | None = None,
     enable_search: bool = True,
@@ -948,11 +1061,46 @@ def _stream_from_pi(
     pi_bin = pi_executable()
     if not pi_bin:
         raise RuntimeError("pi executable not found")
+    prepared_messages = [dict(m) for m in upstream_messages]
+    attachment_args: list[str] = []
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if attachments:
+        last_user_idx = next((i for i in range(len(prepared_messages) - 1, -1, -1) if prepared_messages[i].get("role") == "user"), None)
+        if last_user_idx is not None:
+            composed = _compose_user_text_with_attachments(
+                str(prepared_messages[last_user_idx].get("content") or ""),
+                attachments,
+                include_binary_notes=False,
+            )
+            prepared_messages[last_user_idx]["content"] = composed
+        try:
+            for idx, att in enumerate(attachments):
+                if att.get("kind") == "file" and att.get("textContent"):
+                    continue
+                b64 = att.get("dataBase64")
+                if not b64:
+                    continue
+                if temp_dir is None:
+                    temp_dir = tempfile.TemporaryDirectory(prefix="tb-chat-att-")
+                raw_name = Path(str(att.get("name") or f"file-{idx}")).name
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).lstrip(".-") or f"att_{idx}"
+                if "." not in safe_name:
+                    ext = mimetypes.guess_extension(str(att.get("mimeType") or "")) or ""
+                    safe_name += ext
+                file_path = Path(temp_dir.name) / f"{idx}_{safe_name}"
+                file_path.write_bytes(base64.b64decode(b64))
+                attachment_args.append(f"@{file_path}")
+        except BaseException:
+            if temp_dir is not None:
+                temp_dir.cleanup()
+            raise
     system_prompt, prompt_text = _build_pi_prompt(
-        upstream_messages,
+        prepared_messages,
         enable_search=enable_search,
         tool_access_mode=tool_access_mode,
     )
+    if not prompt_text and attachment_args:
+        prompt_text = "请查看附带的图片或文件。"
     cmd = _build_pi_command(
         pi_bin,
         system_prompt,
@@ -960,19 +1108,25 @@ def _stream_from_pi(
         model=model,
         thinking=thinking,
         enable_search=enable_search,
+        attachment_args=attachment_args,
     )
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=_pi_env(),
-        cwd=tempfile.gettempdir(),
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=_pi_env(),
+            cwd=tempfile.gettempdir(),
+        )
+    except BaseException:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+        raise
     if callable(on_process):
         on_process(proc)
     stderr_chunks: deque[str] = deque(maxlen=64)
@@ -1114,11 +1268,14 @@ def _stream_from_pi(
             proc.stderr.close()
         if stderr_thread is not None:
             stderr_thread.join(timeout=0.5)
+        if temp_dir is not None:
+            temp_dir.cleanup()
 
 
 def _stream_from_http(
     upstream_messages: list[dict],
     *,
+    attachments: list[dict] | None = None,
     base_url: str | None,
     model: str | None,
     timeout: int,
@@ -1130,9 +1287,30 @@ def _stream_from_http(
 ):
     base = (base_url or configured_base_url()).rstrip("/")
     resolved_model = model or model_name()
+    prepared_messages = [dict(m) for m in upstream_messages]
+    if attachments:
+        last_user_idx = next((i for i in range(len(prepared_messages) - 1, -1, -1) if prepared_messages[i].get("role") == "user"), None)
+        if last_user_idx is not None:
+            composed_text = _compose_user_text_with_attachments(
+                str(prepared_messages[last_user_idx].get("content") or ""),
+                attachments,
+                include_binary_notes=True,
+            )
+            image_atts = [att for att in attachments if att.get("kind") == "image" and att.get("dataBase64")]
+            if image_atts:
+                parts: list[dict] = []
+                parts.append({"type": "text", "text": composed_text or "请查看附带的图片。"})
+                for img in image_atts:
+                    parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img['mimeType']};base64,{img['dataBase64']}"},
+                    })
+                prepared_messages[last_user_idx]["content"] = parts
+            else:
+                prepared_messages[last_user_idx]["content"] = composed_text
     payload = {
         "model": resolved_model,
-        "messages": upstream_messages,
+        "messages": prepared_messages,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -1214,6 +1392,8 @@ def _stream_chat_iter(
     *,
     session_id: str | None,
     message: str,
+    attachments: list[dict] | None = None,
+    persisted_attachments: list[dict] | None = None,
     history: list | None,
     incognito: bool,
     base_url: str | None,
@@ -1230,6 +1410,7 @@ def _stream_chat_iter(
     copied_ids = None
     user_message_id = None
     expected_tail = None
+    user_details = {"attachments": persisted_attachments} if persisted_attachments else None
     if incognito:
         sid = session_id or "incognito"
         title = "无痕模式"
@@ -1254,8 +1435,8 @@ def _stream_chat_iter(
             if session_id and existing is None:
                 yield {"type": "error", "error": "这条会话已不存在，请返回对话列表。"}
                 return
-            session = existing["session"] if existing else store.create_session(title=_auto_title(message))
-            user_message_id = store.append_message(session["id"], "user", message)["id"]
+            session = existing["session"] if existing else store.create_session(title=_auto_title(message, attachments))
+            user_message_id = store.append_message(session["id"], "user", message, details=user_details)["id"]
         sid = session["id"]
         title = session["title"]
         if retry_message_id is None:
@@ -1309,6 +1490,7 @@ def _stream_chat_iter(
         if chat_backend(base_url) == "pi":
             completed = yield from _stream_from_pi(
                 upstream_messages,
+                attachments=attachments,
                 model=model,
                 thinking=thinking,
                 enable_search=bool(personalize and web_search),
@@ -1321,6 +1503,7 @@ def _stream_chat_iter(
         else:
             completed = yield from _stream_from_http(
                 upstream_messages,
+                attachments=attachments,
                 base_url=base_url,
                 model=model,
                 timeout=timeout,
@@ -1557,6 +1740,7 @@ class ChatRunManager:
         *,
         session_id: str | None = None,
         message: str = "",
+        attachments: list | None = None,
         history: list | None = None,
         incognito: bool = False,
         base_url: str | None = None,
@@ -1571,7 +1755,8 @@ class ChatRunManager:
         project_instructions: str | None = None,
         new_session_id: str | None = None,
     ) -> ChatRun:
-        if not isinstance(message, str) or not message.strip():
+        normalized_attachments, persisted_attachments = validate_attachments(attachments)
+        if not isinstance(message, str) or (not message.strip() and not normalized_attachments):
             raise ValueError("message must be a non-empty string")
         if len(message) > MAX_MESSAGE_CHARS:
             raise ValueError(f"message exceeds {MAX_MESSAGE_CHARS} characters")
@@ -1597,6 +1782,7 @@ class ChatRunManager:
         expected_tail = None
         setup_error: str | None = None
         upstream_messages: list[dict] = []
+        user_details = {"attachments": persisted_attachments} if persisted_attachments else None
 
         if incognito:
             sid = session_id or "incognito"
@@ -1628,14 +1814,15 @@ class ChatRunManager:
                     setup_error = "这条会话已不存在，请返回对话列表。"
                 elif existing:
                     session = existing["session"]
-                    user_message_id = store.append_message(session["id"], "user", message)["id"]
+                    user_message_id = store.append_message(session["id"], "user", message, details=user_details)["id"]
                     sid, title = session["id"], session["title"]
                 else:
                     user_message_id = str(uuid.uuid4())
                     session = store.create_session(
-                        title=_auto_title(message),
+                        title=_auto_title(message, normalized_attachments),
                         session_id=new_session_id,
                         first_message=(user_message_id, message),
+                        first_details=user_details,
                     )
                     sid, title = session["id"], session["title"]
             if setup_error is None and retry_message_id is None:
@@ -1718,6 +1905,7 @@ class ChatRunManager:
                 if backend_mode == "pi":
                     gen = _stream_from_pi(
                         upstream_messages,
+                        attachments=normalized_attachments,
                         model=model,
                         thinking=thinking,
                         enable_search=bool(personalize and web_search),
@@ -1733,6 +1921,7 @@ class ChatRunManager:
                 else:
                     gen = _stream_from_http(
                         upstream_messages,
+                        attachments=normalized_attachments,
                         base_url=base_url,
                         model=model,
                         timeout=timeout,

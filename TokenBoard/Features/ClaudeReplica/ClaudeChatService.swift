@@ -93,10 +93,33 @@ enum ClaudeChatClient {
         let content: String
     }
 
+    struct AttachmentPayload: Encodable, Sendable {
+        let id: String
+        let kind: String
+        let name: String
+        let mimeType: String
+        let sizeBytes: Int
+        let dataBase64: String?
+        let thumbnailBase64: String?
+        let textContent: String?
+
+        init(from attachment: ClaudeChatAttachment) {
+            self.id = attachment.id
+            self.kind = attachment.kind.rawValue
+            self.name = attachment.name
+            self.mimeType = attachment.mimeType
+            self.sizeBytes = attachment.sizeBytes
+            self.dataBase64 = attachment.dataBase64
+            self.thumbnailBase64 = attachment.thumbnailBase64
+            self.textContent = attachment.textContent
+        }
+    }
+
     private struct CompletionRequestBody: Encodable {
         let sessionId: String?
         var newSessionId: String? = nil
         let message: String
+        let attachments: [AttachmentPayload]?
         let history: [HistoryEntry]?
         let incognito: Bool
         let editingMessageId: String?
@@ -347,6 +370,7 @@ enum ClaudeChatClient {
         sessionId: String?,
         newSessionId: String? = nil,
         message: String,
+        attachments: [ClaudeChatAttachment] = [],
         history: [HistoryEntry]?,
         incognito: Bool,
         editingMessageId: String? = nil,
@@ -366,6 +390,7 @@ enum ClaudeChatClient {
             sessionId: sessionId,
             newSessionId: newSessionId,
             message: message,
+            attachments: attachments.isEmpty ? nil : attachments.map(AttachmentPayload.init(from:)),
             history: history,
             incognito: incognito,
             editingMessageId: editingMessageId,
@@ -559,6 +584,7 @@ enum ClaudeChatClient {
     static func streamCompletion(
         sessionId: String?,
         message: String,
+        attachments: [ClaudeChatAttachment] = [],
         history: [HistoryEntry]?,
         incognito: Bool,
         editingMessageId: String? = nil,
@@ -585,6 +611,7 @@ enum ClaudeChatClient {
                     let body = CompletionRequestBody(
                         sessionId: sessionId,
                         message: message,
+                        attachments: attachments.isEmpty ? nil : attachments.map(AttachmentPayload.init(from:)),
                         history: history,
                         incognito: incognito,
                         editingMessageId: editingMessageId,
