@@ -166,7 +166,16 @@ private struct UsageSources {
             return UsageIdentity.resolve(driver: driver, instance: instance, label: provider?.t3String("displayName"))
         }
         if let path, paths.count > 1, let index = paths.firstIndex(of: path) {
-            return UsageIdentity.resolve(driver: driver, instance: "source-" + usageDigest(path), label: "来源 \(index + 1)")
+            let label: String
+            if path.contains("/.t3/"), paths.filter({ $0.contains("/.t3/") }).count == 1 {
+                label = "T3 托管"
+            } else if (path as NSString).lastPathComponent.lowercased().hasSuffix("-cli"),
+                      paths.filter({ ($0 as NSString).lastPathComponent.lowercased().hasSuffix("-cli") }).count == 1 {
+                label = "CLI"
+            } else {
+                label = "来源 \(index + 1)"
+            }
+            return UsageIdentity.resolve(driver: driver, instance: "source-" + usageDigest(path), label: label)
         }
         return UsageIdentity.resolve(driver: driver, instance: nil)
     }
@@ -227,7 +236,7 @@ struct T3UsageLedger: Codable, Sendable {
     let incomplete: Bool
 
     init(plan: T3UsagePlan, config: CodeJSONValue, day: CodeJSONValue,
-         today: [CodeJSONValue]?, rolling: CodeJSONValue?) {
+         today: [CodeJSONValue]?, rolling: CodeJSONValue? = nil) {
         asOf = plan.now
         zone = plan.calendar.timeZone.identifier
         var sources = UsageSources(summary: day, config: config)
@@ -237,7 +246,7 @@ struct T3UsageLedger: Codable, Sendable {
         drivers = sources.drivers
         origins = sources.origins
         let responses = [day] + (today ?? []) + [rolling].compactMap { $0 }
-        incomplete = today == nil || rolling == nil || responses.contains { response in
+        incomplete = today == nil || responses.contains { response in
             response.t3Array("sources").contains { $0.t3Bool("refreshing") == true || ["partial", "failed"].contains($0.t3String("status")) }
         }
         let calendar = plan.calendar
@@ -581,13 +590,11 @@ final class T3UsageStore {
         let plan = T3UsagePlan(now: .now, zone: zone, config: config, force: force)
         async let daily = Self.checked(plan.daily, fetch: fetch)
         async let hourly = Self.hourly(plan.today, fetch: fetch)
-        async let rolling = Self.checked(plan.rolling, fetch: fetch)
         let day = try await daily
         let today = try? await hourly
-        let last24 = try? await rolling
         guard isCurrent(current) else { return }
         let result = await Task.detached(priority: .userInitiated) {
-            T3UsageLedger(plan: plan, config: config, day: day, today: today, rolling: last24)
+            T3UsageLedger(plan: plan, config: config, day: day, today: today, rolling: nil)
         }.value
         guard isCurrent(current) else { return }
         ledger = result
@@ -595,7 +602,7 @@ final class T3UsageStore {
         failed = result.incomplete
         save()
         onAccountsChanged?()
-        if !force, ([day] + (today ?? []) + [last24].compactMap { $0 }).contains(where: {
+        if !force, ([day] + (today ?? [])).contains(where: {
             $0.t3Array("sources").contains { $0.t3Bool("refreshing") == true }
         }) {
             followUp = Task { [weak self] in

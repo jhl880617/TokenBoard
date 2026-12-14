@@ -1,19 +1,11 @@
 import SwiftUI
 
-private enum UsageScope: String, CaseIterable, Identifiable {
-    case all = "全部", t3 = "T3 Code", extra = "其他来源"
-    var id: String { rawValue }
-}
-
 struct UsageView: View {
     let store: DashboardStore
     var fixedProvider: ProviderAccount? = nil
     var fixedBalance: BalanceAccount? = nil
     @State private var period: UsagePeriod
     @State private var selectedProviderID: String?
-    @State private var selectedModel: String?
-    @State private var scope: UsageScope = .all
-    @State private var window: T3UsageWindow = .month
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -30,32 +22,17 @@ struct UsageView: View {
     }
 
     @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
-    private func summary(_ snapshot: DashboardSnapshot?, scope: UsageScope, provider: String?) -> UsageSummary? {
-        switch scope {
-        case .all: snapshot?.usageSummary(for: period, providerID: provider)
-        case .extra: snapshot?.usageOutsideT3(for: period, providerID: provider)
-        case .t3: snapshot?.t3Summary(for: window, providerID: provider, model: selectedModel)
-        }
-    }
 
     var body: some View {
-        // 一次绘制只合并一次网关、直连与 T3 账本。
         let snapshot = store.snapshot
-        let hasScopes = fixedProvider == nil && fixedBalance == nil && snapshot?.t3Windows != nil
-        let currentScope: UsageScope = hasScopes ? scope : .all
-        let candidates = snapshot?.availableUsageProviders ?? []
-        let sources = currentScope == .t3 ? snapshot?.t3Windows : snapshot?.usage
-        let matchingIDs = Set((sources ?? []).flatMap(\.models).filter {
-            currentScope != .extra || !$0.id.hasPrefix("t3:")
-        }.map(\.providerID))
-        let availableProviders = currentScope == .all ? candidates : candidates.filter { matchingIDs.contains($0.id) }
+        let availableProviders = snapshot?.availableUsageProviders ?? []
         let activeSelection = selectedProviderID.flatMap { id in
             availableProviders.contains(where: { $0.id == id }) ? id : nil
         }
         let providerID = fixedProvider?.id ?? fixedBalance?.id ?? activeSelection
-        let summary = summary(snapshot, scope: currentScope, provider: providerID)
+        let summary = snapshot?.usageSummary(for: period, providerID: providerID)
         let isQuotaOnlyProvider = (fixedProvider?.id == "grok" || fixedProvider?.id == "museai")
-            && !candidates.contains { $0.id == fixedProvider?.id }
+            && !availableProviders.contains { $0.id == fixedProvider?.id }
         let scopeName = fixedProvider?.displayName ?? fixedBalance?.name
             ?? availableProviders.first(where: { $0.id == activeSelection })?.name ?? "全部来源"
         ScrollView {
@@ -66,13 +43,19 @@ struct UsageView: View {
                     } else if let warning = store.cacheWarningMessage {
                         Text(warning).font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk).padding(.leading, 4)
                     }
-                    if hasScopes {
-                        ClaudeSegmentedPicker(options: UsageScope.allCases, selection: $scope, title: \.rawValue)
-                        if currentScope == .t3 {
-                            t3Filters(snapshot, providerID: providerID, name: scopeName)
-                        } else if activeSelection != nil {
-                            Text(scopeName).font(BoardFont.sans(13)).foregroundStyle(ClaudePalette.secondaryInk)
+                    if fixedProvider == nil && fixedBalance == nil, activeSelection != nil {
+                        HStack(spacing: 8) {
+                            Text("已筛选：\(scopeName)")
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            Spacer()
+                            Button("清除") {
+                                selectedProviderID = nil
+                            }
+                            .font(BoardFont.sans(13, weight: .medium))
+                            .foregroundStyle(BoardTheme.accent)
                         }
+                        .padding(.horizontal, 4)
                     }
                     if snapshot?.staleSources?.contains("t3") == true {
                         Text("T3 用量尚未完整更新，当前显示可用记录。")
@@ -107,10 +90,7 @@ struct UsageView: View {
                     }
                     if isQuotaOnlyProvider {
                         EmptyView()
-                    } else if currentScope == .t3 {
-                        ClaudeSegmentedPicker(options: T3UsageWindow.allCases, selection: $window,
-                                              identifier: "usage.t3.window", title: \.title)
-                    } else if fixedProvider == nil && fixedBalance == nil && currentScope == .all {
+                    } else if fixedProvider == nil && fixedBalance == nil {
                         if let activity = snapshot?.dailyActivity {
                             DailyActivityView(activity: activity, providerID: providerID, hideAmounts: hideAmounts)
                         }
@@ -149,8 +129,6 @@ struct UsageView: View {
                             ClaudeSectionHeader(title: "模型明细", leading: 4, top: 2, bottom: 0)
                             ModelBreakdownCard(summary: summary, hideAmounts: hideAmounts)
                         }
-                    } else if currentScope == .t3 {
-                        BoardUnavailable(title: "小时用量暂不可用", message: "下拉刷新，或切换到按天统计。")
                     } else if !isQuotaOnlyProvider, store.isLoading {
                         VStack(spacing: 12) {
                             SkeletonCard(lines: [0.35, 0.6, 0.9], height: 180)
@@ -196,44 +174,10 @@ struct UsageView: View {
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onChange(of: scope) { _, _ in
-            selectedProviderID = nil
-            selectedModel = nil
-        }
-        .onChange(of: selectedProviderID) { _, _ in selectedModel = nil }
         .onChange(of: availableProviders.map(\.id)) { _, ids in
             if let selectedProviderID, !ids.contains(selectedProviderID) { self.selectedProviderID = nil }
         }
         .refreshable { await store.refresh() }
-    }
-
-    private func t3Filters(_ snapshot: DashboardSnapshot?, providerID: String?, name: String) -> some View {
-        let models = Set((snapshot?.t3Windows ?? []).flatMap(\.models)
-            .filter { providerID == nil || $0.providerID == providerID }.map(\.name)).sorted()
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(name).lineLimit(1)
-                Spacer(minLength: 8)
-                Menu {
-                    Button("全部模型") { selectedModel = nil }
-                    ForEach(models, id: \.self) { model in
-                        Button(model) { selectedModel = model }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(selectedModel ?? "全部模型").lineLimit(1)
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }
-                }
-            }
-            Text("仅含当前 T3 主机 · " + (snapshot?.timeZone ?? TimeZone.current.identifier))
-                .font(BoardFont.sans(12))
-        }
-        .font(BoardFont.sans(13))
-        .foregroundStyle(ClaudePalette.secondaryInk)
-        .onChange(of: models) { _, values in
-            if let selectedModel, !values.contains(selectedModel) { self.selectedModel = nil }
-        }
     }
 
     private var periodPicker: some View {
@@ -368,12 +312,12 @@ struct UsageSummaryCard: View {
                         .accessibilityIdentifier("usage.detail.requests")
                 }
             }
-            if summary.hasWorkBuddyModels {
+            if summary.hasWorkBuddyModels, let points = summary.estimatedPoints {
                 ClaudeDivider()
                 HStack {
                     Text("WorkBuddy 积分 · 估算").foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer()
-                    Text(hideAmounts ? "••••" : summary.estimatedPoints.map { UsageFormat.amount($0) + " 积分" } ?? "—")
+                    Text(hideAmounts ? "••••" : UsageFormat.amount(points) + " 积分")
                         .foregroundStyle(ClaudePalette.ink)
                         .monospacedDigit()
                 }.font(BoardFont.sans(13))
@@ -472,8 +416,8 @@ struct ModelBreakdownCard: View {
                             CurrencyCostText(amount: model.estimatedCostUSD, hideAmounts: hideAmounts)
                                 .font(BoardFont.sans(12))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
-                            if model.providerID == "workbuddy" {
-                                Text(hideAmounts ? "•••• 积分" : model.estimatedPoints.map { UsageFormat.amount($0) + " 积分 · 估算" } ?? "积分暂不可用")
+                            if model.providerID == "workbuddy", let points = model.estimatedPoints {
+                                Text(hideAmounts ? "•••• 积分" : UsageFormat.amount(points) + " 积分 · 估算")
                                     .font(BoardFont.sans(12))
                                     .foregroundStyle(ClaudePalette.secondaryInk)
                             }
