@@ -515,7 +515,10 @@ final class CodeStore {
                 }
                 if let sid = activeSession?.id {
                     // 在会话页遇到 T3 抽风/断线后一旦重连成功，自动重新拉取并恢复实时流，无需退出重进。
-                    if streamTask == nil || timeline.isEmpty || sessionError != nil {
+                    if streamTask != nil, !isSessionLoading, sessionError == nil {
+                        // 立即接管新连接上预热的订阅，取消旧事件流的独立退避。
+                        startEventStream(for: sid)
+                    } else if streamTask == nil || timeline.isEmpty || sessionError != nil {
                         Task { [weak self] in
                             guard let self, self.activeSession?.id == sid, !self.isSessionLoading else { return }
                             await self.openSession(sid)
@@ -546,13 +549,10 @@ final class CodeStore {
     func forceReconnectNow() async {
         guard isConfigured else { return }
         statusError = nil
-        linkPhase = .connecting
+        // 恢复后由 applyLinkPhase 统一重开当前会话或同步列表。
+        stopEventStream()
+        startShellObservation()
         _ = await T3CodeBackend.shared.reconnect()
-        if let sid = activeSession?.id {
-            await openSession(sid)
-        } else {
-            await refreshAll(silent: false)
-        }
     }
 
     private func scheduleShellSync() {
@@ -1223,6 +1223,8 @@ final class CodeStore {
         resourcesTask?.cancel()
         resourcesTask = nil
         sessionError = nil
+        await T3CodeBackend.shared.focusThread(id)
+        guard sessionLoadGeneration == gen, !Task.isCancelled else { return }
         if preparedSessionID == id, activeSession?.id == id {
             preparedSessionID = nil
             startEventStream(for: id)
@@ -1378,6 +1380,11 @@ final class CodeStore {
         resourcesTask?.cancel()
         resourcesTask = nil
         activeSession = nil
+        let leavingGeneration = sessionLoadGeneration
+        Task { [weak self] in
+            guard self?.sessionLoadGeneration == leavingGeneration, self?.activeSession == nil else { return }
+            await T3CodeBackend.shared.focusThread(nil)
+        }
         latestSeq = 0
         setTimeline([], prebuiltGroups: [])
         pendingApprovals = []

@@ -49,7 +49,7 @@ struct ClaudeMarkdownView: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 15) {
             ForEach(Array(ClaudeMarkdownParser.parseCached(ClaudePathLinker.link(text, root: fileRoot)).enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
@@ -63,7 +63,7 @@ struct ClaudeMarkdownView: View, Equatable {
         case .paragraph(let s):
             ClaudeInlineMarkdown.text(s, baseSize: bodySize)
                 .foregroundStyle(ClaudePalette.ink)
-                .lineSpacing(5)
+                .lineSpacing(3)
                 .textSelection(.enabled)
 
         case .heading(let level, let s):
@@ -73,7 +73,7 @@ struct ClaudeMarkdownView: View, Equatable {
                 .textSelection(.enabled)
 
         case .bullet(let items):
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•")
@@ -81,14 +81,14 @@ struct ClaudeMarkdownView: View, Equatable {
                             .foregroundStyle(ClaudePalette.secondaryInk)
                         ClaudeInlineMarkdown.text(item, baseSize: bodySize)
                             .foregroundStyle(ClaudePalette.ink)
-                            .lineSpacing(4)
+                            .lineSpacing(2)
                             .textSelection(.enabled)
                     }
                 }
             }
 
         case .numbered(let items):
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(index + 1).")
@@ -97,7 +97,7 @@ struct ClaudeMarkdownView: View, Equatable {
                             .foregroundStyle(ClaudePalette.secondaryInk)
                         ClaudeInlineMarkdown.text(item, baseSize: bodySize)
                             .foregroundStyle(ClaudePalette.ink)
-                            .lineSpacing(4)
+                            .lineSpacing(2)
                             .textSelection(.enabled)
                     }
                 }
@@ -106,7 +106,7 @@ struct ClaudeMarkdownView: View, Equatable {
         case .quote(let s):
             ClaudeInlineMarkdown.text(s, baseSize: max(14, bodySize - 1))
                 .foregroundStyle(ClaudePalette.mutedInk)
-                .lineSpacing(4)
+                .lineSpacing(2)
                 .padding(.vertical, 3)
                 .padding(.leading, 14)
                 .overlay(alignment: .leading) {

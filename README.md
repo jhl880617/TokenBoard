@@ -35,7 +35,7 @@
 
 ## 设计与工程特性
 
-- **iOS 26 液态玻璃视觉**：悬浮液态玻璃顶栏与底部输入胶囊、深浅色自适应暖纸感色板；全 App UI 图标统一为 **Hugeicons** 1.5pt 矢量 SVG，搭配开源字体 **Lora**（衬线）+ **Figtree**（无衬线）及系统苹方中文回退，详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **iOS 26 液态玻璃视觉**：悬浮液态玻璃顶栏与底部输入胶囊、深浅色自适应暖纸感色板；全 App UI 图标统一为 **Hugeicons** 1.5pt 矢量 SVG，搭配开源字体 **Newsreader**（衬线）+ **Figtree**（无衬线）及系统苹方中文回退，详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **零第三方后端依赖**：`backend/` 与 `tbcode/` 仅使用 Python 3.10+ 标准库，直接软链即可运行，不受 Homebrew Python PEP 668 限制。
 - **安全与隐私优先**：源码与预览数据不包含任何个人域名、内网 IP 或账号凭据；Mac 端令牌以仅本人可读权限保存在用户配置目录，iPhone 端所有敏感配置均存于系统钥匙串。
 

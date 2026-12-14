@@ -1,0 +1,11 @@
+{
+  "application-identifier" : "AR87SV64X8.com.taoxu.tokenboard.widget",
+  "com.apple.developer.team-identifier" : "AR87SV64X8",
+  "com.apple.security.application-groups" : [
+
+  ],
+  "get-task-allow" : true,
+  "keychain-access-groups" : [
+    "AR87SV64X8.*"
+  ]
+}

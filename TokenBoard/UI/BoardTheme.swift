@@ -5,9 +5,10 @@ import UIKit
 enum BoardFont {
     enum Family { case serif, sans }
 
-    private static let serifFamily = "Lora"
+    private static let serifFamily = "Newsreader"
     private static let sansFamily = "Figtree"
     private static let wghtAxis = NSNumber(value: 0x77676874)
+    private static let opszAxis = NSNumber(value: 0x6F70737A)
     private static let baseFontCache = NSCache<NSString, UIFont>()
     private static let scaledFontCache = NSCache<NSString, UIFont>()
     private static let monoFontCache = NSCache<NSString, UIFont>()
@@ -22,7 +23,7 @@ enum BoardFont {
     }
 
     static func register() {
-        for name in ["Lora", "Figtree"] {
+        for name in ["Newsreader", "Figtree"] {
             let url = Bundle.main.url(forResource: name, withExtension: "ttf")
                 ?? Bundle.main.url(forResource: name, withExtension: "ttf", subdirectory: "Fonts")
             if let url {
@@ -40,27 +41,31 @@ enum BoardFont {
     }
 
     static func makeBaseFont(_ size: CGFloat, weight: UIFont.Weight = .regular, family: Family = .serif) -> UIFont {
-        let axes: (lora: Double, figtree: Double)
-        if weight.rawValue >= UIFont.Weight.bold.rawValue { axes = (680, 700) }
-        else if weight.rawValue >= UIFont.Weight.semibold.rawValue { axes = (575, 605) }
-        else if weight.rawValue >= UIFont.Weight.medium.rawValue { axes = (470, 495) }
-        else { axes = (400, 425) }
+        let axes: (serif: Double, figtree: Double)
+        if weight.rawValue >= UIFont.Weight.bold.rawValue { axes = (620, 700) }
+        else if weight.rawValue >= UIFont.Weight.semibold.rawValue { axes = (560, 605) }
+        else if weight.rawValue >= UIFont.Weight.medium.rawValue { axes = (500, 495) }
+        else { axes = (420, 425) }
+        // Newsreader 的 x-height 比 Lora 小，放大约 4.4% 后标题观感与替换前一致。
+        let latinSize = family == .serif ? size * 1.044 : size
 
         let chinese = chineseFontName(weight)
         let familyName = family == .sans ? sansFamily : serifFamily
-        let wght = family == .sans ? axes.figtree : axes.lora
-        let key = "\(familyName):\(wght):\(chinese):\(size)" as NSString
+        let wght = family == .sans ? axes.figtree : axes.serif
+        let key = "\(familyName):\(wght):\(chinese):\(latinSize)" as NSString
         if let cached = baseFontCache.object(forKey: key) {
             return cached
         }
-        let variations = [wghtAxis: NSNumber(value: wght)]
+        var variations: [NSNumber: NSNumber] = [wghtAxis: NSNumber(value: wght)]
+        // 标题只在 17pt/32pt 出现，固定用最大 opsz 的展示字形才对得上 Anthropic 的比例。
+        if family == .serif { variations[opszAxis] = 72 }
         let fallback = UIFontDescriptor(name: chinese, size: size)
         let descriptor = UIFontDescriptor(fontAttributes: [
             UIFontDescriptor.AttributeName(rawValue: kCTFontFamilyNameAttribute as String): familyName,
             UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): variations,
             UIFontDescriptor.AttributeName.cascadeList: [fallback]
         ])
-        let base = UIFont(descriptor: descriptor, size: size)
+        let base = UIFont(descriptor: descriptor, size: latinSize)
         baseFontCache.setObject(base, forKey: key)
         return base
     }
@@ -214,7 +219,7 @@ enum BoardType {
 }
 
 /// 英文页面大标题（如「TokenBoard」），和「用量」「设置」这类中文大标题占同样的高度，标题下方的第一张卡片才会在同一位置。
-/// 中文标题字体不随系统字号缩放，这里也用固定字号；字形使用 Lora，与概览页风格一致。
+/// 中文标题字体不随系统字号缩放，这里也用固定字号；字形使用 Newsreader，与概览页风格一致。
 struct LatinPageTitle: View {
     let text: String
     init(_ text: String) { self.text = text }

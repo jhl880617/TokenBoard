@@ -1,0 +1,148 @@
+"""用本机 HTTP 和 WebSocket 模拟短暂故障及握手卡住，不需要真实 T3。"""
+import base64
+import hashlib
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import ExitStack
+import unittest
+
+
+class Host(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.server.attempts += 1
+        if self.server.mode in ("healthy", "handover") and self.server.attempts == 2:
+            time.sleep(0.16)
+        if self.server.mode == "backup":
+            time.sleep(0.06)
+        if self.server.mode == "normal" and self.server.attempts in (1, 2, 3, 8):
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"ticket":"test"}')
+
+    def send_frame(self, reply):
+        data = json.dumps(reply, separators=(",", ":")).encode()
+        size = len(data)
+        header = bytes([129, size]) if size < 126 else b"\x81\x7e" + size.to_bytes(2, "big")
+        self.wfile.write(header + data)
+
+    def do_GET(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self.send_error(404)
+            return
+        digest = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(digest.digest()).decode())
+        self.end_headers()
+        mode = self.server.mode
+        attempt = self.server.attempts
+        stalled = mode == "stall" or (mode == "normal" and attempt == 5)
+        subscriptions = {}
+        try:
+            while True:
+                header = self.rfile.read(2)
+                if len(header) != 2 or header[0] & 15 == 8:
+                    return
+                size = header[1] & 127
+                if size == 126:
+                    size = int.from_bytes(self.rfile.read(2), "big")
+                mask = self.rfile.read(4)
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+                msg = json.loads(payload)
+                if mode == "inflight" and msg.get("tag") == "server.getUsageSummary":
+                    time.sleep(0.45)
+                    self.send_frame({"_tag": "Exit", "requestId": msg["id"],
+                                     "exit": {"_tag": "Success", "value": {"result": "ok"}}})
+                    continue
+                if mode == "threadTimeout" and msg.get("tag") == "orchestration.subscribeThread":
+                    if "first" not in subscriptions:
+                        subscriptions["first"] = msg["id"]
+                        continue
+                    self.send_frame({"_tag": "Chunk", "requestId": msg["id"], "values": [
+                        {"kind": "snapshot", "projection": {"thread": {"id": "focused"}}}]})
+                    continue
+                if mode == "parallel" and msg.get("_tag") == "Request":
+                    subscriptions[msg["tag"]] = msg["id"]
+                    if len(subscriptions) == 3:
+                        for tag, value in [
+                            ("orchestration.subscribeThread", {"kind": "snapshot", "projection": {"thread": {"id": "focused"}}}),
+                            ("subscribeServerConfig", {"config": {"providers": []}}),
+                            ("orchestration.subscribeShell", {"kind": "snapshot", "snapshot": {"threads": [], "projects": []}}),
+                            ("orchestration.subscribeShell", {"kind": "thread.updated", "thread": {"id": "focused", "title": "updated"}}),
+                        ]:
+                            self.send_frame({"_tag": "Chunk", "requestId": subscriptions[tag], "values": [value]})
+                    continue
+                if msg.get("_tag") == "Ping":
+                    if mode in ("silent", "handover") and attempt == 1:
+                        continue
+                    reply = {"_tag": "Pong"}
+                elif msg.get("tag") == "orchestration.subscribeShell" and not stalled:
+                    reply = {"_tag": "Chunk", "requestId": msg["id"],
+                             "values": [{"kind": "snapshot", "snapshot": {"threads": [], "projects": []}}]}
+                else:
+                    continue
+                if mode == "healthy" and reply["_tag"] == "Chunk":
+                    reply["values"][0]["snapshot"]["threads"] = [
+                        {"id": "focused", "title": "original" if attempt == 1 else "replacement"}]
+                self.send_frame(reply)
+                # 第六次在前台探活成功后主动断开，第七次自动恢复。
+                if mode == "drops" and attempt <= 100 and reply["_tag"] == "Chunk":
+                    time.sleep(0.04)
+                    return
+                if mode == "normal" and attempt == 6 and reply["_tag"] == "Pong":
+                    return
+        except ConnectionError:
+            return
+
+
+@unittest.skipUnless(sys.platform == "darwin", "需要 macOS Swift 工具链")
+class ReconnectChecks(unittest.TestCase):
+    def test_recovery(self):
+        root = Path(__file__).resolve().parents[1]
+        code = root / "TokenBoard/Features/Code"
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            binary = Path(tmp) / "check"
+            subprocess.run(["swiftc", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
+                            root / "TokenBoard/Core/DashboardSnapshot.swift",
+                            *(code / (name + ".swift") for name in
+                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend")),
+                            root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
+            for mode in ("race", "parallel", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+                with self.subTest(mode=mode):
+                    self.run_case(binary, mode)
+
+    def run_case(self, binary, mode):
+        with ExitStack() as stack:
+            servers = []
+            for role in (["stall", "backup"] if mode == "race" else [mode]):
+                host = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Host))
+                host.mode = role
+                host.attempts = 0
+                threading.Thread(target=host.serve_forever, daemon=True).start()
+                stack.callback(host.shutdown)
+                servers.append(host)
+            subprocess.run([binary, mode, *(str(s.server_port) for s in servers)],
+                           check=True, timeout=35)
+            if mode == "race":
+                self.assertEqual([s.attempts for s in servers], [1, 2])
+            elif mode != "healthy":
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                self.assertEqual(servers[0].attempts, expected[mode])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -140,7 +140,9 @@ actor T3Client {
     private var probeID: UUID?
     private var probeTimer: Task<Void, Never>?
     private var probeSend: Task<Void, Never>?
-    private var unansweredPings = 0
+    private var lastActivity = ContinuousClock.now
+    private var probeStarted: ContinuousClock.Instant?
+    private var estimatedRTT: TimeInterval = 0.35
     private var unary: [Int: CheckedContinuation<CodeJSONValue, Error>] = [:]
     private var streams: [Int: AsyncThrowingStream<CodeJSONValue, Error>.Continuation] = [:]
     private var activityWaiters: [CheckedContinuation<Bool, Never>] = []
@@ -299,7 +301,7 @@ actor T3Client {
         let start = ContinuousClock.now
         task.resume()
         socket = task
-        unansweredPings = 0
+        lastActivity = .now
         receiveTask = Task { [weak self] in await self?.receiveLoop(start: start) }
         pingTask = Task { [weak self] in await self?.pingLoop() }
     }
@@ -312,8 +314,10 @@ actor T3Client {
             guard probeID == nil else { return }
             let id = UUID()
             probeID = id
+            probeStarted = .now
+            let deadline = max(timeoutSeconds, min(3, estimatedRTT * 3))
             probeTimer = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(max(0.15, timeoutSeconds))) }
+                do { try await Task.sleep(for: .seconds(deadline)) }
                 catch { return }
                 await self?.failProbe(id)
             }
@@ -332,6 +336,12 @@ actor T3Client {
 
     private func resolveActivityWaiters(alive: Bool) {
         guard !activityWaiters.isEmpty else { return }
+        if alive, let probeStarted {
+            let elapsed = probeStarted.duration(to: .now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            estimatedRTT = 0.7 * estimatedRTT + 0.3 * min(seconds, 3)
+        }
+        probeStarted = nil
         probeID = nil
         probeTimer?.cancel()
         probeTimer = nil
@@ -386,6 +396,19 @@ actor T3Client {
         _ method: String,
         payload: CodeJSONValue = .object([:])
     ) -> AsyncThrowingStream<CodeJSONValue, Error> {
+        subscription(method, payload: payload).stream
+    }
+
+    struct Subscription: Sendable {
+        let id: Int
+        let stream: AsyncThrowingStream<CodeJSONValue, Error>
+    }
+
+    func cancelSubscription(_ subscription: Subscription) {
+        interrupt(id: subscription.id)
+    }
+
+    func subscription(_ method: String, payload: CodeJSONValue) -> Subscription {
         let id = takeRequestId()
         let (stream, continuation) = AsyncThrowingStream<CodeJSONValue, Error>.makeStream()
         streams[id] = continuation
@@ -396,7 +419,7 @@ actor T3Client {
             do { try await self.send(id: id, method: method, payload: payload) }
             catch { self.finishStream(id: id, error: error) }
         }
-        return stream
+        return Subscription(id: id, stream: stream)
     }
 
     // MARK: - Internals
@@ -448,37 +471,28 @@ actor T3Client {
         }
     }
 
+    /// 有业务帧时无需发心跳。两次独立超时才断开，计时覆盖发送本身卡住的情况。
     private func pingLoop() async {
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled else { return }
-            guard let socket else { return }
-            if unansweredPings >= 2 {
-                socket.cancel(with: .abnormalClosure, reason: nil)
-                self.socket = nil
-                resolveActivityWaiters(alive: false)
-                failAll(with: T3ClientError.connectionClosed)
-                reportDrop()
-                return
-            }
-            unansweredPings += 1
-            do {
-                try await socket.send(.string(#"{"_tag":"Ping"}"#))
-            } catch {
-                guard !Task.isCancelled, self.socket === socket else { return }
-                socket.cancel(with: .abnormalClosure, reason: nil)
-                self.socket = nil
-                resolveActivityWaiters(alive: false)
-                failAll(with: T3ClientError.connectionClosed)
-                reportDrop()
-                return
-            }
+        while !Task.isCancelled, let current = socket {
+            let idle = min(8.0, max(4.0, estimatedRTT * 8))
+            do { try await Task.sleep(until: lastActivity + .seconds(idle), clock: .continuous) }
+            catch { return }
+            guard socket === current, !Task.isCancelled else { return }
+            if lastActivity.duration(to: .now) < .seconds(idle) { continue }
+            let timeout = min(4.0, max(1.0, estimatedRTT * 4))
+            if await probeConnection(timeoutSeconds: timeout) { continue }
+            guard !Task.isCancelled, socket === current else { return }
+            if await probeConnection(timeoutSeconds: timeout * 1.5) { continue }
+            guard !Task.isCancelled, socket === current else { return }
+            disconnect()
+            reportDrop()
+            return
         }
     }
 
     private func handle(_ data: Data) {
         guard let frame = try? decoder.decode(RPCFrame.self, from: data) else { return }
-        unansweredPings = 0
+        lastActivity = .now
         resolveActivityWaiters(alive: true)
         switch frame.kind {
         case "Chunk":

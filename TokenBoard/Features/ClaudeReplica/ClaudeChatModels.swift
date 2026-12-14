@@ -64,7 +64,7 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
 
     static let orderPreferenceKey = "claudeDockTabOrder"
     static let hiddenPreferenceKey = "claudeDockHiddenTabs"
-    static let defaultOrder: [ClaudeDockTab] = [.chat, .projects, .usage, .code]
+    static let defaultOrder: [ClaudeDockTab] = [.chat, .code, .usage, .projects]
     static var defaultOrderRaw: String { defaultOrder.map(\.rawValue).joined(separator: ",") }
 
     /// 消息与用量固定显示，仅项目与 Code 支持在设置里隐藏。
@@ -112,10 +112,10 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
 
     var dockAssetName: String {
         switch self {
-        case .chat: "ClaudeDockChat"
-        case .projects: "ClaudeDockProjects"
-        case .usage: "ClaudeDockUsage"
-        case .code: "ClaudeDockCode"
+        case .chat: "SolarDockChat"
+        case .projects: "SolarDockProjects"
+        case .usage: "SolarDockUsage"
+        case .code: "SolarDockCode"
         }
     }
 

@@ -1,0 +1,176 @@
+import Foundation
+
+// 独立编译时只使用本机模拟线路，不读写真实配对信息。
+enum ClaudeDateParser {
+    static func parse(_ value: String) -> Date? { ISO8601DateFormatter().date(from: value) }
+}
+enum ConnectionSettings {
+    static func routeLabel(for url: String) -> String { url }
+}
+struct T3Route: Equatable, Sendable {
+    enum Origin { case discovered }
+    let url: String
+    let origin: Origin
+    var isLAN: Bool { false }
+}
+enum T3Settings {
+    static let isConfigured = true
+    static let label = "测试"
+    static let candidateURLs = CommandLine.arguments.dropFirst(2).map { "http://127.0.0.1:" + $0 }
+    static let routes = candidateURLs.map { T3Route(url: $0, origin: .discovered) }
+    static var lastGoodURL: String?
+    static func token() throws -> String { "test" }
+    static func sameRoute(_ a: String?, _ b: String?) -> Bool { a == b }
+    static func saveRoutes(_ routes: [String]) {}
+    static func saveServerVersion(_ version: String) {}
+}
+
+@main
+struct T3ReconnectChecks {
+    static func main() async throws {
+        let backend = T3CodeBackend.shared
+        let mode = CommandLine.arguments[1]
+        if mode == "race" {
+            let start = ContinuousClock.now
+            let result = await backend.reconnect()
+            let elapsed = start.duration(to: .now)
+            precondition(result.isConnected && result.activeURL == T3Settings.candidateURLs.last)
+            precondition(elapsed < .seconds(2))
+            print("首选线路不返回列表，备用线路恢复耗时", elapsed)
+            // 清除全局最近成功地址，验证内存里的线路质量排序能独立生效。
+            T3Settings.lastGoodURL = nil
+            let again = await backend.reconnect()
+            precondition(again.activeURL == T3Settings.candidateURLs.last)
+            return
+        }
+        if mode == "handover" {
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            try await Task.sleep(for: .milliseconds(150))
+            let start = ContinuousClock.now
+            let change = Task {
+                await backend.handleNetworkPathChange(signature: "模拟蜂窝", satisfied: true, cellularOnly: true)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            let during = await backend.connectionSnapshot()
+            precondition(during.isConnected)
+            await change.value
+            let after = await backend.connectionSnapshot()
+            precondition(after.isConnected && start.duration(to: .now) < .seconds(1))
+            print("旧线路失去响应，切网耗时", start.duration(to: .now))
+            await backend.handleNetworkPathChange(signature: "模拟离线", satisfied: false, cellularOnly: false)
+            let offline = await backend.currentLinkPhase()
+            precondition(offline == .offline)
+            await backend.handleNetworkPathChange(signature: "模拟无线", satisfied: true, cellularOnly: false)
+            let online = await backend.currentLinkPhase()
+            precondition(online.isConnected)
+            return
+        }
+        if mode == "threadTimeout" {
+            await backend.focusThread("focused")
+            let result = await backend.reconnect()
+            precondition(result.isConnected)
+            let (detail, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
+            precondition(detail.session.id == "focused")
+            print("会话首份数据超时后单独恢复通过")
+            return
+        }
+        if mode == "inflight" {
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            let pending = Task { try await backend.fetchUsageSummary(payload: .object([:])) }
+            try await Task.sleep(for: .milliseconds(120))
+            await backend.handleNetworkPathChange(signature: "模拟蜂窝", satisfied: true, cellularOnly: true)
+            let value = try await pending.value
+            precondition(value.t3String("result") == "ok")
+            print("切网保留在途请求通过")
+            return
+        }
+        if mode == "parallel" {
+            await backend.focusThread("focused")
+            let result = await backend.reconnect()
+            precondition(result.isConnected)
+            try await Task.sleep(for: .milliseconds(180))
+            let snapshot = await backend.currentCachedShellSnapshot()
+            precondition(snapshot?.list.sessions.first?.title == "updated")
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: 42)
+            var events = stream.makeAsyncIterator()
+            let first = try await events.next()
+            precondition(first?.type == "timeline_sync")
+            print("列表、配置、当前会话并行订阅及后续增量通过")
+            return
+        }
+        if mode == "healthy" {
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            try await Task.sleep(for: .milliseconds(120))
+            await backend.handleNetworkPathChange(signature: "模拟无线", satisfied: true, cellularOnly: false)
+            try await Task.sleep(for: .milliseconds(350))
+            let snapshot = await backend.currentCachedShellSnapshot()
+            precondition(snapshot?.list.sessions.first?.title == "original")
+            print("旧连接健康，撤销切网候选通过")
+            return
+        }
+        if mode == "drops" || mode == "silent" {
+            let goal = mode == "drops" ? 101 : 2
+            let start = ContinuousClock.now
+            let phases = backend.observeLinkPhase()
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            var count = 0
+            for await phase in phases where phase.isConnected {
+                count += 1
+                if count == goal { break }
+            }
+            precondition(count == goal)
+            if mode == "silent" { precondition(start.duration(to: .now) < .seconds(15)) }
+            print(mode == "drops" ? "连续断线恢复 100 次" : "静默失联恢复", start.duration(to: .now))
+            return
+        }
+        let first = await backend.reconnect()
+        precondition(!first.isConnected)
+        for _ in 0..<120 {
+            if await backend.currentLinkPhase().isConnected { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let recovered = await backend.connectionSnapshot()
+        precondition(recovered.isConnected)
+        let stale = Task { await backend.reconnect() }
+        try await Task.sleep(for: .milliseconds(400))
+        let pending = await backend.connectionSnapshot()
+        precondition(!pending.isConnected)
+        let forced = await backend.reconnect()
+        precondition(forced.isConnected)
+        _ = await stale.value
+        try await Task.sleep(for: .seconds(1))
+        let stable = await backend.connectionSnapshot()
+        precondition(stable.isConnected)
+        await backend.handleDidEnterBackground()
+        await backend.verifyConnectionOnForeground()
+        try await Task.sleep(for: .seconds(1))
+        let foreground = await backend.connectionSnapshot()
+        precondition(foreground.isConnected)
+        let failed = await backend.reconnect()
+        precondition(!failed.isConnected)
+        let immediate = await backend.reconnect()
+        precondition(immediate.isConnected)
+        try await Task.sleep(for: .seconds(1))
+        let final = await backend.connectionSnapshot()
+        precondition(final.isConnected)
+        print("连续失败、首份快照、手动抢占、旧任务隔离、前台探活、断线恢复及退避取消通过")
+    }
+}
+struct MacFileEntry: Decodable, Identifiable, Hashable, Sendable {
+    let name: String
+    let path: String
+    let isDir: Bool
+    let size: Int
+
+    var id: String { path }
+}
+
+struct MacFileListing: Decodable, Sendable {
+    let path: String
+    let parent: String?
+    let entries: [MacFileEntry]
+}

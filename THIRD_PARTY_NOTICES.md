@@ -20,7 +20,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## 开源字体
 
-原生界面英文与数字使用 [Lora](https://github.com/cyrealtype/Lora-Cyrillic)（衬线体）与 [Figtree](https://github.com/erikdkennedy/figtree)（无衬线体），两者均遵循 **SIL Open Font License 1.1 (OFL-1.1)**，许可证全文分别见 `TokenBoard/Resources/Fonts/Lora-OFL.txt` 与 `TokenBoard/Resources/Fonts/Figtree-OFL.txt`；中文回退使用系统内置苹方（PingFang SC）。
+原生界面英文与数字使用 [Newsreader](https://github.com/productiontype/Newsreader)（衬线体）与 [Figtree](https://github.com/erikdkennedy/figtree)（无衬线体），两者均遵循 **SIL Open Font License 1.1 (OFL-1.1)**，许可证全文分别见 `TokenBoard/Resources/Fonts/Newsreader-OFL.txt` 与 `TokenBoard/Resources/Fonts/Figtree-OFL.txt`；中文回退使用系统内置苹方（PingFang SC）。
+
+注：随包分发的 `Newsreader.ttf` 仅调整了垂直度量（hhea/OS-2 的 ascender 2012、descender -548，行高由 1.0em 改为 1.28em），字模轮廓未改动，用于让多行文本的行距与旧字体 Lora 一致。该文件不对外分发，如需公开分发请按 OFL 要求改名。
 
 ## 系统与开源图标
 

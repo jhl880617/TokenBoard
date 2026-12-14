@@ -551,10 +551,12 @@ struct ClaudeReplicaRootView: View {
     @ViewBuilder
     private func dockIcon(for tab: ClaudeDockTab, selected: Bool) -> some View {
         let color = selected ? ClaudePalette.ink : ClaudePalette.mutedInk.opacity(0.68)
+        let iconSize: CGFloat = tab == .code ? 22 : 21
         Image(tab.dockAssetName)
             .renderingMode(.template)
             .resizable()
             .scaledToFit()
+            .frame(width: iconSize, height: iconSize)
             .frame(width: 26, height: 26)
             .foregroundStyle(color)
     }

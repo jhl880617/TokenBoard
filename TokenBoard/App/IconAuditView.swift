@@ -86,10 +86,10 @@ struct IconAuditView: View {
 
                 if shows(6) { section("现状：HugeIcons 矢量光学归一化 + 尺寸档位统一") {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("SVG 资产: 全部 106 枚统一 18×18pt 基准画布、光学边界归一化与 1.5 等效线宽")
+                        Text("Hugeicons 线性图标统一 18×18pt 基准画布、光学边界归一化与 1.5 等效线宽")
                         Text("Glyph .sized(): 顶栏 17pt / 行首 20pt / 文本 15pt / 箭头与角标 13pt")
                         Text("墨色: iconInk = composeInk = moreInk，所有线性图标均为 template 矢量")
-                        Text("保留: 底部 Dock 图标与 11 枚彩色 CodeHarness 品牌图标保持原样")
+                        Text("底部 Dock 使用 4 枚 Solar 实心矢量图标，保留 11 枚彩色 CodeHarness 品牌图标")
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(ClaudePalette.secondaryInk)
