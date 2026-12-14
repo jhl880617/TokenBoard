@@ -25,12 +25,13 @@ struct CodeSessionView: View {
     @State private var expandedAutomationIDs: Set<String> = []
     @State private var showsScheduledTasks = false
     @State private var showsSubagents = false
-    @State private var transcriptPosition = ScrollPosition(edge: .bottom)
+    @State private var transcriptPosition = ScrollPosition()
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
+    @State private var hasMeasuredScrollGeometry = false
     @State private var transcriptLanded = false
-    @State private var visibleGroupLimit = 6
+    @State private var visibleGroupLimit: Int
     @State private var hasUserExpandedHistory = false
     @State private var lastStreamScrollAt: Date = .distantPast
     @State private var copiedItemID: String?
@@ -40,6 +41,30 @@ struct CodeSessionView: View {
     @State private var previewImage: UIImage?
     @State private var previewFileURL: URL?
     @State private var previewPath: String?
+
+    private struct TranscriptScrollMetrics: Equatable {
+        let awayFromBottom: Bool
+        let needsBottomPin: Bool
+        let contentBottomBucket: Int
+    }
+
+    init(
+        store: CodeStore,
+        sessionID: String,
+        goBack: @escaping () -> Void,
+        onOpenSession: ((String) -> Void)? = nil,
+        topInset: CGFloat = 0
+    ) {
+        self.store = store
+        self.sessionID = sessionID
+        self.goBack = goBack
+        self.onOpenSession = onOpenSession
+        self.topInset = topInset
+        let initialLimit = (store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty)
+            ? CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+            : 6
+        _visibleGroupLimit = State(initialValue: initialLimit)
+    }
 
     private var session: CodeSessionSummary? {
         store.sessionSummary(for: sessionID)
@@ -56,6 +81,10 @@ struct CodeSessionView: View {
         #else
         false
         #endif
+    }
+
+    private var pinsBottomOnSizeChanges: Bool {
+        !debugScrollToTop && followsLatest && !isReadingWithGesture && !store.isLoadingOlderHistory
     }
 
     @ViewBuilder
@@ -104,13 +133,14 @@ struct CodeSessionView: View {
             .padding(.horizontal, 18)
             .padding(.top, 8)
             .padding(.bottom, 12)
-            // 落地前先不画：否则会先看到半空内容再被拉到最底。
-            .opacity(transcriptLanded ? 1 : 0)
+            // 落地前先不画有内容的时间线：否则长对话含表格排版时会先看到半空再被拉到底。
+            .opacity(transcriptLanded || store.timelineGroups.isEmpty ? 1 : 0)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .scrollPosition($transcriptPosition)
         .defaultScrollAnchor(debugScrollToTop ? .top : .bottom, for: .initialOffset)
+        .defaultScrollAnchor(pinsBottomOnSizeChanges ? .bottom : nil, for: .sizeChanges)
         .defaultScrollAnchor(.top, for: .alignment)
         .onAppear {
             followsLatest = !debugScrollToTop
@@ -124,12 +154,24 @@ struct CodeSessionView: View {
         .onTapGesture {
             isComposerFocused = false
         }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            let bottom = geometry.contentSize.height + geometry.contentInsets.bottom
-            return bottom - geometry.visibleRect.maxY > 40
-        } action: { _, away in
-            awayFromBottom = away
-            if isReadingWithGesture { followsLatest = !away }
+        .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geometry in
+            let contentBottom = geometry.contentSize.height + geometry.contentInsets.bottom
+            let distanceToBottom = contentBottom - geometry.visibleRect.maxY
+            return TranscriptScrollMetrics(
+                awayFromBottom: distanceToBottom > 40,
+                needsBottomPin: distanceToBottom > 6,
+                contentBottomBucket: Int(contentBottom.rounded())
+            )
+        } action: { oldValue, newValue in
+            hasMeasuredScrollGeometry = true
+            awayFromBottom = newValue.awayFromBottom
+            if isReadingWithGesture {
+                followsLatest = !newValue.awayFromBottom
+            } else if oldValue.contentBottomBucket != newValue.contentBottomBucket,
+                      newValue.needsBottomPin,
+                      pinsBottomOnSizeChanges {
+                scrollToBottomImmediately(proxy)
+            }
         }
         .onScrollPhaseChange { _, phase in
             switch phase {
@@ -156,10 +198,10 @@ struct CodeSessionView: View {
                 if !debugScrollToTop && followsLatest && !isReadingWithGesture {
                     Task {
                         await settleToBottom(proxy)
-                        if !Task.isCancelled { transcriptLanded = true }
+                        if !Task.isCancelled { revealTranscriptImmediately() }
                     }
                 } else {
-                    transcriptLanded = true
+                    revealTranscriptImmediately()
                 }
             }
         }
@@ -167,20 +209,17 @@ struct CodeSessionView: View {
             // 顶部补拉历史或缓存升级为完整时间线时，若用户仍在底部，立即无动画锁底，避免视口被顶飞到最旧消息。
             guard oldID != nil, newID != nil, oldID != newID else { return }
             guard followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
-            transcriptPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+            scrollToBottomImmediately(proxy)
         }
         .onChange(of: store.timelineGroups.last?.id) { oldID, newID in
             guard newID != nil, oldID != newID else { return }
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
-            if transcriptLanded && oldID != nil {
+            if transcriptLanded && oldID != nil && session?.running == true {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                    transcriptPosition.scrollTo(edge: .bottom)
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 }
             } else {
-                transcriptPosition.scrollTo(edge: .bottom)
-                proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+                scrollToBottomImmediately(proxy)
             }
         }
         .onChange(of: store.streamScrollTick) { _, _ in
@@ -188,12 +227,13 @@ struct CodeSessionView: View {
             let now = Date()
             guard now.timeIntervalSince(lastStreamScrollAt) >= 0.09 else { return }
             lastStreamScrollAt = now
-            transcriptPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+            scrollToBottomImmediately(proxy)
         }
         .onChange(of: sessionID) { _, _ in
             hasUserExpandedHistory = false
             visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+            transcriptPosition = ScrollPosition()
+            hasMeasuredScrollGeometry = false
             transcriptLanded = debugScrollToTop
             followsLatest = !debugScrollToTop
             awayFromBottom = false
@@ -235,7 +275,7 @@ struct CodeSessionView: View {
         .task(id: sessionID) {
             // 1.2s 还没落地就直接显示，不能因为一次异常永久白屏。
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            if !transcriptLanded { transcriptLanded = true }
+            revealTranscriptImmediately()
         }
         .coordinateSpace(name: "claude-chat")
         .overlay {
@@ -248,22 +288,32 @@ struct CodeSessionView: View {
         .task(id: sessionID) {
             hasUserExpandedHistory = false
             let hasCache = store.prepareSessionCache(sessionID)
-            visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+            let targetLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+            if visibleGroupLimit != targetLimit {
+                visibleGroupLimit = targetLimit
+            }
             transcriptLanded = debugScrollToTop
             followsLatest = !debugScrollToTop
             isReadingWithGesture = false
             if hasCache && !debugScrollToTop {
                 await settleToBottom(proxy)
-                transcriptLanded = true
+                revealTranscriptImmediately()
             }
             await store.openSession(sessionID)
             if !hasUserExpandedHistory {
-                visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+                let updatedLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+                if visibleGroupLimit != updatedLimit {
+                    visibleGroupLimit = updatedLimit
+                }
             }
             if !debugScrollToTop && followsLatest && !isReadingWithGesture {
-                await settleToBottom(proxy)
+                if !transcriptLanded || awayFromBottom {
+                    await settleToBottom(proxy)
+                } else {
+                    scrollToBottomImmediately(proxy)
+                }
             }
-            transcriptLanded = true
+            revealTranscriptImmediately()
             #if DEBUG
             if store.presentDiffSheetForDebug {
                 store.presentDiffSheetForDebug = false
@@ -283,17 +333,41 @@ struct CodeSessionView: View {
         }
     }
 
-    /// 等待布局稳定后无动画贴底（双保险：直接驱动外层 ScrollPosition + ScrollViewReader 锚点）。
+    /// 禁用隐式/继承转场动画的瞬时贴底，避免 pushPage 的 0.3s 动画把贴底拖成可见跳动。
+    private func scrollToBottomImmediately(_ proxy: ScrollViewProxy) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+            if transcriptPosition.edge != .bottom {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+        }
+    }
+
+    private func revealTranscriptImmediately() {
+        guard !transcriptLanded else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            transcriptLanded = true
+        }
+    }
+
+    /// 等待表格/输入区布局与滚动几何真正贴底后再显露内容。
     private func settleToBottom(_ proxy: ScrollViewProxy) async {
         guard !debugScrollToTop else { return }
-        await Task.yield()
-        guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-        transcriptPosition.scrollTo(edge: .bottom)
-        proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-        transcriptPosition.scrollTo(edge: .bottom)
-        proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+        for attempt in 0..<6 {
+            await Task.yield()
+            guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
+            scrollToBottomImmediately(proxy)
+            let delayNs: UInt64 = attempt == 0 ? 35_000_000 : 45_000_000
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
+            if hasMeasuredScrollGeometry && !awayFromBottom {
+                break
+            }
+        }
     }
 
     /// 用户主动回到底部或键盘弹出贴底；不手动覆写 awayFromBottom，由 onScrollGeometryChange 单一真源同步按钮显示状态。
@@ -303,19 +377,18 @@ struct CodeSessionView: View {
         isReadingWithGesture = false
         if animated && !reduceMotion {
             withAnimation(.easeOut(duration: 0.24)) {
-                transcriptPosition.scrollTo(edge: .bottom)
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
             }
             try? await Task.sleep(nanoseconds: 260_000_000)
         } else {
-            transcriptPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            scrollToBottomImmediately(proxy)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-        if awayFromBottom {
-            transcriptPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
+        for _ in 0..<3 {
+            guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
+            guard awayFromBottom else { return }
+            scrollToBottomImmediately(proxy)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
