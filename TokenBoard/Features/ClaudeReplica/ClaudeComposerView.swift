@@ -155,27 +155,6 @@ struct ClaudeComposerView: View {
         Menu {
             if let additionalInputActions {
                 additionalInputActions
-                Divider()
-            }
-            Button {
-                if let text = UIPasteboard.general.string, !text.isEmpty {
-                    if draft.isEmpty {
-                        draft = text
-                    } else {
-                        draft += "\n" + text
-                    }
-                    isFocused = true
-                }
-            } label: {
-                Label("粘贴剪贴板文本", image: "ClaudeIconClipboard")
-            }
-
-            Button {
-                let snippet = "\n```\n\n```"
-                draft = draft.isEmpty ? "```\n\n```" : draft + snippet
-                isFocused = true
-            } label: {
-                Label("插入代码块片段", image: "ClaudeIconCodeBlock")
             }
         } label: {
             ZStack {
@@ -188,7 +167,7 @@ struct ClaudeComposerView: View {
         .buttonStyle(.plain)
         .tint(ClaudePalette.iconInk)
         .accessibilityLabel("更多输入操作")
-        .disabled(inputDisabled)
+        .disabled(inputDisabled || additionalInputActions == nil)
     }
 
     private var sendOrStopButton: some View {
