@@ -144,13 +144,19 @@ struct TokenWidgetView: View {
         default: (resolvedEntityID ?? "").hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
         }
     }
+    private enum HeaderTimestampMode {
+        case fullTop
+        case compactTop
+        case bottom
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            content(timestampAtBottom: timestampAtBottom(width: geometry.size.width))
+            content(timestampMode: headerTimestampMode(width: geometry.size.width))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
             .padding(12)
-            .font(BoardFont.font(12))
+            .font(BoardFont.widgetSans(12))
             .containerBackground(for: .widget) { BoardTheme.card }
             .environment(\.colorScheme, colorScheme ?? currentScheme)
             .environment(\.locale, Locale(identifier: "zh_CN"))
@@ -179,18 +185,24 @@ struct TokenWidgetView: View {
     private var updateTime: String { observedAt.map { Self.clockFormatter.string(from: $0) } ?? "—" }
     private var updateText: String { (entry.isOffline ? "缓存 · " : "") + "更新于 " + updateTime }
     private var compactUpdateText: String { (entry.isOffline ? "缓存 " : "") + updateTime }
-    private func timestampAtBottom(width: CGFloat) -> Bool {
-        if usesCompactHeader { return false }
-        let nameWidth = (providerName as NSString).size(withAttributes: [.font: BoardFont.uiFont(12, weight: .semibold)]).width
-        let timeWidth = (updateText as NSString).size(withAttributes: [.font: BoardFont.uiFont(10)]).width
-        return balance?.id == "workbuddy" || 15 + 10 + nameWidth + 4 + timeWidth > width
+    private func headerTimestampMode(width: CGFloat) -> HeaderTimestampMode {
+        if balance?.id == "workbuddy" { return .bottom }
+        if usesCompactHeader { return .compactTop }
+        let nameWidth = (providerName as NSString).size(withAttributes: [.font: BoardFont.widgetUIFont(12, weight: .semibold, family: .serif)]).width
+        let timeWidth = (updateText as NSString).size(withAttributes: [.font: BoardFont.widgetUIFont(10, family: .sans)]).width
+        // header 为 4 子视图的 HStack(spacing: 4) + Spacer(minLength: 2)：图标 15 + 间距 12 + Spacer 2 + 余量 3 = 32pt。
+        if 32 + nameWidth + timeWidth <= width {
+            return .fullTop
+        }
+        return .compactTop
     }
-    @ViewBuilder private func content(timestampAtBottom: Bool) -> some View {
+    @ViewBuilder private func content(timestampMode: HeaderTimestampMode) -> some View {
+        let timestampAtBottom = timestampMode == .bottom
         if let account, !displayedWindows.isEmpty {
             let windows = displayedWindows
             let trackGroups = selectedTrackKey == nil ? account.visibleTrackGroups(asOf: entry.date) : []
             VStack(alignment: .leading, spacing: 0) {
-                header(providerName, timestampAtBottom: timestampAtBottom, compactTimestamp: usesCompactHeader)
+                header(providerName, timestampMode: timestampMode)
                 if windows.count == 1, let window = windows.first {
                     single(window, providerID: account.id, stripTrackPrefix: selectedTrackKey != nil)
                 } else if windows.count == 2 {
@@ -209,7 +221,7 @@ struct TokenWidgetView: View {
             }.watermark(icon)
         } else if let balance {
             VStack(alignment: .leading, spacing: 0) {
-                header(balance.name, timestampAtBottom: timestampAtBottom)
+                header(balance.name, timestampMode: timestampMode)
                 balanceContent(balance, timestampAtBottom: timestampAtBottom)
             }.watermark(icon)
         } else if let account, displayedWindows.isEmpty {
@@ -236,16 +248,17 @@ struct TokenWidgetView: View {
                 WidgetProviderIcon(asset: icon)
                     .foregroundStyle(statusMessage != nil ? .primary : .secondary)
                 Text(title)
-                    .font(BoardFont.font(12, weight: .semibold))
+                    .font(BoardFont.widgetSerif(12, weight: .semibold))
                     .foregroundStyle(statusMessage != nil ? .primary : .secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 2)
                 Text(trailingText)
-                    .font(BoardFont.font(10))
+                    .font(BoardFont.widgetSans(10))
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                    .fixedSize()
             }
             .frame(height: 16)
             if let statusMessage {
@@ -258,7 +271,7 @@ struct TokenWidgetView: View {
                             .fill(isUpstream ? statusAccent : Color.secondary.opacity(0.6))
                             .frame(width: 5.5, height: 5.5)
                         Text(statusMessage)
-                            .font(BoardFont.font(10.5, weight: .medium))
+                            .font(BoardFont.widgetSans(10.5, weight: .medium))
                             .foregroundStyle(isUpstream ? Color.primary.opacity(0.85) : Color.secondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
@@ -291,7 +304,7 @@ struct TokenWidgetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
                     .accessibilityHidden(true)
                 Text("TokenBoard")
-                    .font(BoardFont.font(12, weight: .semibold))
+                    .font(BoardFont.widgetSerif(12, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -301,7 +314,7 @@ struct TokenWidgetView: View {
             skeletonQuotaBlock
             Spacer(minLength: 8)
             Text(entry.snapshot == nil ? "打开 App 更新数据" : "长按编辑选择服务")
-                .font(BoardFont.font(10.5))
+                .font(BoardFont.widgetSans(10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -325,17 +338,22 @@ struct TokenWidgetView: View {
             .fill(Color.primary.opacity(0.08))
             .frame(width: width, height: height)
     }
-    private func header(_ name: String, timestampAtBottom: Bool, compactTimestamp: Bool = false) -> some View {
-        HStack(spacing: 5) {
+    private func header(_ name: String, timestampMode: HeaderTimestampMode) -> some View {
+        HStack(spacing: 4) {
             WidgetProviderIcon(asset: icon)
-            Text(name).font(BoardFont.font(12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            Text(name)
+                .font(BoardFont.widgetSerif(12, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
             Spacer(minLength: 2)
-            if !timestampAtBottom {
-                Text(compactTimestamp ? compactUpdateText : updateText)
-                    .font(BoardFont.font(10))
+            if timestampMode != .bottom {
+                Text(timestampMode == .compactTop ? compactUpdateText : updateText)
+                    .font(BoardFont.widgetSans(10))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
             }
         }.frame(height: 16)
     }
@@ -349,42 +367,52 @@ struct TokenWidgetView: View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 0)
             Text(windowDisplayTitle(window, providerID: providerID, stripTrackPrefix: stripTrackPrefix))
-                .font(BoardFont.font(12)).foregroundStyle(.secondary).lineLimit(1)
+                .font(BoardFont.widgetSans(12)).foregroundStyle(.secondary).lineLimit(1)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 if let n = QuotaDisplay.percentage(remaining: window.remaining, showUsed: entry.showUsed) {
-                    Text("\(n)").font(BoardTheme.number(34)).monospacedDigit()
-                    Text("%").font(BoardFont.font(12)).foregroundStyle(.secondary)
-                } else { Text("—").font(BoardTheme.number(34)) }
+                    Text("\(n)").font(BoardFont.widgetSerif(34)).monospacedDigit()
+                    Text("%").font(BoardFont.widgetSans(12)).foregroundStyle(.secondary)
+                } else { Text("—").font(BoardFont.widgetSerif(34)) }
                 Spacer()
-                Text(entry.showUsed ? "已用" : "剩余").font(BoardFont.font(10)).foregroundStyle(.secondary)
+                Text(entry.showUsed ? "已用" : "剩余").font(BoardFont.widgetSans(10)).foregroundStyle(.secondary)
             }.padding(.top, 3)
             if let f = QuotaDisplay.fraction(remaining: window.remaining, showUsed: entry.showUsed) {
                 SegmentedMeter(fraction: f, color: BoardTheme.quotaColor(remaining: window.remaining)).padding(.top, 9)
             }
             HStack {
-                Text("重置时间"); Spacer(minLength: 4)
-                resetText(window).lineLimit(1).minimumScaleFactor(0.65).multilineTextAlignment(.trailing)
+                Text("重置时间").fixedSize()
+                Spacer(minLength: 4)
+                resetText(window)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .multilineTextAlignment(.trailing)
             }.frame(maxWidth: .infinity, alignment: .trailing)
-                .font(BoardFont.font(10)).foregroundStyle(.secondary).padding(.top, 7)
+                .font(BoardFont.widgetSans(10)).foregroundStyle(.secondary).padding(.top, 7)
         }
     }
     private func windowRow(_ window: QuotaWindow, providerID: String, stripTrackPrefix: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .bottom, spacing: 2) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(windowDisplayTitle(window, providerID: providerID, stripTrackPrefix: stripTrackPrefix)
                         .replacingOccurrences(of: "额度", with: entry.showUsed ? "已用" : "剩余"))
-                        .font(BoardFont.font(11)).lineLimit(1).minimumScaleFactor(0.75)
-                    resetText(window).font(BoardFont.font(10)).lineLimit(1).minimumScaleFactor(0.7)
+                        .font(BoardFont.widgetSans(11)).lineLimit(1).minimumScaleFactor(0.75)
+                    resetText(window)
+                        .font(BoardFont.widgetSans(10))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 2)
                 if let n = QuotaDisplay.percentage(remaining: window.remaining, showUsed: entry.showUsed) {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {
-                        Text("\(n)").font(BoardTheme.number(24)).monospacedDigit()
-                        Text("%").font(BoardFont.font(10)).foregroundStyle(.secondary)
+                        Text("\(n)").font(BoardFont.widgetSerif(23)).monospacedDigit()
+                        Text("%").font(BoardFont.widgetSans(10)).foregroundStyle(.secondary)
                     }
-                } else { Text("—").font(BoardTheme.number(24)) }
+                    .fixedSize()
+                } else { Text("—").font(BoardFont.widgetSerif(23)).fixedSize() }
             }
             if let f = QuotaDisplay.fraction(remaining: window.remaining, showUsed: entry.showUsed) {
                 SegmentedMeter(fraction: f, color: BoardTheme.quotaColor(remaining: window.remaining))
@@ -410,21 +438,21 @@ struct TokenWidgetView: View {
         VStack(alignment: .leading, spacing: 3.5) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(group.title.isEmpty ? "额度" : group.title)
-                    .font(BoardFont.font(10.5, weight: .semibold))
+                    .font(BoardFont.widgetSerif(10.5, weight: .semibold))
                     .foregroundStyle(.primary.opacity(0.82))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
                 if showModeBadge {
                     Text(entry.showUsed ? "已用" : "剩余")
-                        .font(BoardFont.font(9.5))
+                        .font(BoardFont.widgetSans(9.5))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }
             }
             if group.windows.count == 1, let window = group.windows.first {
                 wideTrackCell(window, providerID: providerID)
             } else {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
                     ForEach(Array(group.windows.prefix(2))) { window in
                         compactTrackCell(window, providerID: providerID)
                     }
@@ -436,22 +464,25 @@ struct TokenWidgetView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(window.compactPeriodLabel(for: providerID))
-                    .font(BoardFont.font(10))
+                    .font(BoardFont.widgetSans(10))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
                 Spacer(minLength: 2)
                 if let n = QuotaDisplay.percentage(remaining: window.remaining, showUsed: entry.showUsed) {
                     HStack(alignment: .firstTextBaseline, spacing: 0.5) {
                         Text("\(n)")
-                            .font(BoardTheme.number(17))
+                            .font(BoardFont.widgetSerif(17))
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Text("%")
-                            .font(BoardFont.font(9))
+                            .font(BoardFont.widgetSans(9))
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize()
                 } else {
-                    Text("—").font(BoardTheme.number(17))
+                    Text("—").font(BoardFont.widgetSerif(17))
                 }
             }
             if let f = QuotaDisplay.fraction(remaining: window.remaining, showUsed: entry.showUsed) {
@@ -465,13 +496,14 @@ struct TokenWidgetView: View {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(window.compactPeriodLabel(for: providerID))
-                        .font(BoardFont.font(10))
+                        .font(BoardFont.widgetSans(10))
                         .foregroundStyle(.secondary)
                     Text("·")
-                        .font(BoardFont.font(9.5))
+                        .font(BoardFont.widgetSans(9.5))
                         .foregroundStyle(.tertiary)
                     resetText(window)
-                        .font(BoardFont.font(9.5))
+                        .font(BoardFont.widgetSans(9.5))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
                 .lineLimit(1)
@@ -480,14 +512,15 @@ struct TokenWidgetView: View {
                 if let n = QuotaDisplay.percentage(remaining: window.remaining, showUsed: entry.showUsed) {
                     HStack(alignment: .firstTextBaseline, spacing: 0.5) {
                         Text("\(n)")
-                            .font(BoardTheme.number(17))
+                            .font(BoardFont.widgetSerif(17))
                             .monospacedDigit()
                         Text("%")
-                            .font(BoardFont.font(9))
+                            .font(BoardFont.widgetSans(9))
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize()
                 } else {
-                    Text("—").font(BoardTheme.number(17))
+                    Text("—").font(BoardFont.widgetSerif(17))
                 }
             }
             if let f = QuotaDisplay.fraction(remaining: window.remaining, showUsed: entry.showUsed) {
@@ -511,7 +544,7 @@ struct TokenWidgetView: View {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(window.displayTitle(for: providerID)
                     .replacingOccurrences(of: "额度", with: entry.showUsed ? "已用" : "剩余"))
-                    .font(BoardFont.font(10))
+                    .font(BoardFont.widgetSans(10))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -519,14 +552,15 @@ struct TokenWidgetView: View {
                 if let n = QuotaDisplay.percentage(remaining: window.remaining, showUsed: entry.showUsed) {
                     HStack(alignment: .firstTextBaseline, spacing: 0.5) {
                         Text("\(n)")
-                            .font(BoardTheme.number(14))
+                            .font(BoardFont.widgetSerif(14))
                             .monospacedDigit()
                         Text("%")
-                            .font(BoardFont.font(9))
+                            .font(BoardFont.widgetSans(9))
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize()
                 } else {
-                    Text("—").font(BoardTheme.number(14))
+                    Text("—").font(BoardFont.widgetSerif(14))
                 }
             }
             if let f = QuotaDisplay.fraction(remaining: window.remaining, showUsed: entry.showUsed) {
@@ -538,11 +572,11 @@ struct TokenWidgetView: View {
         let isTraffic = balance.unit.uppercased() == "GB"
         return VStack(alignment: .leading, spacing: 6) {
             Spacer(minLength: 0)
-            Text(balance.caption).font(BoardFont.font(12)).foregroundStyle(.secondary).lineLimit(1)
+            Text(balance.caption).font(BoardFont.widgetSans(12)).foregroundStyle(.secondary).lineLimit(1)
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(entry.hideAmounts ? "••••" : balance.formattedValue).font(BoardTheme.number(isTraffic ? 27 : 34))
+                Text(entry.hideAmounts ? "••••" : balance.formattedValue).font(BoardFont.widgetSerif(isTraffic ? 27 : 34))
                     .lineLimit(1).minimumScaleFactor(0.6)
-                Text(balance.unit).font(BoardFont.font(12)).foregroundStyle(.secondary)
+                Text(balance.unit).font(BoardFont.widgetSans(12)).foregroundStyle(.secondary)
             }
             if isTraffic, let fraction = balance.remainingFraction {
                 SegmentedMeter(fraction: entry.hideAmounts ? 0 : fraction,
@@ -563,8 +597,8 @@ struct TokenWidgetView: View {
         }
     }
     private func infoRow(_ title: String, _ value: String) -> some View {
-        HStack { Text(title); Spacer(); Text(value).lineLimit(1).minimumScaleFactor(0.7) }
-            .font(BoardFont.font(10)).foregroundStyle(.secondary)
+        HStack { Text(title); Spacer(); Text(value).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7) }
+            .font(BoardFont.widgetSans(10)).foregroundStyle(.secondary)
     }
     private func resetText(_ window: QuotaWindow) -> Text {
         if let resetAt = window.resetAt, resetAt > entry.date {

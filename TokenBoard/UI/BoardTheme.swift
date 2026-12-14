@@ -91,6 +91,42 @@ enum BoardFont {
         Font(uiFont(size, weight: weight, family: .sans))
     }
 
+    /// 小组件专用固定字号字体：不随系统 Dynamic Type 放大，衬线体也不乘 1.044，避免在 2×2 固定方格内引发时间与数字截断。
+    static func widgetUIFont(_ size: CGFloat, weight: UIFont.Weight = .regular, family: Family = .sans) -> UIFont {
+        let axes: (serif: Double, figtree: Double)
+        if weight.rawValue >= UIFont.Weight.bold.rawValue { axes = (620, 700) }
+        else if weight.rawValue >= UIFont.Weight.semibold.rawValue { axes = (560, 605) }
+        else if weight.rawValue >= UIFont.Weight.medium.rawValue { axes = (500, 495) }
+        else { axes = (420, 425) }
+
+        let chinese = chineseFontName(weight)
+        let familyName = family == .sans ? sansFamily : serifFamily
+        let wght = family == .sans ? axes.figtree : axes.serif
+        let key = "widget:\(familyName):\(wght):\(chinese):\(size)" as NSString
+        if let cached = baseFontCache.object(forKey: key) {
+            return cached
+        }
+        var variations: [NSNumber: NSNumber] = [wghtAxis: NSNumber(value: wght)]
+        if family == .serif { variations[opszAxis] = 72 }
+        let fallback = UIFontDescriptor(name: chinese, size: size)
+        let descriptor = UIFontDescriptor(fontAttributes: [
+            UIFontDescriptor.AttributeName(rawValue: kCTFontFamilyNameAttribute as String): familyName,
+            UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): variations,
+            UIFontDescriptor.AttributeName.cascadeList: [fallback]
+        ])
+        let font = UIFont(descriptor: descriptor, size: size)
+        baseFontCache.setObject(font, forKey: key)
+        return font
+    }
+
+    static func widgetSerif(_ size: CGFloat, weight: UIFont.Weight = .regular) -> Font {
+        Font(widgetUIFont(size, weight: weight, family: .serif))
+    }
+
+    static func widgetSans(_ size: CGFloat, weight: UIFont.Weight = .regular) -> Font {
+        Font(widgetUIFont(size, weight: weight, family: .sans))
+    }
+
     static func mono(_ size: CGFloat, weight: UIFont.Weight = .regular) -> Font {
         let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
         let key = "\(weight.rawValue):\(size):\(category)" as NSString
