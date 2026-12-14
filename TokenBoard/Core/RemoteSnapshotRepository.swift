@@ -734,12 +734,20 @@ actor RemoteSnapshotRepository: SnapshotRepository {
             try Task.checkCancellation()
             guard let base = URL(string: candidate) else { continue }
             var endpoint = base.appending(path: "api/v1/snapshot")
+            var queryItems: [URLQueryItem] = []
             #if WIDGET_EXTENSION
-            endpoint.append(queryItems: [URLQueryItem(name: "widget", value: "1")])
+            queryItems.append(URLQueryItem(name: "widget", value: "1"))
+            #else
+            if T3Settings.isConfigured {
+                queryItems.append(URLQueryItem(name: "balances_only", value: "1"))
+            }
             #endif
-            if force, var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
-                comps.queryItems = [URLQueryItem(name: "force", value: "1")]
-                if let forcedURL = comps.url { endpoint = forcedURL }
+            if force {
+                queryItems.append(URLQueryItem(name: "force", value: "1"))
+            }
+            if !queryItems.isEmpty, var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
+                comps.queryItems = queryItems
+                if let updatedURL = comps.url { endpoint = updatedURL }
             }
             // 普通读请求有备用线路时快速切换。强刷和等待采集结束的请求保留完整预算。
             let fastFallback = partial && !force && index + 1 < candidates.count

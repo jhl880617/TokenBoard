@@ -44,6 +44,9 @@ struct ClaudeReplicaRootView: View {
     @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
     @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var dockHiddenTabsRaw = ""
+    @AppStorage(ClaudeFeaturePreference.startPageKey) private var startPageRaw = ClaudeStartPage.chat.rawValue
+    @AppStorage(ClaudeFeaturePreference.lastUsedTabKey) private var lastUsedDockTabRaw = ClaudeDockTab.chat.rawValue
+    @State private var appliedStartPage = false
 
     private var visibleDockTabs: [ClaudeDockTab] {
         ClaudeDockTab.visibleTabs(orderRaw: dockTabOrderRaw, hiddenRaw: dockHiddenTabsRaw)
@@ -105,6 +108,14 @@ struct ClaudeReplicaRootView: View {
         .onAppear {
             store.bootstrap()
             resolveOnboarding()
+            if !showsOnboarding && !appliedStartPage {
+                appliedStartPage = true
+                store.mode = ClaudeStartPage.resolve(
+                    raw: startPageRaw,
+                    lastUsedRaw: lastUsedDockTabRaw,
+                    visibleTabs: visibleDockTabs
+                )
+            }
             #if DEBUG
             // 验收用：直接停在第 N% 的抽屉进度，检查跟手中途的布局与是否有重影。
             let args = ProcessInfo.processInfo.arguments
@@ -292,6 +303,9 @@ struct ClaudeReplicaRootView: View {
             )
         }
         .onChange(of: store.mode) { oldMode, newMode in
+            if let tab = newMode.dockTab {
+                lastUsedDockTabRaw = tab.rawValue
+            }
             if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
                 codeSessionReturnStack.removeAll()
                 codeStore.leaveSession()

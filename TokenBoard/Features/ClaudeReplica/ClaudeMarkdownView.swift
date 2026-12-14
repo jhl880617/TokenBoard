@@ -256,19 +256,37 @@ private struct ClaudeTableBlock: View {
         max(header.count, rows.map(\.count).max() ?? 0)
     }
 
+    private var columnWidths: [CGFloat] {
+        guard columns > 0 else { return [] }
+        let maxColumnWidth: CGFloat = columns == 2 ? 236 : 210
+        let minColumnWidth: CGFloat = 56
+        return (0..<columns).map { col in
+            var maxUnits: CGFloat = 0
+            if col < header.count {
+                maxUnits = max(maxUnits, Self.visualUnits(header[col]))
+            }
+            for row in rows where col < row.count {
+                maxUnits = max(maxUnits, Self.visualUnits(row[col]))
+            }
+            let natural = ceil(maxUnits * 14.2) + 22
+            return min(maxColumnWidth, max(minColumnWidth, natural))
+        }
+    }
+
     var body: some View {
+        let widths = columnWidths
         ScrollView(.horizontal, showsIndicators: false) {
             Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(0..<columns, id: \.self) { c in
-                        cell(c < header.count ? header[c] : "", column: c, isHeader: true)
+                        cell(c < header.count ? header[c] : "", column: c, width: widths[c], isHeader: true)
                     }
                 }
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     Divider().gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         ForEach(0..<columns, id: \.self) { c in
-                            cell(c < row.count ? row[c] : "", column: c, isHeader: false)
+                            cell(c < row.count ? row[c] : "", column: c, width: widths[c], isHeader: false)
                         }
                     }
                 }
@@ -279,17 +297,38 @@ private struct ClaudeTableBlock: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
-    private func cell(_ s: String, column: Int, isHeader: Bool) -> some View {
+    private func cell(_ s: String, column: Int, width: CGFloat, isHeader: Bool) -> some View {
         let align = column < aligns.count ? aligns[column] : .leading
         return ClaudeInlineMarkdown.text(s, baseSize: 14, defaultWeight: isHeader ? .semibold : .regular)
             .foregroundStyle(ClaudePalette.ink)
+            .lineSpacing(3)
             .multilineTextAlignment(align.textAlignment)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: align.frameAlignment)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .frame(width: width, alignment: align.frameAlignment)
+            .frame(maxHeight: .infinity, alignment: align.frameAlignment)
             .background(isHeader ? ClaudePalette.warmSand.opacity(0.6) : ClaudePalette.surface)
+    }
+
+    private static func visualUnits(_ raw: String) -> CGFloat {
+        // 估算去除行内 Markdown 标记后的单行显示宽度，用于移动端半换行分列。
+        let stripped = raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        var units: CGFloat = 0
+        for scalar in stripped.unicodeScalars {
+            if scalar.value < 0x80 {
+                units += 0.56
+            } else {
+                units += 1.0
+            }
+        }
+        return units
     }
 }
 

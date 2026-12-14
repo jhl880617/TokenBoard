@@ -1135,12 +1135,60 @@ enum ClaudeLinkOpenMode: String, CaseIterable, Identifiable {
 }
 
 enum ClaudeFeaturePreference {
+    static let startPageKey = "claudeFeatureStartPage"
+    static let lastUsedTabKey = "claudeLastUsedDockTab"
     static let webSearchKey = "claudeFeatureWebSearch"
     static let autoScrollKey = "claudeFeatureAutoScroll"
     static let codeAutoHealthKey = "claudeFeatureCodeAutoHealth"
     static let toolAccessModeKey = "claudeFeatureToolAccessMode"
     static let codeDeviceNameKey = "claudeConnectorCodeDeviceName"
     static let codeEndpointKey = "claudeConnectorCodeEndpoint"
+}
+
+enum ClaudeStartPage: String, CaseIterable, Identifiable {
+    case lastUsed
+    case chat
+    case code
+    case usage
+    case projects
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .lastUsed: "上次使用的页面"
+        case .chat: "对话"
+        case .code: "Code"
+        case .usage: "用量"
+        case .projects: "项目"
+        }
+    }
+
+    var dockTab: ClaudeDockTab? {
+        switch self {
+        case .lastUsed: nil
+        case .chat: .chat
+        case .code: .code
+        case .usage: .usage
+        case .projects: .projects
+        }
+    }
+
+    static func resolve(
+        raw: String,
+        lastUsedRaw: String,
+        visibleTabs: [ClaudeDockTab]
+    ) -> ClaudeReplicaMode {
+        let choice = ClaudeStartPage(rawValue: raw) ?? .chat
+        let targetTab: ClaudeDockTab? = switch choice {
+        case .lastUsed: ClaudeDockTab(rawValue: lastUsedRaw)
+        default: choice.dockTab
+        }
+        if let targetTab, visibleTabs.contains(targetTab) {
+            return targetTab.rootMode
+        }
+        return visibleTabs.first?.rootMode ?? .chat
+    }
 }
 
 enum ClaudeToolAccessMode: String, CaseIterable, Identifiable {

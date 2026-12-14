@@ -391,6 +391,8 @@ class SnapshotSource:
         self.fx_store = FxRateStore(self.config_dir, lock=self._price_lock)
         self._collect_lock = threading.Lock()
         self._sources = SourceCache()
+        self._balance_lock = threading.Lock()
+        self._balance_sources = SourceCache()
         self._active = None
         self._queued = None
         self._published = None
@@ -415,6 +417,65 @@ class SnapshotSource:
 
     def read(self, *, force=False):
         return self._request(force, partial=False)
+
+    def _balance_jobs(self):
+        jobs = {}
+        if self.source_store.local_proxy_enabled():
+            jobs["balance:workbuddy"] = Source(collect_workbuddy_status, 10, 3)
+        for name, fetch in self.source_store.fetchers().items():
+            jobs["balance:" + name] = Source(
+                fetch, 300, 12,
+                lambda item: item.get("remainingAmount") is not None or item.get("observedAt") is not None,
+            )
+        return jobs
+
+    def read_balances_only(self, *, force=False):
+        """Fast lightweight snapshot when T3 owns usage/quotas (collects only balance:* sources)."""
+        now = datetime.now(timezone.utc)
+        jobs = self._balance_jobs()
+        if not jobs:
+            return {
+                "generatedAt": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "isDemo": False,
+                "accounts": [],
+                "balances": [],
+                "usage": [],
+                "timeZone": getattr(TZ, "key", str(TZ)),
+            }
+        with self._balance_lock:
+            final_values, final_stale = {}, []
+            for values, pending, stale in self._balance_sources.collect(jobs, force=force):
+                final_values, final_stale = values, stale
+                if not pending:
+                    break
+        wb_balance, _ = final_values.get("balance:workbuddy") or (None, None)
+        balances, match_keys = [], []
+        for key, value in final_values.items():
+            if not key.startswith("balance:") or value is None:
+                continue
+            item = wb_balance if key == "balance:workbuddy" else value
+            if item is None:
+                continue
+            balance = dict(item)
+            match_key = balance.pop("matchKey", None)
+            if match_key and match_key not in match_keys:
+                match_keys.append(match_key)
+            if key in final_stale and balance.get("observedAt"):
+                balance["caption"] = balance.get("caption", "") + " · 上次成功"
+            balances.append(balance)
+        result = {
+            "generatedAt": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "isDemo": False,
+            "accounts": [],
+            "balances": balances,
+            "usage": [],
+            "timeZone": getattr(TZ, "key", str(TZ)),
+        }
+        if match_keys:
+            result["matchKeys"] = match_keys
+        if final_stale:
+            result["staleSources"] = final_stale
+        return result
 
     def _request(self, force, partial, follow=False):
         with self._lock:
@@ -481,6 +542,8 @@ class SnapshotSource:
         self._invalidate("usage:")
 
     def invalidate_sources_cache(self):
+        with self._balance_lock:
+            self._balance_sources.invalidate("balance:")
         self._invalidate("balance:")
 
     def _invalidate(self, prefix):
@@ -825,7 +888,7 @@ class SnapshotSource:
             readers.append((name, reader))
         for name, reader in readers:
             if reader is not None:
-                jobs["usage:" + name] = Source(lambda reader=reader: list(reader.records(now)), 3, 12)
+                jobs["usage:" + name] = Source(lambda reader=reader: list(reader.records(now)), 30, 25)
         return jobs
 
     def _refresh(self, *, force: bool = False):
@@ -1159,7 +1222,10 @@ def make_handler(source, secret, chat_store=None):
                 partial = self.headers.get("X-TokenBoard-Partial")
                 allows_cache = self.headers.get("X-TokenBoard-Stale-OK") == "1"
                 is_widget_snapshot = path == "/api/v1/snapshot" and qs.get("widget") == ["1"]
-                if partial == "1" and allows_cache and hasattr(source, "read_partial") and not is_widget_snapshot:
+                balances_only = (qs.get("balances_only") or [""])[0].strip().lower() in ("1", "true", "yes")
+                if balances_only and not is_widget_snapshot and hasattr(source, "read_balances_only"):
+                    snapshot = source.read_balances_only(force=force)
+                elif partial == "1" and allows_cache and hasattr(source, "read_partial") and not is_widget_snapshot:
                     snapshot = source.read_partial(force=force)
                 elif partial == "0" and not force and not is_widget_snapshot and hasattr(source, "read_settled"):
                     snapshot = source.read_settled()
@@ -1664,14 +1730,17 @@ def main(*, host: str | None = None, port: int | None = None):
 
     def archive_loop():
         while True:
+            t3_installed = False
             try:
                 source.remote_catalog.sync_if_stale_async(source.invalidate_cache)
                 source.fx_store.sync_if_stale_async(source.invalidate_cache)
-                source.read()
+                t3_installed = bool(t3_pairing.status().get("installed"))
+                if not t3_installed:
+                    source.read()
             except Exception:
                 # The API retries and reports unavailable if archival still fails.
                 pass
-            time.sleep(60)
+            time.sleep(1800 if t3_installed else 900)
 
     config = DaemonConfigStore()
     cfg = config.load()

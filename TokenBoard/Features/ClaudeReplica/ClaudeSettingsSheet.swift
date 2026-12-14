@@ -505,10 +505,24 @@ struct ClaudePrivacyPage: View {
 struct ClaudeFeaturesPage: View {
     @Bindable var store: ClaudeChatStore
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(ClaudeFeaturePreference.startPageKey) private var startPageRaw = ClaudeStartPage.chat.rawValue
+    @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
+    @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var dockHiddenTabsRaw = ""
     @AppStorage(ClaudeFeaturePreference.webSearchKey) private var webSearchEnabled = true
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
     @AppStorage(ClaudeFeaturePreference.codeAutoHealthKey) private var codeAutoHealth = true
     @AppStorage(ClaudeFeaturePreference.toolAccessModeKey) private var toolAccessModeRaw = ClaudeToolAccessMode.auto.rawValue
+
+    private var startPage: ClaudeStartPage {
+        ClaudeStartPage(rawValue: startPageRaw) ?? .chat
+    }
+
+    private var availableStartPages: [ClaudeStartPage] {
+        let visible = Set(ClaudeDockTab.visibleTabs(orderRaw: dockTabOrderRaw, hiddenRaw: dockHiddenTabsRaw))
+        return ClaudeStartPage.allCases.filter { option in
+            option == .lastUsed || option == startPage || option.dockTab.map { visible.contains($0) } == true
+        }
+    }
 
     private var toolAccessMode: ClaudeToolAccessMode {
         ClaudeToolAccessMode(rawValue: toolAccessModeRaw) ?? .auto
@@ -517,6 +531,48 @@ struct ClaudeFeaturesPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 14) {
+                    Text("起始页面")
+                        .font(BoardFont.sans(16.5))
+                        .foregroundStyle(ClaudePalette.ink)
+                    Spacer(minLength: 10)
+                    Menu {
+                        ForEach(availableStartPages) { option in
+                            Button {
+                                ClaudeHaptics.impact()
+                                startPageRaw = option.rawValue
+                            } label: {
+                                if startPage == option {
+                                    Label(option.title, image: "ClaudeIconCheck")
+                                } else {
+                                    Text(option.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(startPage.title)
+                                .font(BoardFont.sans(15.5))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            ClaudeGlyph.upDown.sized(14)
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .menuOrder(.fixed)
+                }
+                .padding(.horizontal, 20)
+                .frame(minHeight: 54)
+                .claudeCard()
+
+                Text("选择打开 TokenBoard 时的起始页面。")
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 18)
+
                 VStack(spacing: 0) {
                     featureToggleRow(
                         icon: ClaudeGlyph.globe.image,

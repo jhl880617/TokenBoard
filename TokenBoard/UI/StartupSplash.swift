@@ -43,30 +43,35 @@ struct StartupSplash: View {
             let markSize = 41 + ((destination?.width ?? 30) - 41) * movement
 
             ZStack {
-                Color("SplashLaunchBackground").opacity(1 - progress)
+                Color("SplashLaunchBackground").opacity(1 - (destination == nil ? Double(movement) : progress))
 
                 Image("TokenBoardLaunchLockup")
                     .interpolation(.none)
+                    .scaleEffect(destination == nil ? 1 - 0.05 * movement : 1)
                     .position(x: center.x, y: startY)
-                    .opacity(progress == 0 ? 1 : 0)
+                    .opacity(destination == nil ? Double(1 - movement) : (progress == 0 ? 1 : 0))
 
-                Image("TokenBoardLaunchWordmark")
-                    .position(x: center.x + 25.5, y: center.y)
-                    .opacity(progress == 0 ? 0 : 1 - min(1, progress / 0.28))
+                if destination != nil {
+                    Image("TokenBoardLaunchWordmark")
+                        .position(x: center.x + 25.5, y: center.y)
+                        .opacity(progress == 0 ? 0 : 1 - min(1, progress / 0.28))
+                }
 
                 Image("TokenBoardLaunchFooter")
                     .position(x: center.x, y: geometry.size.height - 64.5)
                     .opacity(1 - min(1, progress / 0.48))
 
-                Image("TokenBoardLaunchMark")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: markSize, height: markSize)
-                    .position(
-                        x: startX + (endX - startX) * movement,
-                        y: startY + (endY - startY) * movement
-                    )
-                    .opacity(progress == 0 ? 0 : (destination == nil ? 1 - progress : 1))
+                if destination != nil {
+                    Image("TokenBoardLaunchMark")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: markSize, height: markSize)
+                        .position(
+                            x: startX + (endX - startX) * movement,
+                            y: startY + (endY - startY) * movement
+                        )
+                        .opacity(progress == 0 ? 0 : 1)
+                }
             }
         }
         .ignoresSafeArea()
