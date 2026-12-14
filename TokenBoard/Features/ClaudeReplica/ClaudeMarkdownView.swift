@@ -36,7 +36,7 @@ struct ClaudeMarkdownView: View, Equatable {
                     _ = ClaudeCodeHighlighter.highlightCached(code, language: lang)
                 case .table(let header, _, let rows):
                     for cell in header {
-                        ClaudeInlineMarkdown.prewarm(cell, baseSize: 14, defaultWeight: .semibold)
+                        ClaudeInlineMarkdown.prewarm(cell, baseSize: 13, defaultWeight: .semibold)
                     }
                     for row in rows {
                         for cell in row {
@@ -251,16 +251,19 @@ private struct ClaudeTableBlock: View {
     let header: [String]
     let aligns: [ClaudeTableAlign]
     let rows: [[String]]
+    @State private var availableWidth: CGFloat = 372
 
     private var columns: Int {
         max(header.count, rows.map(\.count).max() ?? 0)
     }
 
-    private var columnWidths: [CGFloat] {
+    private func columnWidths(for containerWidth: CGFloat) -> [CGFloat] {
         guard columns > 0 else { return [] }
-        let maxColumnWidth: CGFloat = columns == 2 ? 236 : 210
-        let minColumnWidth: CGFloat = 56
-        return (0..<columns).map { col in
+        let minColumnWidth: CGFloat = 60
+        let maxColumnWidth: CGFloat = columns == 2
+            ? min(270, max(210, floor(containerWidth * 0.66)))
+            : 215
+        var widths = (0..<columns).map { col -> CGFloat in
             var maxUnits: CGFloat = 0
             if col < header.count {
                 maxUnits = max(maxUnits, Self.visualUnits(header[col]))
@@ -268,55 +271,103 @@ private struct ClaudeTableBlock: View {
             for row in rows where col < row.count {
                 maxUnits = max(maxUnits, Self.visualUnits(row[col]))
             }
-            let natural = ceil(maxUnits * 14.2) + 22
+            let natural = ceil(maxUnits * 14.0) + 24
             return min(maxColumnWidth, max(minColumnWidth, natural))
         }
+        let total = widths.reduce(0, +)
+        if total < containerWidth, total > 0 {
+            let extra = containerWidth - total
+            for i in widths.indices {
+                widths[i] += floor(extra * (widths[i] / total))
+            }
+            let remainder = containerWidth - widths.reduce(0, +)
+            if let last = widths.indices.last {
+                widths[last] += remainder
+            }
+        }
+        return widths
     }
 
     var body: some View {
-        let widths = columnWidths
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
+        let widths = columnWidths(for: availableWidth)
+        let totalWidth = widths.reduce(0, +)
+        ScrollView(.horizontal, showsIndicators: totalWidth > availableWidth + 2) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
                     ForEach(0..<columns, id: \.self) { c in
                         cell(c < header.count ? header[c] : "", column: c, width: widths[c], isHeader: true)
                     }
                 }
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                    GridRow {
+                .frame(width: totalWidth, alignment: .leading)
+                .background(ClaudePalette.warmSand.opacity(0.6))
+
+                Rectangle()
+                    .fill(ClaudePalette.border)
+                    .frame(width: totalWidth, height: 1)
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(ClaudePalette.border.opacity(0.6))
+                            .frame(width: totalWidth, height: 0.5)
+                    }
+                    HStack(alignment: .top, spacing: 0) {
                         ForEach(0..<columns, id: \.self) { c in
                             cell(c < row.count ? row[c] : "", column: c, width: widths[c], isHeader: false)
                         }
                     }
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(ClaudePalette.surface)
                 }
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(ClaudePalette.border, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .fixedSize(horizontal: false, vertical: true)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .background(ClaudePalette.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(ClaudePalette.border, lineWidth: 1)
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if width > 0, abs(width - availableWidth) > 1 {
+                availableWidth = width
+            }
+        }
     }
 
     private func cell(_ s: String, column: Int, width: CGFloat, isHeader: Bool) -> some View {
         let align = column < aligns.count ? aligns[column] : .leading
-        return ClaudeInlineMarkdown.text(s, baseSize: 14, defaultWeight: isHeader ? .semibold : .regular)
-            .foregroundStyle(ClaudePalette.ink)
-            .lineSpacing(3)
+        return ClaudeInlineMarkdown.text(s, baseSize: isHeader ? 13 : 14, defaultWeight: isHeader ? .semibold : .regular)
+            .foregroundStyle(isHeader ? ClaudePalette.secondaryInk : ClaudePalette.ink)
+            .lineSpacing(isHeader ? 2 : 3)
             .multilineTextAlignment(align.textAlignment)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, isHeader ? 8 : 9)
             .frame(width: width, alignment: align.frameAlignment)
-            .frame(maxHeight: .infinity, alignment: align.frameAlignment)
-            .background(isHeader ? ClaudePalette.warmSand.opacity(0.6) : ClaudePalette.surface)
     }
 
     private static func visualUnits(_ raw: String) -> CGFloat {
-        // 估算去除行内 Markdown 标记后的单行显示宽度，用于移动端半换行分列。
-        let stripped = raw
+        // 去除行内 Markdown 链接 URL 与强调标记后估算单行宽度，避免链接列被撑宽。
+        var visible = ""
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            if raw[index] == "[",
+               let closeBracket = raw[raw.index(after: index)...].firstIndex(of: "]") {
+                let afterBracket = raw.index(after: closeBracket)
+                if afterBracket < raw.endIndex, raw[afterBracket] == "(",
+                   let closeParen = raw[raw.index(after: afterBracket)...].firstIndex(of: ")") {
+                    visible.append(contentsOf: raw[raw.index(after: index)..<closeBracket])
+                    index = raw.index(after: closeParen)
+                    continue
+                }
+            }
+            visible.append(raw[index])
+            index = raw.index(after: index)
+        }
+        let stripped = visible
             .replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "__", with: "")
             .replacingOccurrences(of: "`", with: "")
