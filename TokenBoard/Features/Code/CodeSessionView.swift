@@ -121,7 +121,7 @@ struct CodeSessionView: View {
                 transcriptLanded = true
             }
         }
-        .contentMargins(.top, topInset + 48, for: .scrollContent)
+        .contentMargins(.top, topInset + 56, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .onTapGesture {
             isComposerFocused = false

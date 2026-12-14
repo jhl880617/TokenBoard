@@ -802,11 +802,25 @@ struct ClaudeReplicaRootView: View {
             ZStack(alignment: .leading) {
                 ClaudePalette.canvas.ignoresSafeArea()
 
+                // 放在未加任何安全区补偿的根 ZStack 内，稳定测量 SwiftUI 实际安全区是否塌缩。
+                ClaudeWindowSafeAreaReader { compensation, winInsets in
+                    if abs(safeAreaCompensation.top - compensation.top) > 0.5 ||
+                       abs(safeAreaCompensation.bottom - compensation.bottom) > 0.5 {
+                        safeAreaCompensation = compensation
+                    }
+                    if abs(windowSafeAreaInsets.top - winInsets.top) > 0.5 ||
+                       abs(windowSafeAreaInsets.bottom - winInsets.bottom) > 0.5 {
+                        windowSafeAreaInsets = winInsets
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
                 ZStack(alignment: .leading) {
                     ClaudePalette.sidebar.ignoresSafeArea()
                     ClaudeSidebarView(store: store, onNavigate: closeSidebarAndNavigate)
-                    .padding(.top, safeAreaCompensation.top)
-                    .padding(.bottom, safeAreaCompensation.bottom)
+                    .safeAreaPadding(.top, safeAreaCompensation.top)
+                    .safeAreaPadding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: sidebarWidth)
                     Color.black.opacity(sidebarShade)
                         .ignoresSafeArea()
@@ -821,20 +835,8 @@ struct ClaudeReplicaRootView: View {
                     viewportWidth: viewportWidth, insets: effectiveInsets, progress: progress,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
-                    .padding(.top, safeAreaCompensation.top)
-                    .padding(.bottom, safeAreaCompensation.bottom)
-                    .background {
-                        ClaudeWindowSafeAreaReader { compensation, winInsets in
-                            if abs(safeAreaCompensation.top - compensation.top) > 0.5 ||
-                               abs(safeAreaCompensation.bottom - compensation.bottom) > 0.5 {
-                                safeAreaCompensation = compensation
-                            }
-                            if abs(windowSafeAreaInsets.top - winInsets.top) > 0.5 ||
-                               abs(windowSafeAreaInsets.bottom - winInsets.bottom) > 0.5 {
-                                windowSafeAreaInsets = winInsets
-                            }
-                        }
-                    }
+                    .safeAreaPadding(.top, safeAreaCompensation.top)
+                    .safeAreaPadding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .modifier(ClaudePaneCornerMask(
@@ -1243,7 +1245,7 @@ private struct ClaudeRecentConversationAccessory: View, Animatable {
         }
         .claudeJoinedCapsule()
         .frame(height: 48)
-        .padding(.top, -2)
+        .padding(.top, 2)
         .padding(.trailing, 20)
     }
 }
@@ -1472,8 +1474,20 @@ private struct ClaudeWindowSafeAreaReader: UIViewRepresentable {
             guard let window, bounds.height > 1 else { return }
             let winInsets = window.safeAreaInsets
             let statusBarTop = window.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
-            let expectedTop = max(winInsets.top, statusBarTop)
-            let expectedBottom = winInsets.bottom
+            let isPortrait = window.bounds.height > window.bounds.width
+            let minPortraitTop: CGFloat = {
+                guard isPortrait else { return 0 }
+                let w = round(window.bounds.width)
+                let h = round(window.bounds.height)
+                // iPhone Air (420×912pt) 灵动岛位置更靠下，原生顶部安全区为 68pt，高于常规机型的 54/59/62pt。
+                if w == 420 && h == 912 { return 68 }
+                if (w == 402 && h == 874) || (w == 440 && h == 956) { return 62 }
+                if (w == 393 && h == 852) || (w == 430 && h == 932) { return 59 }
+                return 0
+            }()
+            let minPortraitBottom: CGFloat = (isPortrait && minPortraitTop > 0) ? 34 : 0
+            let expectedTop = max(winInsets.top, statusBarTop, minPortraitTop)
+            let expectedBottom = max(winInsets.bottom, minPortraitBottom)
             let frameInWindow = convert(bounds, to: window)
             let topDeficit = max(0, expectedTop - frameInWindow.minY)
             let bottomClearance = max(0, window.bounds.height - frameInWindow.maxY)

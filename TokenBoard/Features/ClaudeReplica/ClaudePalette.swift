@@ -949,7 +949,7 @@ struct ClaudeTopHeaderBackdrop: View {
     let topInset: CGFloat
 
     var body: some View {
-        let totalHeight = max(1, topInset + 76)
+        let totalHeight = max(1, topInset + 80)
         ClaudeProgressiveHeaderBlur()
             .frame(height: totalHeight)
             .offset(y: -topInset)
@@ -1048,7 +1048,7 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         }
         .frame(height: 48)
         .padding(.horizontal, 20)
-        .padding(.top, -2)
+        .padding(.top, 2)
         .padding(.bottom, 8)
         .background {
             if showsBlurBackdrop {
