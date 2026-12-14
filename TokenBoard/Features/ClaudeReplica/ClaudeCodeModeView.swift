@@ -1330,52 +1330,53 @@ struct ClaudeCodeModeView: View {
     }
 
     private var emptyStateCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Group {
             if let error = codeStore.statusError, codeStore.sessions.isEmpty {
-                Text("暂时无法载入会话")
-                    .font(BoardFont.sans(16, weight: .medium))
-                    .foregroundStyle(ClaudePalette.ink)
-                Text(error)
-                    .font(BoardFont.sans(13.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                Button("重新连接") { Task { await codeStore.refreshAll() } }
-                    .font(BoardFont.sans(14, weight: .medium))
-                    .foregroundStyle(BoardTheme.accent)
+                ClaudeEmptyStateView(
+                    icon: .wifi,
+                    iconTint: BoardTheme.accent,
+                    title: "无法连接电脑",
+                    message: T3ClientError.sanitizeText(error),
+                    style: .card,
+                    primaryTitle: "重新连接",
+                    primaryAction: { Task { await codeStore.refreshAll() } },
+                    secondaryTitle: "检查连接设置",
+                    secondaryAction: { openConnectors() }
+                )
             } else if let projectFilter,
                       let option = projectOptions.first(where: { $0.id == projectFilter }) {
-                Text("「\(option.title)」下没有会话")
-                    .font(BoardFont.sans(16, weight: .medium))
-                    .foregroundStyle(ClaudePalette.ink)
-                Text("换一个项目，或点右下角「新建会话」。")
-                    .font(BoardFont.sans(13.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+                ClaudeEmptyStateView(
+                    icon: .folder,
+                    title: "「\(option.title)」下暂无会话",
+                    message: "可以切换其他项目，或点击右下角新建会话。",
+                    style: .card,
+                    primaryTitle: "新建会话",
+                    primaryAction: { showsNewSession = true }
+                )
             } else if !searchQuery.isEmpty {
-                Text("没有符合当前条件的会话")
-                    .font(BoardFont.sans(16, weight: .medium))
-                    .foregroundStyle(ClaudePalette.ink)
-                Text("可以清空搜索关键词或切换项目。")
-                    .font(BoardFont.sans(13.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                Button("重置筛选条件") {
-                    ClaudeHaptics.impact()
-                    searchQuery = ""
-                    projectFilter = nil
-                    isSearching = false
-                }
-                .font(BoardFont.sans(14, weight: .medium))
-                .foregroundStyle(BoardTheme.accent)
+                ClaudeEmptyStateView(
+                    icon: .search,
+                    title: "未找到匹配的会话",
+                    message: "可以清空搜索关键词或切换其他项目。",
+                    style: .card,
+                    primaryTitle: "重置筛选",
+                    primaryAction: {
+                        searchQuery = ""
+                        projectFilter = nil
+                        isSearching = false
+                    }
+                )
             } else {
-                Text("暂无已同步的编程会话")
-                    .font(BoardFont.sans(16, weight: .medium))
-                    .foregroundStyle(ClaudePalette.ink)
-                Text("点击右下角「新建会话」，或在 Mac 的 T3 里打开一个会话，这里会实时同步。")
-                    .font(BoardFont.sans(13.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .lineSpacing(3)
+                ClaudeEmptyStateView(
+                    icon: .code,
+                    title: "暂无已同步的编程会话",
+                    message: "点击右下角新建会话，或在 Mac 的 T3 中打开会话即可实时同步。",
+                    style: .card,
+                    primaryTitle: "新建会话",
+                    primaryAction: { showsNewSession = true }
+                )
             }
         }
-        .padding(18)
-        .claudeCard()
     }
 
     private func statusPill(_ text: String, tint: Color) -> some View {

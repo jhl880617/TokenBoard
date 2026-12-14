@@ -22,9 +22,13 @@ struct CodeArchivedSheet: View {
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
                 if archived.isEmpty {
-                    Text("没有已归档的会话")
-                        .font(BoardFont.sans(14))
-                        .foregroundStyle(ClaudePalette.placeholderInk)
+                    ClaudeEmptyStateView(
+                        icon: .archive,
+                        title: "暂无已归档的会话",
+                        message: "长按会话并选择归档后，会话会收纳在这里。",
+                        style: .plain
+                    )
+                    .padding(.horizontal, 20)
                 }
             }
             .appTitledHeader("已归档", leadingLabel: "关闭已归档") { EmptyView() }

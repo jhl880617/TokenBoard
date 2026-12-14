@@ -24,21 +24,47 @@ enum T3ClientError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "T3 地址无效。"
+            return "连接地址无效，请检查网络配置。"
         case .httpStatus(let code, let detail):
-            if code == 401 || code == 403 {
-                return "T3 鉴权失败（\(code)），请重新配对。"
-            }
-            return detail.isEmpty ? "T3 请求失败（HTTP \(code)）" : detail
+            return Self.sanitizedHTTPMessage(code: code, detail: detail)
         case .unsupportedProtocol(let version):
             return "T3 协议版本不匹配（服务端 \(version.map(String.init) ?? "未知")，需要 2）。"
         case .notConnected:
-            return "尚未连接 T3。"
+            return "无法连接 Mac，请确认电脑已开机并保持网络畅通。"
         case .serverFailure(let detail):
-            return "T3 返回错误：\(detail)"
+            let clean = Self.sanitizeText(detail)
+            return clean.isEmpty ? "服务暂时无法处理请求，请稍后重试。" : "服务返回异常：\(clean)"
         case .connectionClosed:
-            return "T3 连接已断开。"
+            return "与 Mac 的连接已断开，请确认电脑在线后重试。"
         }
+    }
+
+    static func sanitizedHTTPMessage(code: Int, detail: String) -> String {
+        if code == 401 || code == 403 {
+            return "鉴权已失效，请重新配对。"
+        }
+        if (502...530).contains(code) || code == 0 {
+            return "无法连接 Mac，请确认电脑已开机并保持网络畅通。"
+        }
+        let clean = sanitizeText(detail)
+        if !clean.isEmpty {
+            return clean
+        }
+        return "暂时无法连接，请稍后重试。"
+    }
+
+    static func sanitizeText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        let htmlSignals = ["<!doctype", "<html", "<head", "<body", "<title", "<script", "cloudflare tunnel", "error code 5"]
+        if htmlSignals.contains(where: { lower.contains($0) }) {
+            return ""
+        }
+        if trimmed.count > 140 || trimmed.contains("\n") {
+            return ""
+        }
+        return trimmed
     }
 }
 

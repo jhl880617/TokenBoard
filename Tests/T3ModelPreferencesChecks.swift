@@ -160,6 +160,17 @@ struct T3ModelPreferencesChecks {
         precondition(T3Mapping.autoResumeLimitedThreads(config: autoConfig) == true)
         precondition(T3Mapping.autoResumeSettingPatch(true).t3Bool("autoResumeLimitedThreads") == true)
 
+        // 已卸载或禁用的内置提供商（如卸载后的 OpenCode）不应出现在订阅额度中
+        let ghostOpenCodeConfig = try decode(#"""
+        {
+          "providers": [
+            {"instanceId":"codex","driver":"codex","enabled":true,"installed":true,"status":"ready","usageLimits":{"windows":[{"label":"Session","usedPercent":20}]}},
+            {"instanceId":"opencode","driver":"opencode","enabled":false,"installed":false,"status":"unavailable","usageLimits":{"needsUsageAccess":true}}
+          ]
+        }
+        """#)
+        precondition(T3Mapping.usageLimitAccounts(config: ghostOpenCodeConfig).map(\.id) == ["codex"])
+
         print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批、任务定义、子代理与限额自动继续检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
     }

@@ -65,14 +65,17 @@ enum SnapshotRequest {
         switch error {
         case ConnectionError.invalid: return "连接地址无效，请检查数据连接。"
         case ConnectionError.keychain: return "无法读取访问密钥，请检查数据连接。"
-        case ConnectionError.unauthorized: return "认证失败，请检查访问密钥。"
-        case ConnectionError.forbidden: return "服务拒绝访问（403），请检查网络或入口规则。"
-        case ConnectionError.server(let status): return "服务暂时无法响应（\(status)）。"
-        case ConnectionError.badResponse: return "服务返回的响应无效。"
-        case ConnectionError.invalidData, is DecodingError: return "服务返回的数据无法解析。"
-        case let error as URLError where error.code == .timedOut: return "连接超时，请检查网络。"
-        case is URLError: return "无法连接服务，请检查网络。"
-        default: return "刷新失败，请稍后重试。"
+        case ConnectionError.unauthorized: return "认证已失效，请重新配对或检查访问密钥。"
+        case ConnectionError.forbidden: return "服务拒绝访问，请检查网络或入口规则。"
+        case ConnectionError.server(let status) where (502...530).contains(status):
+            return "无法连接 Mac，请确认电脑已开机并保持网络畅通。"
+        case ConnectionError.server:
+            return "服务暂时无法响应，请稍后重试。"
+        case ConnectionError.badResponse: return "服务返回异常，请稍后重试。"
+        case ConnectionError.invalidData, is DecodingError: return "数据格式暂时无法解析，请稍后重试。"
+        case let error as URLError where error.code == .timedOut: return "连接超时，请确认 Mac 已开机并检查网络。"
+        case is URLError: return "无法连接 Mac，请确认电脑已开机并保持网络畅通。"
+        default: return "暂时无法刷新，请稍后重试。"
         }
     }
 }

@@ -13,7 +13,7 @@ struct CodeScheduledTasksSheet: View {
             ScrollView {
                 LazyVStack(spacing: 10) {
                     if let error = store.scheduledTaskError, !error.isEmpty {
-                        Text(error)
+                        Text(T3ClientError.sanitizeText(error))
                             .font(BoardFont.sans(13))
                             .foregroundStyle(ClaudePalette.destructive)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -30,9 +30,13 @@ struct CodeScheduledTasksSheet: View {
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
                 if store.scheduledTasks.isEmpty && store.scheduledTaskError == nil {
-                    Text("Mac 上还没有定时任务")
-                        .font(BoardFont.sans(14))
-                        .foregroundStyle(ClaudePalette.placeholderInk)
+                    ClaudeEmptyStateView(
+                        icon: .history,
+                        title: "暂无定时任务",
+                        message: "点击右上角新建，或在 Mac 的 T3 中创建定时任务。",
+                        style: .plain
+                    )
+                    .padding(.horizontal, 20)
                 }
             }
             .appTitledHeader("定时任务", leadingLabel: "关闭定时任务") {

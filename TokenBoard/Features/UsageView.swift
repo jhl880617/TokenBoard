@@ -676,15 +676,16 @@ struct UsageInsightsCard: View {
     }
 }
 
-/// 系统的空状态视图默认用 SF 字体，英文和数字会和 App 其他地方不一样，这里换成 App 字体。
+/// 统一使用 Claude 风格空状态卡片，保持与全 App 一致的暖纸质感。
 private struct BoardUnavailable: View {
     let title: String
     var message: String? = nil
     var body: some View {
-        ContentUnavailableView {
-            Label { Text(title).font(BoardType.cardTitle) } icon: { ClaudeGlyph.chart.sized(18) }
-        } description: {
-            if let message { Text(message).font(BoardType.body) }
-        }
+        ClaudeEmptyStateView(
+            icon: .chart,
+            title: title,
+            message: message,
+            style: .card
+        )
     }
 }

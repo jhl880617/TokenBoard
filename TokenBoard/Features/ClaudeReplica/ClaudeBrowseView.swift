@@ -361,11 +361,16 @@ struct ClaudeBrowseView: View {
                     Color.clear
                 }
             } else if sessions.isEmpty && searchQuery.isEmpty, let error = store.sessionListError {
-                VStack(spacing: 12) {
-                    Text(error).multilineTextAlignment(.center)
-                    Button("重试") { Task { await store.refreshSessions(silent: true) } }
-                }
-                .padding(.horizontal, 28)
+                ClaudeEmptyStateView(
+                    icon: .wifi,
+                    iconTint: BoardTheme.accent,
+                    title: "暂时无法载入会话",
+                    message: T3ClientError.sanitizeText(error),
+                    style: .plain,
+                    primaryTitle: "重试",
+                    primaryAction: { Task { await store.refreshSessions(silent: true) } }
+                )
+                .padding(.horizontal, 20)
             } else if sessions.isEmpty {
                 if page.projectID != nil {
                     emptyState(icon: .chat, title: "开始新的项目对话", subtitle: "此项目中的会话将显示在这里。")
@@ -524,20 +529,13 @@ struct ClaudeBrowseView: View {
     }
 
     private func emptyState(icon: ClaudeGlyph, title: String, subtitle: String? = nil) -> some View {
-        VStack(spacing: 6) {
-            icon.sized(ClaudeGlyph.Size.emphasis)
-                .foregroundStyle(ClaudePalette.secondaryInk)
-                .frame(width: 48, height: 48)
-                .background(ClaudePalette.composerPlusFill, in: Circle())
-                .offset(y: 1)
-                .padding(.bottom, 12)
-                .accessibilityHidden(true)
-            Text(title).font(BoardFont.sans(16))
-            if let subtitle { Text(subtitle).font(BoardFont.sans(14)) }
-        }
-        .foregroundStyle(ClaudePalette.placeholderInk)
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
+        ClaudeEmptyStateView(
+            icon: icon,
+            title: title,
+            message: subtitle,
+            style: .plain
+        )
+        .padding(.horizontal, 12)
     }
 
     private func matches(_ title: String) -> Bool {

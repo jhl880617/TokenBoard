@@ -117,20 +117,27 @@ struct DashboardView: View {
                             .padding(.top, 20)
                             .id("dashboard.scroll.footer")
                     } else if let error = store.errorMessage {
-                        ContentUnavailableView {
-                            Label { Text("载入失败").font(BoardType.cardTitle) } icon: { ClaudeGlyph.wifi.sized(20) }
-                        } description: { Text(error).font(BoardType.body) } actions: {
-                            Button { Task { await store.load() } } label: { Text("重试").font(BoardType.body) }
-                        }
+                        ClaudeEmptyStateView(
+                            icon: .wifi,
+                            iconTint: BoardTheme.accent,
+                            title: "无法连接电脑",
+                            message: error,
+                            style: .card,
+                            primaryTitle: "重试",
+                            primaryAction: { Task { await store.load(force: true) } },
+                            secondaryTitle: onOpenConnectors != nil ? "检查连接设置" : nil,
+                            secondaryAction: onOpenConnectors
+                        )
+                        .padding(.top, 24)
                     } else {
                         OverviewSkeleton()
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, onOpenSidebar != nil ? 0 : 10)
-                .padding(.bottom, 24)
+                .padding(.bottom, 24 + bottomBarHeight)
             }
-            .defaultScrollAnchor(.top)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .task(id: store.snapshot?.generatedAt) {
                 #if DEBUG
                 guard store.snapshot != nil,
@@ -142,11 +149,6 @@ struct DashboardView: View {
                     scrollProxy.scrollTo("dashboard.scroll.footer", anchor: .bottom)
                 }
                 #endif
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // dock 是叠在页面之上的，外层安全区不会传进 NavigationStack；
-                // 这里按实测 dock 高度让出空间，避免「更新于」被底部 dock 盖住。
-                Color.clear.frame(height: bottomBarHeight)
             }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let onOpenSidebar {

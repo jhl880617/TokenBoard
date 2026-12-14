@@ -200,9 +200,13 @@ struct MonthlyDetailSheet: View {
                     }
                     .navigationTitle(month.displayTitle)
                 } else {
-                    ContentUnavailableView {
-                        Label { Text("暂无月度记录").font(BoardType.cardTitle) } icon: { ClaudeGlyph.calendar.sized(18) }
-                    }
+                    ClaudeEmptyStateView(
+                        icon: .calendar,
+                        title: "暂无月度记录",
+                        message: "产生用量记录后，这里会按月汇总展示。",
+                        style: .plain
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .navigationTitle("月度明细")
                 }
             }

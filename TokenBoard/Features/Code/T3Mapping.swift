@@ -1401,9 +1401,14 @@ enum T3Mapping {
     /// 从 T3 `config.providers[].usageLimits` 解析出原生额度卡片，使仅连接 T3（无 tbcode）时也能看到各 CLI 额度窗口。
     static func usageLimitAccounts(config: CodeJSONValue?) -> [ProviderAccount] {
         guard let config else { return [] }
+        let configuredInstances = settings(config)?.t3Object("providerInstances") ?? [:]
         var accounts: [ProviderAccount] = []
         for provider in config.t3Array("providers") {
             guard let instanceId = provider.t3String("instanceId") else { continue }
+            // 已卸载、已停用或不可用的内置提供商（如卸载后的 OpenCode）不再展示在订阅额度中。
+            if provider.t3Bool("enabled") == false || provider.t3Bool("installed") == false { continue }
+            if provider.t3String("availability") == "unavailable" { continue }
+            if configuredInstances[instanceId]?.t3Bool("enabled") == false { continue }
             guard let limits = provider.field("usageLimits") else { continue }
             let driver = provider.t3String("driver")
             let resolved = normalizedUsageProvider(instanceId: instanceId, driver: driver, displayName: provider.t3String("displayName"))
@@ -1419,6 +1424,12 @@ enum T3Mapping {
             let needsAccess = limits.t3Bool("needsUsageAccess") == true
             let zeroCap = limits.t3Bool("zeroSpendCap") == true
             guard !windows.isEmpty || unavailable != nil || needsAccess || zeroCap else { continue }
+            // 若没有任何窗口数据且 T3 自身已处于未安装/错误/不可用状态，不渲染空白占位项。
+            if windows.isEmpty,
+               let providerStatus = provider.t3String("status")?.lowercased(),
+               ["unavailable", "not_installed", "disabled", "error"].contains(providerStatus) {
+                continue
+            }
             let status = needsAccess ? "需要在 T3 中允许读取用量" : (zeroCap ? "月度支出上限为 0" : nil)
             let plan = limits.t3String("plan")
                 ?? limits.t3String("tier")

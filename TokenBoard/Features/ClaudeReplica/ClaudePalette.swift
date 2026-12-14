@@ -364,6 +364,99 @@ struct ClaudeSectionHeader: View {
     }
 }
 
+/// 统一的 Claude 风格空状态 / 离线状态视图（替代系统默认的 ContentUnavailableView 与纯文本占位）。
+struct ClaudeEmptyStateView: View {
+    enum SurfaceStyle {
+        case card
+        case plain
+    }
+
+    let icon: ClaudeGlyph
+    var iconTint: Color = ClaudePalette.secondaryInk
+    let title: String
+    var message: String? = nil
+    var style: SurfaceStyle = .card
+    var primaryTitle: String? = nil
+    var primaryAction: (() -> Void)? = nil
+    var secondaryTitle: String? = nil
+    var secondaryAction: (() -> Void)? = nil
+
+    var body: some View {
+        let content = VStack(spacing: 0) {
+            ZStack {
+                Circle()
+                    .fill(ClaudePalette.warmSand)
+                    .frame(width: style == .card ? 48 : 54, height: style == .card ? 48 : 54)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(ClaudePalette.border.opacity(0.75), lineWidth: 0.6)
+                    }
+                icon.sized(style == .card ? 20 : 22)
+                    .foregroundStyle(iconTint)
+            }
+            .accessibilityHidden(true)
+
+            Text(title)
+                .font(BoardFont.sans(style == .card ? 16.5 : 17.5, weight: .semibold))
+                .foregroundStyle(ClaudePalette.ink)
+                .multilineTextAlignment(.center)
+                .padding(.top, 16)
+
+            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(message)
+                    .font(BoardFont.sans(13.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3.5)
+                    .frame(maxWidth: 268)
+                    .padding(.top, 7)
+            }
+
+            if let primaryTitle, let primaryAction {
+                Button {
+                    ClaudeHaptics.impact()
+                    primaryAction()
+                } label: {
+                    Text(primaryTitle)
+                        .font(BoardFont.sans(14, weight: .medium))
+                        .foregroundStyle(ClaudePalette.canvas)
+                        .padding(.horizontal, 22)
+                        .frame(minWidth: 112, minHeight: 38)
+                        .background(ClaudePalette.ink, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 20)
+            }
+
+            if let secondaryTitle, let secondaryAction {
+                Button {
+                    ClaudeHaptics.impact()
+                    secondaryAction()
+                } label: {
+                    Text(secondaryTitle)
+                        .font(BoardFont.sans(13, weight: .medium))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.vertical, style == .card ? 30 : 40)
+
+        if style == .card {
+            content.claudeCard()
+        } else {
+            content
+        }
+    }
+}
+
 /// 统一的胶囊进度条（供用量概览、订阅额度、积分余额与模型明细共用）。
 struct ClaudeProgressBar: View {
     let fraction: Double
