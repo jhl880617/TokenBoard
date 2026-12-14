@@ -40,6 +40,8 @@ struct ClaudeReplicaRootView: View {
     @State private var dockMenuTab: ClaudeDockTab?
     @State private var dockBarVisualHeight: CGFloat = 0
     @State private var codeSessionReturnStack: [String] = []
+    @State private var safeAreaCompensation = EdgeInsets()
+    @State private var windowSafeAreaInsets = EdgeInsets()
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
@@ -780,6 +782,14 @@ struct ClaudeReplicaRootView: View {
         GeometryReader { geo in
             let viewportWidth = geo.size.width
             let sidebarWidth = viewportWidth * 0.762
+            let effectiveTopInset = max(geo.safeAreaInsets.top, windowSafeAreaInsets.top)
+            let effectiveBottomInset = max(geo.safeAreaInsets.bottom, windowSafeAreaInsets.bottom)
+            let effectiveInsets = EdgeInsets(
+                top: effectiveTopInset,
+                leading: geo.safeAreaInsets.leading,
+                bottom: effectiveBottomInset,
+                trailing: geo.safeAreaInsets.trailing
+            )
             let progress = dragProgress ?? (store.isSidebarOpen ? 1 : 0)
             let sidebarOffset = sidebarWidth * progress
             let sidebarShade = 0.33 * (1 - max(0, (progress - 0.52) / 0.48))
@@ -795,6 +805,8 @@ struct ClaudeReplicaRootView: View {
                 ZStack(alignment: .leading) {
                     ClaudePalette.sidebar.ignoresSafeArea()
                     ClaudeSidebarView(store: store, onNavigate: closeSidebarAndNavigate)
+                    .padding(.top, safeAreaCompensation.top)
+                    .padding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: sidebarWidth)
                     Color.black.opacity(sidebarShade)
                         .ignoresSafeArea()
@@ -806,15 +818,29 @@ struct ClaudeReplicaRootView: View {
                 .accessibilityHidden(!store.isSidebarOpen)
 
                 pageLayers(
-                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets, progress: progress,
+                    viewportWidth: viewportWidth, insets: effectiveInsets, progress: progress,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
+                    .padding(.top, safeAreaCompensation.top)
+                    .padding(.bottom, safeAreaCompensation.bottom)
+                    .background {
+                        ClaudeWindowSafeAreaReader { compensation, winInsets in
+                            if abs(safeAreaCompensation.top - compensation.top) > 0.5 ||
+                               abs(safeAreaCompensation.bottom - compensation.bottom) > 0.5 {
+                                safeAreaCompensation = compensation
+                            }
+                            if abs(windowSafeAreaInsets.top - winInsets.top) > 0.5 ||
+                               abs(windowSafeAreaInsets.bottom - winInsets.bottom) > 0.5 {
+                                windowSafeAreaInsets = winInsets
+                            }
+                        }
+                    }
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .modifier(ClaudePaneCornerMask(
                         progress: progress,
-                        topInset: geo.safeAreaInsets.top,
-                        bottomInset: geo.safeAreaInsets.bottom
+                        topInset: effectiveTopInset,
+                        bottomInset: effectiveBottomInset
                     ))
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
@@ -832,13 +858,14 @@ struct ClaudeReplicaRootView: View {
                                 filter: $recentFilter,
                                 isSelecting: $selectingRecent
                             )
+                            .padding(.top, safeAreaCompensation.top)
                         }
                     }
                     .accessibilityHidden(store.isSidebarOpen)
                     .overlay {
                         paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
-                            .padding(.top, -geo.safeAreaInsets.top)
-                            .padding(.bottom, -geo.safeAreaInsets.bottom)
+                            .padding(.top, -effectiveTopInset)
+                            .padding(.bottom, -effectiveBottomInset)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -1393,6 +1420,80 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
                 rules.cancelConcurrentVerticalScroll()
             }
             if let onPan { ClaudePagePan.report(gesture, to: onPan) }
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
+    }
+}
+
+/// 通过 UIKit 真实 window 安全区检测根容器上下安全区塌缩并异步回填补偿，避免在 GeometryReader 内同步读取全局坐标。
+private struct ClaudeWindowSafeAreaReader: UIViewRepresentable {
+    let onUpdate: (EdgeInsets, EdgeInsets) -> Void
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onUpdate = onUpdate
+        return view
+    }
+
+    func updateUIView(_ view: ProbeView, context: Context) {
+        view.onUpdate = onUpdate
+        view.scheduleReport()
+    }
+
+    final class ProbeView: UIView {
+        var onUpdate: ((EdgeInsets, EdgeInsets) -> Void)?
+        private var lastCompensation = EdgeInsets()
+        private var lastWindowInsets = EdgeInsets()
+        private var hasReported = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            scheduleReport()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            scheduleReport()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            scheduleReport()
+        }
+
+        func scheduleReport() {
+            DispatchQueue.main.async { [weak self] in
+                self?.reportIfNeeded()
+            }
+        }
+
+        private func reportIfNeeded() {
+            guard let window, bounds.height > 1 else { return }
+            let winInsets = window.safeAreaInsets
+            let statusBarTop = window.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
+            let expectedTop = max(winInsets.top, statusBarTop)
+            let expectedBottom = winInsets.bottom
+            let frameInWindow = convert(bounds, to: window)
+            let topDeficit = max(0, expectedTop - frameInWindow.minY)
+            let bottomClearance = max(0, window.bounds.height - frameInWindow.maxY)
+            let bottomDeficit = max(0, expectedBottom - bottomClearance)
+            let comp = EdgeInsets(top: topDeficit, leading: 0, bottom: bottomDeficit, trailing: 0)
+            let measuredWin = EdgeInsets(
+                top: expectedTop,
+                leading: winInsets.left,
+                bottom: expectedBottom,
+                trailing: winInsets.right
+            )
+            guard !hasReported
+                || abs(lastCompensation.top - comp.top) > 0.5
+                || abs(lastCompensation.bottom - comp.bottom) > 0.5
+                || abs(lastWindowInsets.top - measuredWin.top) > 0.5
+                || abs(lastWindowInsets.bottom - measuredWin.bottom) > 0.5 else { return }
+            hasReported = true
+            lastCompensation = comp
+            lastWindowInsets = measuredWin
+            onUpdate?(comp, measuredWin)
         }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
