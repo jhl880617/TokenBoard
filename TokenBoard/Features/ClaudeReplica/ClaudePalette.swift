@@ -836,10 +836,20 @@ private struct ClaudeDockVisibilityKey: EnvironmentKey {
     static let defaultValue: ClaudeDockVisibilityTracker? = nil
 }
 
+private struct ClaudeNavigationSafeAreaCompensationKey: EnvironmentKey {
+    static let defaultValue = EdgeInsets()
+}
+
 extension EnvironmentValues {
     var claudeDockVisibility: ClaudeDockVisibilityTracker? {
         get { self[ClaudeDockVisibilityKey.self] }
         set { self[ClaudeDockVisibilityKey.self] = newValue }
+    }
+
+    /// 供根容器向 `NavigationStack` 内部页面透传安全区补偿值，避免 `UINavigationController` 截断外层 `.safeAreaPadding`。
+    var claudeNavigationSafeAreaCompensation: EdgeInsets {
+        get { self[ClaudeNavigationSafeAreaCompensationKey.self] }
+        set { self[ClaudeNavigationSafeAreaCompensationKey.self] = newValue }
     }
 }
 
@@ -1006,6 +1016,7 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
     @ViewBuilder var center: () -> Center
     @ViewBuilder var trailing: () -> Trailing
     @Environment(\.claudeDockVisibility) private var dockVisibility
+    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
     @State private var backToken = UUID()
 
     private var isBackLeading: Bool {
@@ -1048,7 +1059,7 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         }
         .frame(height: 48)
         .padding(.horizontal, 20)
-        .padding(.top, 2)
+        .padding(.top, 2 + navigationSafeAreaCompensation.top)
         .padding(.bottom, 8)
         .background {
             if showsBlurBackdrop {

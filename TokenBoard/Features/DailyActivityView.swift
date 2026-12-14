@@ -203,6 +203,7 @@ struct MonthlyUsagePage: View {
     @State private var selectedProviderID: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.boardBottomBarHeight) private var bottomBarHeight
+    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
 
     init(store: DashboardStore, activity: DailyActivity, providerID: String?, hideAmounts: Bool) {
         self.store = store
@@ -238,7 +239,7 @@ struct MonthlyUsagePage: View {
                 )
                 UsageUpdatedFooter(store: store)
             }
-            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 36)
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 36 + navigationSafeAreaCompensation.bottom)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if bottomBarHeight > 0 {

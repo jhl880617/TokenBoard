@@ -19,6 +19,7 @@ struct DashboardView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.boardBottomBarHeight) private var bottomBarHeight
+    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
 
     var body: some View {
         if onOpenSidebar != nil {
@@ -135,7 +136,7 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, onOpenSidebar != nil ? 0 : 10)
-                .padding(.bottom, 24 + bottomBarHeight)
+                .padding(.bottom, 24 + bottomBarHeight + navigationSafeAreaCompensation.bottom)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .task(id: store.snapshot?.generatedAt) {
@@ -984,6 +985,7 @@ struct BalanceDetailView: View {
     let account: BalanceAccount
     @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
     private var currentAccount: BalanceAccount {
         store.snapshot?.balances.first(where: { $0.id == account.id }) ?? account
     }
@@ -996,7 +998,7 @@ struct BalanceDetailView: View {
                 ProviderDetailsCard(name: currentAccount.name, plan: currentAccount.plan,
                                     observedAt: currentAccount.observedAt, expiresAt: currentAccount.expiresAt)
                 UsageUpdatedFooter(store: store)
-            }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
+            }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28 + navigationSafeAreaCompensation.bottom)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(title: account.name, leading: .back { dismiss() })

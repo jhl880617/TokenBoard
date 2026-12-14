@@ -122,6 +122,9 @@ struct ClaudeReplicaRootView: View {
                 || args.contains("--claude-code-live") || args.contains("--claude-code-live-home") {
                 store.mode = .code
             }
+            if args.contains("--claude-usage-demo") || args.contains("--claude-usage-live-proof") {
+                store.mode = .usage
+            }
             if let idx = args.firstIndex(of: "--file-preview"), idx + 1 < args.count {
                 debugPreviewPath = args[idx + 1]
             }
@@ -478,6 +481,7 @@ struct ClaudeReplicaRootView: View {
                 onOpenSidebar: { setSidebar(open: true, feedback: true) }
             )
             .environment(\.claudeDockVisibility, usageDockVisibility)
+            .environment(\.claudeNavigationSafeAreaCompensation, safeAreaCompensation)
         case .recent, .projects, .project:
             ClaudeBrowseView(
                 store: store,
@@ -835,7 +839,7 @@ struct ClaudeReplicaRootView: View {
                     viewportWidth: viewportWidth, insets: effectiveInsets, progress: progress,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
-                    .safeAreaPadding(.top, safeAreaCompensation.top)
+                    .safeAreaPadding(.top, store.mode == .usage ? 0 : safeAreaCompensation.top)
                     .safeAreaPadding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
