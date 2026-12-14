@@ -630,7 +630,7 @@ struct ClaudeCodeModeView: View {
     }
 
     private var header: some View {
-        ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar)) {
+        ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true) {
             ClaudeJoinedCapsule {
                 Button {
                     ClaudeHaptics.impact()

@@ -776,10 +776,32 @@ struct ClaudeReplicaRootView: View {
         }
     }
 
+    private static func activeWindowMetrics() -> (insets: UIEdgeInsets, screenHeight: CGFloat) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+        let insets = window?.safeAreaInsets ?? .zero
+        let screenHeight = window?.bounds.height ?? scene?.screen.bounds.height ?? 0
+        return (insets, screenHeight)
+    }
+
     private var viewport: some View {
         GeometryReader { geo in
             let viewportWidth = geo.size.width
             let sidebarWidth = viewportWidth * 0.762
+            let windowMetrics = Self.activeWindowMetrics()
+            let globalFrame = geo.frame(in: .global)
+            let topDeficit = max(0, windowMetrics.insets.top - globalFrame.minY)
+            let bottomClearance = windowMetrics.screenHeight > 0 ? max(0, windowMetrics.screenHeight - globalFrame.maxY) : windowMetrics.insets.bottom
+            let bottomDeficit = max(0, windowMetrics.insets.bottom - bottomClearance)
+            let effectiveTopInset = max(geo.safeAreaInsets.top, windowMetrics.insets.top)
+            let effectiveBottomInset = max(geo.safeAreaInsets.bottom, windowMetrics.insets.bottom)
+            let effectiveInsets = EdgeInsets(
+                top: effectiveTopInset,
+                leading: geo.safeAreaInsets.leading,
+                bottom: effectiveBottomInset,
+                trailing: geo.safeAreaInsets.trailing
+            )
             let progress = dragProgress ?? (store.isSidebarOpen ? 1 : 0)
             let sidebarOffset = sidebarWidth * progress
             let sidebarShade = 0.33 * (1 - max(0, (progress - 0.52) / 0.48))
@@ -795,6 +817,8 @@ struct ClaudeReplicaRootView: View {
                 ZStack(alignment: .leading) {
                     ClaudePalette.sidebar.ignoresSafeArea()
                     ClaudeSidebarView(store: store, onNavigate: closeSidebarAndNavigate)
+                    .padding(.top, topDeficit)
+                    .padding(.bottom, bottomDeficit)
                     .frame(width: sidebarWidth)
                     Color.black.opacity(sidebarShade)
                         .ignoresSafeArea()
@@ -806,15 +830,17 @@ struct ClaudeReplicaRootView: View {
                 .accessibilityHidden(!store.isSidebarOpen)
 
                 pageLayers(
-                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets, progress: progress,
+                    viewportWidth: viewportWidth, insets: effectiveInsets, progress: progress,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
+                    .padding(.top, topDeficit)
+                    .padding(.bottom, bottomDeficit)
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .modifier(ClaudePaneCornerMask(
                         progress: progress,
-                        topInset: geo.safeAreaInsets.top,
-                        bottomInset: geo.safeAreaInsets.bottom
+                        topInset: effectiveTopInset,
+                        bottomInset: effectiveBottomInset
                     ))
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
@@ -837,8 +863,8 @@ struct ClaudeReplicaRootView: View {
                     .accessibilityHidden(store.isSidebarOpen)
                     .overlay {
                         paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
-                            .padding(.top, -geo.safeAreaInsets.top)
-                            .padding(.bottom, -geo.safeAreaInsets.bottom)
+                            .padding(.top, -effectiveTopInset)
+                            .padding(.bottom, -effectiveBottomInset)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }

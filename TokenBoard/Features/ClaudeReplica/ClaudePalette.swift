@@ -1090,16 +1090,21 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
 }
 
 extension ClaudeFloatingHeaderBar where Center == EmptyView {
-    init(leading: LeadingAction, @ViewBuilder trailing: @escaping () -> Trailing) {
-        self.init(leading: leading, center: { EmptyView() }, trailing: trailing)
+    init(leading: LeadingAction, showsBlurBackdrop: Bool = false, @ViewBuilder trailing: @escaping () -> Trailing) {
+        self.init(leading: leading, showsBlurBackdrop: showsBlurBackdrop, center: { EmptyView() }, trailing: trailing)
     }
 }
 
 extension ClaudeFloatingHeaderBar where Center == AnyView {
-    init(title: String? = nil, leading: LeadingAction, @ViewBuilder trailing: @escaping () -> Trailing) {
+    init(
+        title: String? = nil,
+        leading: LeadingAction,
+        showsBlurBackdrop: Bool? = nil,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
         self.init(
             leading: leading,
-            showsBlurBackdrop: title != nil,
+            showsBlurBackdrop: showsBlurBackdrop ?? (title != nil),
             center: {
                 AnyView(Group {
                     if let title {

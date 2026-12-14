@@ -248,21 +248,24 @@ struct ClaudeChatView: View {
                         if store.isLoadingMessages {
                             ClaudeDelayedSkeleton { ClaudeTranscriptSkeleton() }
                         } else if let error = store.messageLoadError {
-                            VStack(spacing: 14) {
-                                Text("无法载入对话")
-                                    .font(BoardFont.sans(17, weight: .semibold))
-                                Text(error)
-                                    .font(BoardFont.sans(13))
-                                    .foregroundStyle(ClaudePalette.secondaryInk)
-                                Button("重新加载") { store.retryLoadingConversation() }
-                                    .buttonStyle(.bordered)
-                            }
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
+                            ClaudeEmptyStateView(
+                                icon: .wifi,
+                                iconTint: BoardTheme.accent,
+                                title: "无法载入对话",
+                                message: T3ClientError.sanitizeText(error),
+                                style: .plain,
+                                primaryTitle: "重新加载",
+                                primaryAction: { store.retryLoadingConversation() }
+                            )
+                            .padding(.horizontal, 20)
                         } else if store.activeSessionId != nil {
-                            Text("这条对话还没有消息")
-                                .font(BoardFont.sans(15))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            ClaudeEmptyStateView(
+                                icon: .chat,
+                                title: "这条对话还没有消息",
+                                message: "在下方输入消息即可继续对话。",
+                                style: .plain
+                            )
+                            .padding(.horizontal, 20)
                         } else {
                             emptyHero
                         }
@@ -426,10 +429,7 @@ struct ClaudeChatView: View {
             HStack(spacing: 8) {
                 ForEach(pendingAttachments) { item in
                     HStack(spacing: 6) {
-                        if item.isImage,
-                           let b64 = item.thumbnailBase64 ?? item.dataBase64,
-                           let data = Data(base64Encoded: b64),
-                           let uiImage = UIImage(data: data) {
+                        if let uiImage = ClaudeAttachmentImageCache.image(for: item) {
                             Image(uiImage: uiImage)
                                 .resizable()
                                 .scaledToFill()
@@ -1707,6 +1707,23 @@ private struct ClaudeIncognitoInfoSheet: View {
     }
 }
 
+private enum ClaudeAttachmentImageCache {
+    static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 80
+        return c
+    }()
+
+    static func image(for item: ClaudeChatAttachment) -> UIImage? {
+        guard item.isImage, let b64 = item.thumbnailBase64 ?? item.dataBase64 else { return nil }
+        let key = "\(item.id)_\(b64.count)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let data = Data(base64Encoded: b64), let decoded = UIImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
+
 private struct ClaudeMessageAttachmentsView: View {
     let attachments: [ClaudeChatAttachment]
 
@@ -1750,9 +1767,7 @@ private struct ClaudeMessageAttachmentsView: View {
 
     @ViewBuilder
     private func imageCard(_ item: ClaudeChatAttachment, size: CGFloat) -> some View {
-        if let b64 = item.thumbnailBase64 ?? item.dataBase64,
-           let data = Data(base64Encoded: b64),
-           let uiImage = UIImage(data: data) {
+        if let uiImage = ClaudeAttachmentImageCache.image(for: item) {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFill()

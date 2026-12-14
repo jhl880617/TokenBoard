@@ -152,7 +152,7 @@ struct DashboardView: View {
             }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let onOpenSidebar {
-                ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar)) {
+                ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true) {
                     if stage != .unpaired && stage != .directOnly {
                         ClaudeCircleIconButton(accessibilityLabel: "模型价格") {
                             ClaudeHaptics.impact()

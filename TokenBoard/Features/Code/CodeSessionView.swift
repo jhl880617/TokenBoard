@@ -807,10 +807,13 @@ private struct CodeSubagentsSheet: View {
             ScrollView {
                 LazyVStack(spacing: 10) {
                     if subagents.isEmpty {
-                        Text("当前会话暂无子代理")
-                            .font(BoardFont.sans(14))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .padding(.top, 40)
+                        ClaudeEmptyStateView(
+                            icon: .code,
+                            title: "当前会话暂无子代理",
+                            message: "主会话派生子代理后，会在这里实时显示进度并支持点击进入。",
+                            style: .plain
+                        )
+                        .padding(.top, 24)
                     } else {
                         ForEach(subagents) { subagent in
                             Button {
@@ -888,8 +891,7 @@ private struct CodeSubagentsSheet: View {
                 .font(BoardFont.mono(11))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             }
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
+            ClaudeGlyph.chevron.sized(11)
                 .foregroundStyle(ClaudePalette.placeholderInk)
         }
         .padding(.horizontal, 14)
