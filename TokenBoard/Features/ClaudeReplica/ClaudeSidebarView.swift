@@ -43,7 +43,7 @@ struct ClaudeSidebarView: View {
                 .frame(height: 48)
                 .padding(.leading, 16)
                 .padding(.trailing, 16)
-                .padding(.top, -2)
+                .padding(.top, 2)
                 .padding(.bottom, 6)
 
             historyList
@@ -567,16 +567,33 @@ struct ClaudeZoomSearchContent<Results: View>: View {
     let placeholder: String
     @ViewBuilder let results: () -> Results
     @Environment(\.dismiss) private var dismiss
+    @State private var topDeficit: CGFloat = 0
+
+    private var resolvedTopPadding: CGFloat {
+        topDeficit > 0.5 ? max(16, topDeficit + 4) : 16
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ClaudeSearchBar(query: $query, placeholder: placeholder, returnKeyType: .go,
-                            autofocus: true, closeAccessibilityLabel: "关闭搜索", onDismiss: { dismiss() })
-                .padding(.horizontal, 12)
-                .padding(.top, 16)
+            ZStack(alignment: .top) {
+                ClaudeTopClearanceProbe { deficit in
+                    if abs(topDeficit - deficit) > 0.5 {
+                        topDeficit = deficit
+                    }
+                }
+                .frame(height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+                ClaudeSearchBar(query: $query, placeholder: placeholder, returnKeyType: .go,
+                                autofocus: true, closeAccessibilityLabel: "关闭搜索", onDismiss: { dismiss() })
+                    .padding(.horizontal, 12)
+                    .padding(.top, resolvedTopPadding)
+            }
             ScrollView { results() }
                 .scrollDismissesKeyboard(.interactively)
         }
+        .claudeSafeAreaGuard(edges: .bottom)
     }
 }
 

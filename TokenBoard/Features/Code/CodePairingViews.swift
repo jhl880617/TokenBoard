@@ -110,6 +110,7 @@ struct CodeQRScannerSheet: View {
     @State private var torchOn = false
     @State private var scanError: String?
     @State private var isCoolingDown = false
+    @State private var topDeficit: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -218,44 +219,56 @@ struct CodeQRScannerSheet: View {
     }
 
     private var topBar: some View {
-        VStack {
-            HStack {
-                Button {
-                    ClaudeHaptics.impact()
-                    dismiss()
-                } label: {
-                    ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                        .contentShape(Circle())
+        let resolvedTopPadding = topDeficit > 0.5 ? max(14, topDeficit + 4) : 14
+        return ZStack(alignment: .top) {
+            ClaudeTopClearanceProbe { deficit in
+                if abs(topDeficit - deficit) > 0.5 {
+                    topDeficit = deficit
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭扫码")
+            }
+            .frame(height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
 
-                Spacer()
-
-                if hasCamera && authStatus == .authorized && AVCaptureDevice.default(for: .video)?.hasTorch == true {
+            VStack {
+                HStack {
                     Button {
                         ClaudeHaptics.impact()
-                        torchOn.toggle()
+                        dismiss()
                     } label: {
-                        (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(torchOn ? BoardTheme.accent : .white)
+                        ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
                             .glassEffect(.regular.interactive(), in: .circle)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
+                    .accessibilityLabel("关闭扫码")
 
-            Spacer()
+                    Spacer()
+
+                    if hasCamera && authStatus == .authorized && AVCaptureDevice.default(for: .video)?.hasTorch == true {
+                        Button {
+                            ClaudeHaptics.impact()
+                            torchOn.toggle()
+                        } label: {
+                            (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(torchOn ? BoardTheme.accent : .white)
+                                .frame(width: 44, height: 44)
+                                .glassEffect(.regular.interactive(), in: .circle)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, resolvedTopPadding)
+
+                Spacer()
+            }
         }
     }
 
@@ -335,6 +348,7 @@ struct GenericQRScannerSheet: View {
     @State private var hasCamera = AVCaptureDevice.default(for: .video) != nil
     @State private var torchOn = false
     @State private var handled = false
+    @State private var topDeficit: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -376,56 +390,67 @@ struct GenericQRScannerSheet: View {
                     .padding(32)
             }
 
-            VStack {
-                HStack {
-                    Button {
-                        ClaudeHaptics.impact()
-                        dismiss()
-                    } label: {
-                        ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .contentShape(Circle())
+            ZStack(alignment: .top) {
+                ClaudeTopClearanceProbe { deficit in
+                    if abs(topDeficit - deficit) > 0.5 {
+                        topDeficit = deficit
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭扫码")
+                }
+                .frame(height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
 
-                    Spacer()
-
-                    if hasCamera && authStatus == .authorized && AVCaptureDevice.default(for: .video)?.hasTorch == true {
+                VStack {
+                    HStack {
                         Button {
                             ClaudeHaptics.impact()
-                            torchOn.toggle()
+                            dismiss()
                         } label: {
-                            (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(torchOn ? BoardTheme.accent : .white)
+                            ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
                                 .frame(width: 44, height: 44)
                                 .glassEffect(.regular.interactive(), in: .circle)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
+                        .accessibilityLabel("关闭扫码")
+
+                        Spacer()
+
+                        if hasCamera && authStatus == .authorized && AVCaptureDevice.default(for: .video)?.hasTorch == true {
+                            Button {
+                                ClaudeHaptics.impact()
+                                torchOn.toggle()
+                            } label: {
+                                (torchOn ? ClaudeGlyph.flash : ClaudeGlyph.flashOff).sized(20)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(torchOn ? BoardTheme.accent : .white)
+                                    .frame(width: 44, height: 44)
+                                    .glassEffect(.regular.interactive(), in: .circle)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
+                        }
                     }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
+                    .padding(.horizontal, 18)
+                    .padding(.top, topDeficit > 0.5 ? max(14, topDeficit + 4) : 14)
 
-                Spacer()
+                    Spacer()
 
-                VStack(spacing: 6) {
-                    Text(title)
-                        .font(BoardFont.sans(15.5, weight: .medium))
-                        .foregroundStyle(.white)
-                    Text(subtitle)
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(.white.opacity(0.74))
+                    VStack(spacing: 6) {
+                        Text(title)
+                            .font(BoardFont.sans(15.5, weight: .medium))
+                            .foregroundStyle(.white)
+                        Text(subtitle)
+                            .font(BoardFont.sans(13))
+                            .foregroundStyle(.white.opacity(0.74))
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 44)
                 }
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-                .padding(.bottom, 44)
             }
         }
         .preferredColorScheme(.dark)
