@@ -29,11 +29,10 @@ struct CodeSessionView: View {
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
-    @State private var hasMeasuredScrollGeometry = false
     @State private var transcriptLanded = false
     @State private var visibleGroupLimit: Int
     @State private var hasUserExpandedHistory = false
-    @State private var lastStreamScrollAt: Date = .distantPast
+    @State private var scrollRuntime = ScrollRuntimeState()
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
     @State private var sharingText: IdentifiableCodeText?
@@ -41,6 +40,12 @@ struct CodeSessionView: View {
     @State private var previewImage: UIImage?
     @State private var previewFileURL: URL?
     @State private var previewPath: String?
+
+    private final class ScrollRuntimeState {
+        var hasMeasuredGeometry = false
+        var needsBottomPin = false
+        var lastStreamScrollAt: Date = .distantPast
+    }
 
     private struct TranscriptScrollMetrics: Equatable {
         let awayFromBottom: Bool
@@ -132,7 +137,6 @@ struct CodeSessionView: View {
             )
             .padding(.horizontal, 18)
             .padding(.top, 8)
-            .padding(.bottom, 12)
             // 落地前先不画有内容的时间线：否则长对话含表格排版时会先看到半空再被拉到底。
             .opacity(transcriptLanded || store.timelineGroups.isEmpty ? 1 : 0)
         }
@@ -163,10 +167,14 @@ struct CodeSessionView: View {
                 contentBottomBucket: Int(contentBottom.rounded())
             )
         } action: { oldValue, newValue in
-            hasMeasuredScrollGeometry = true
-            awayFromBottom = newValue.awayFromBottom
+            scrollRuntime.hasMeasuredGeometry = true
+            scrollRuntime.needsBottomPin = newValue.needsBottomPin
+            if awayFromBottom != newValue.awayFromBottom {
+                awayFromBottom = newValue.awayFromBottom
+            }
             if isReadingWithGesture {
-                followsLatest = !newValue.awayFromBottom
+                let nextFollows = !newValue.awayFromBottom
+                if followsLatest != nextFollows { followsLatest = nextFollows }
             } else if oldValue.contentBottomBucket != newValue.contentBottomBucket,
                       newValue.needsBottomPin,
                       pinsBottomOnSizeChanges {
@@ -209,7 +217,9 @@ struct CodeSessionView: View {
             // 顶部补拉历史或缓存升级为完整时间线时，若用户仍在底部，立即无动画锁底，避免视口被顶飞到最旧消息。
             guard oldID != nil, newID != nil, oldID != newID else { return }
             guard followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
-            scrollToBottomImmediately(proxy)
+            if scrollRuntime.needsBottomPin {
+                scrollToBottomImmediately(proxy)
+            }
         }
         .onChange(of: store.timelineGroups.last?.id) { oldID, newID in
             guard newID != nil, oldID != newID else { return }
@@ -218,22 +228,23 @@ struct CodeSessionView: View {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 }
-            } else {
+            } else if scrollRuntime.needsBottomPin || !transcriptLanded {
                 scrollToBottomImmediately(proxy)
             }
         }
         .onChange(of: store.streamScrollTick) { _, _ in
             guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
             let now = Date()
-            guard now.timeIntervalSince(lastStreamScrollAt) >= 0.09 else { return }
-            lastStreamScrollAt = now
+            guard now.timeIntervalSince(scrollRuntime.lastStreamScrollAt) >= 0.09 else { return }
+            scrollRuntime.lastStreamScrollAt = now
             scrollToBottomImmediately(proxy)
         }
         .onChange(of: sessionID) { _, _ in
             hasUserExpandedHistory = false
             visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             transcriptPosition = ScrollPosition()
-            hasMeasuredScrollGeometry = false
+            scrollRuntime.hasMeasuredGeometry = false
+            scrollRuntime.needsBottomPin = false
             transcriptLanded = debugScrollToTop
             followsLatest = !debugScrollToTop
             awayFromBottom = false
@@ -309,7 +320,7 @@ struct CodeSessionView: View {
             if !debugScrollToTop && followsLatest && !isReadingWithGesture {
                 if !transcriptLanded || awayFromBottom {
                     await settleToBottom(proxy)
-                } else {
+                } else if scrollRuntime.needsBottomPin {
                     scrollToBottomImmediately(proxy)
                 }
             }
@@ -364,7 +375,7 @@ struct CodeSessionView: View {
             let delayNs: UInt64 = attempt == 0 ? 35_000_000 : 45_000_000
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-            if hasMeasuredScrollGeometry && !awayFromBottom {
+            if scrollRuntime.hasMeasuredGeometry && !awayFromBottom && !scrollRuntime.needsBottomPin {
                 break
             }
         }

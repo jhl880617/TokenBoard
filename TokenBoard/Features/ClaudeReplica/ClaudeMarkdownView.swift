@@ -126,7 +126,7 @@ struct ClaudeMarkdownView: View, Equatable {
             ClaudeCodeBlockCard(language: lang, code: code)
 
         case .table(let header, let aligns, let rows):
-            ClaudeTableBlock(header: header, aligns: aligns, rows: rows)
+            ClaudeTableBlock(header: header, aligns: aligns, rows: rows).equatable()
         }
     }
 
@@ -247,14 +247,34 @@ private struct ClaudeCodeBlockCard: View {
     }
 }
 
-private struct ClaudeTableBlock: View {
+private struct ClaudeTableBlock: View, Equatable {
     let header: [String]
     let aligns: [ClaudeTableAlign]
     let rows: [[String]]
+    private let columns: Int
+    private let columnMaxUnits: [CGFloat]
     @State private var availableWidth: CGFloat = 384
 
-    private var columns: Int {
-        max(header.count, rows.map(\.count).max() ?? 0)
+    init(header: [String], aligns: [ClaudeTableAlign], rows: [[String]]) {
+        self.header = header
+        self.aligns = aligns
+        self.rows = rows
+        let colCount = max(header.count, rows.map(\.count).max() ?? 0)
+        self.columns = colCount
+        self.columnMaxUnits = (0..<colCount).map { col in
+            var maxUnits: CGFloat = 0
+            if col < header.count {
+                maxUnits = max(maxUnits, Self.visualUnits(header[col]))
+            }
+            for row in rows where col < row.count {
+                maxUnits = max(maxUnits, Self.visualUnits(row[col]))
+            }
+            return maxUnits
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.header == rhs.header && lhs.aligns == rhs.aligns && lhs.rows == rhs.rows
     }
 
     private func columnWidths(for containerWidth: CGFloat) -> [CGFloat] {
@@ -263,14 +283,7 @@ private struct ClaudeTableBlock: View {
         let maxColumnWidth: CGFloat = columns == 2
             ? min(270, max(210, floor(containerWidth * 0.66)))
             : 215
-        var widths = (0..<columns).map { col -> CGFloat in
-            var maxUnits: CGFloat = 0
-            if col < header.count {
-                maxUnits = max(maxUnits, Self.visualUnits(header[col]))
-            }
-            for row in rows where col < row.count {
-                maxUnits = max(maxUnits, Self.visualUnits(row[col]))
-            }
+        var widths = columnMaxUnits.map { maxUnits -> CGFloat in
             let natural = ceil(maxUnits * 14.0) + 24
             return min(maxColumnWidth, max(minColumnWidth, natural))
         }

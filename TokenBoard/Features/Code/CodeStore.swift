@@ -1280,7 +1280,13 @@ final class CodeStore {
         do {
             let (detail, route) = try await remoteDetail
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
-            let prebuiltGroups: [CodeTimelineGroup]? = if timeline != detail.timeline {
+            let retainsCachedHistory = detail.hasMoreHistory == true
+                && !detail.timeline.isEmpty
+                && timeline.count > detail.timeline.count
+                && Array(timeline.suffix(detail.timeline.count)) == detail.timeline
+            let effectiveTimeline = retainsCachedHistory ? timeline : detail.timeline
+            let effectiveHasMore = retainsCachedHistory ? hasMoreHistory : (detail.hasMoreHistory ?? false)
+            let prebuiltGroups: [CodeTimelineGroup]? = if !retainsCachedHistory, timeline != detail.timeline {
                 await Task.detached(priority: .userInitiated) {
                     Self.buildAndPrewarmGroups(
                         items: detail.timeline,
@@ -1293,18 +1299,18 @@ final class CodeStore {
             }
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
             activeRouteLabel = route
-            applyDetail(detail, prebuiltGroups: prebuiltGroups)
+            applyDetail(detail, prebuiltGroups: prebuiltGroups, retainTimeline: retainsCachedHistory)
             storeInRAMCache(
                 id: id,
-                items: detail.timeline,
+                items: effectiveTimeline,
                 groups: prebuiltGroups ?? timelineGroups,
-                hasMore: detail.hasMoreHistory ?? false
+                hasMore: effectiveHasMore
             )
             persistSessionRecord(
                 id: id,
                 session: detail.session,
-                timeline: detail.timeline,
-                hasMore: detail.hasMoreHistory ?? false
+                timeline: effectiveTimeline,
+                hasMore: effectiveHasMore
             )
             activeSession?.unread = false
             if let i = sessions.firstIndex(where: { $0.id == id }) {
@@ -2427,13 +2433,16 @@ final class CodeStore {
 
     private func applyDetail(
         _ detail: CodeSessionDetailResponse,
-        prebuiltGroups: [CodeTimelineGroup]? = nil
+        prebuiltGroups: [CodeTimelineGroup]? = nil,
+        retainTimeline: Bool = false
     ) {
         activeSession = detail.session
-        if timeline != detail.timeline {
-            setTimeline(detail.timeline, prebuiltGroups: prebuiltGroups)
+        if !retainTimeline {
+            if timeline != detail.timeline {
+                setTimeline(detail.timeline, prebuiltGroups: prebuiltGroups)
+            }
+            hasMoreHistory = detail.hasMoreHistory ?? false
         }
-        hasMoreHistory = detail.hasMoreHistory ?? false
         pendingApprovals = detail.pendingApprovals
         if !detail.commands.isEmpty { availableCommands = detail.commands }
         gitSummary = detail.git
@@ -2721,18 +2730,40 @@ final class CodeStore {
                 activeSession?.thinkingLevel = thinkingVal.isNull ? nil : thinkingVal.stringValue
             }
         case "timeline_sync":
-            if let sess = payload["session"]?.decode(as: CodeSessionSummary.self) {
-                activeSession = sess
+            let syncedSession = payload["session"]?.decode(as: CodeSessionSummary.self)
+            if let syncedSession {
+                activeSession = syncedSession
             }
-            if let hasMore = payload["hasMoreHistory"]?.boolValue {
-                hasMoreHistory = hasMore
-            }
-            if let items = payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
-                timeline = items
-            }
+            let syncedHasMore = payload["hasMoreHistory"]?.boolValue
             if let approvals = payload["approvals"]?.decode(as: [CodeApprovalRequest].self) {
                 pendingApprovals = approvals
                 activeSession?.awaitingApproval = !approvals.isEmpty
+            }
+            if let items = payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
+                let sid = activeSession?.id ?? syncedSession?.id
+                let fileRoot = activeSession?.cwd ?? syncedSession?.cwd
+                let gen = sessionLoadGeneration
+                let sessionSnapshot = syncedSession ?? activeSession
+                Task { [weak self] in
+                    let groups = await Task.detached(priority: .userInitiated) {
+                        Self.buildAndPrewarmGroups(items: items, fileRoot: fileRoot, prewarmTailGroups: 8)
+                    }.value
+                    guard let self, !Task.isCancelled, self.sessionLoadGeneration == gen,
+                          self.activeSession?.id == sid else { return }
+                    if self.timeline != items {
+                        self.setTimeline(items, prebuiltGroups: groups)
+                    }
+                    if let syncedHasMore {
+                        self.hasMoreHistory = syncedHasMore
+                    }
+                    if let sid {
+                        let finalHasMore = syncedHasMore ?? self.hasMoreHistory
+                        self.storeInRAMCache(id: sid, items: items, groups: groups, hasMore: finalHasMore)
+                        self.persistSessionRecord(id: sid, session: sessionSnapshot, timeline: items, hasMore: finalHasMore)
+                    }
+                }
+            } else if let syncedHasMore {
+                hasMoreHistory = syncedHasMore
             }
         case "notice":
             if let msg = payload["message"]?.stringValue, !msg.isEmpty {

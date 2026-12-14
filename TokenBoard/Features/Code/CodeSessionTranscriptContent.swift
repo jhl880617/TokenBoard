@@ -125,7 +125,7 @@ struct CodeSessionTranscriptContent: View {
         }
 
         Color.clear
-            .frame(height: 8)
+            .frame(height: 20)
             .id(Self.bottomAnchor)
     }
 
