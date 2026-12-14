@@ -155,6 +155,10 @@ enum SharedStorage {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try write(encoder.encode(compact), account: "snapshot")
     }
+    static func clearSnapshot() {
+        guard !sharedAccessGroup.isEmpty && !sharedAccessGroup.contains("$(") else { return }
+        SecItemDelete(query("snapshot") as CFDictionary)
+    }
     static func load() -> DashboardSnapshot? {
         guard let data = read("snapshot") else { return nil }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601

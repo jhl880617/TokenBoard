@@ -24,6 +24,7 @@ struct CodeSessionView: View {
     @State private var footerTop: CGFloat = 0
     @State private var expandedAutomationIDs: Set<String> = []
     @State private var showsScheduledTasks = false
+    @State private var showsSubagents = false
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
     @State private var awayFromBottom = false
@@ -40,8 +41,11 @@ struct CodeSessionView: View {
     @State private var previewPath: String?
 
     private var session: CodeSessionSummary? {
-        if let active = store.activeSession, active.id == sessionID { return active }
-        return store.sessions.first(where: { $0.id == sessionID })
+        store.sessionSummary(for: sessionID)
+    }
+
+    private var subagents: [CodeSessionSummary] {
+        store.subagents(for: sessionID)
     }
 
     /// 验收用：从顶部开始看，方便检查用户消息气泡是否重复。
@@ -381,6 +385,24 @@ struct CodeSessionView: View {
         .sheet(isPresented: $showsScheduledTasks) {
             CodeScheduledTasksSheet(store: store)
         }
+        .sheet(isPresented: $showsSubagents) {
+            CodeSubagentsSheet(
+                store: store,
+                parentSessionID: sessionID,
+                onSelect: { sid in
+                    showsSubagents = false
+                    if let onOpenSession {
+                        onOpenSession(sid)
+                    } else {
+                        Task { await store.openSession(sid) }
+                    }
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.visible)
+            .presentationBackground(ClaudePalette.canvas)
+        }
     }
 
     /// 提示与预览层。
@@ -455,10 +477,51 @@ struct CodeSessionView: View {
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                     HStack(spacing: 5) {
+                        if session?.isSubagent == true {
+                            Text("子代理")
+                                .font(BoardFont.sans(10, weight: .semibold))
+                                .foregroundStyle(BoardTheme.accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(BoardTheme.accent.opacity(0.12), in: Capsule())
+                        }
                         // 与 T3 一致：副标题是「项目 · 分支」，模型放进模型菜单。
                         Text(session?.projectName ?? session?.engineDisplayName ?? "T3")
                         if let branch = session?.gitBranch, !branch.isEmpty {
                             Text("· \(branch)")
+                        }
+                        if !subagents.isEmpty {
+                            let runningCount = subagents.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
+                            Button {
+                                ClaudeHaptics.impact()
+                                isComposerFocused = false
+                                showsSubagents = true
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if runningCount > 0 {
+                                        Circle()
+                                            .fill(BoardTheme.accent)
+                                            .frame(width: 5, height: 5)
+                                    }
+                                    Text("\(subagents.count) 子代理")
+                                }
+                                .font(BoardFont.sans(10.5, weight: .medium))
+                                .foregroundStyle(runningCount > 0 ? BoardTheme.accent : ClaudePalette.ink)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    (runningCount > 0 ? BoardTheme.accent.opacity(0.12) : ClaudePalette.surface),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(
+                                        runningCount > 0 ? BoardTheme.accent.opacity(0.28) : ClaudePalette.border,
+                                        lineWidth: 0.5
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("查看 \(subagents.count) 个子代理")
                         }
                     }
                     .font(BoardFont.mono(10.5))
@@ -583,10 +646,32 @@ struct CodeSessionView: View {
             }
         }
 
+        if !subagents.isEmpty {
+            Button {
+                ClaudeHaptics.impact()
+                isComposerFocused = false
+                showsSubagents = true
+            } label: {
+                Label("子代理（\(subagents.count)）", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+        }
+
         Button {
             showsDiff = true
         } label: {
             Label(diffMenuTitle, image: "ClaudeIconCodeBlock")
+        }
+
+        if session?.readOnly != true {
+            Button {
+                ClaudeHaptics.impact()
+                Task { await store.setAutoResumeLimitedThreads(!store.autoResumeLimitedThreads) }
+            } label: {
+                Label(
+                    store.autoResumeLimitedThreads ? "限额重置后自动继续：已开" : "限额重置后自动继续",
+                    systemImage: store.autoResumeLimitedThreads ? "checkmark.circle.fill" : "clock.arrow.circlepath"
+                )
+            }
         }
 
         Button {
@@ -704,5 +789,127 @@ struct CodeSessionView: View {
         } label: {
             ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
         }
+    }
+}
+
+private struct CodeSubagentsSheet: View {
+    let store: CodeStore
+    let parentSessionID: String
+    let onSelect: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var subagents: [CodeSessionSummary] {
+        store.subagents(for: parentSessionID)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if subagents.isEmpty {
+                        Text("当前会话暂无子代理")
+                            .font(BoardFont.sans(14))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.top, 40)
+                    } else {
+                        ForEach(subagents) { subagent in
+                            Button {
+                                ClaudeHaptics.impact()
+                                onSelect(subagent.id)
+                            } label: {
+                                subagentRow(subagent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .navigationTitle("子代理（\(subagents.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .foregroundStyle(ClaudePalette.ink)
+                }
+            }
+        }
+    }
+
+    private func subagentRow(_ subagent: CodeSessionSummary) -> some View {
+        let isRunning = subagent.running || subagent.listStatus == "working" || subagent.listStatus == "preparing"
+        let isError = subagent.listStatus == "error" || subagent.listStatus == "limited"
+        let statusTint: Color = isRunning ? BoardTheme.accent : (isError ? ClaudePalette.claudeCoral : ClaudePalette.statusGreen)
+        let statusText: String = isRunning ? "运行中" : (subagent.listStatus == "limited" ? "已达限额" : (subagent.listStatus == "error" ? "异常" : "已完成"))
+
+        return HStack(spacing: 12) {
+            CodeHarnessIcon(engine: subagent.engine, driver: subagent.engineDriver)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(BoardFont.mixedSans(subagent.title.isEmpty ? "子代理任务" : subagent.title, size: 15, weight: .semibold))
+                        .font(BoardFont.sans(15, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(statusTint)
+                            .frame(width: 6, height: 6)
+                        Text(statusText)
+                            .font(BoardFont.sans(11, weight: .medium))
+                            .foregroundStyle(statusTint)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(statusTint.opacity(0.11), in: Capsule())
+                }
+                if !subagent.preview.isEmpty {
+                    Text(subagent.preview)
+                        .font(BoardFont.sans(12.5))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    if let model = subagent.model, !model.isEmpty {
+                        Text(model)
+                            .lineLimit(1)
+                    }
+                    if let timeLabel = Self.relativeTimeLabel(subagent.updatedAt) {
+                        if let model = subagent.model, !model.isEmpty {
+                            Text("·")
+                                .foregroundStyle(ClaudePalette.placeholderInk)
+                        }
+                        Text(timeLabel)
+                    }
+                }
+                .font(BoardFont.mono(11))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ClaudePalette.placeholderInk)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(ClaudePalette.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(ClaudePalette.border, lineWidth: 0.5)
+        )
+    }
+
+    private static func relativeTimeLabel(_ raw: String) -> String? {
+        guard let date = ClaudeDateParser.parse(raw) else { return nil }
+        let delta = max(0, Int(Date().timeIntervalSince(date)))
+        if delta < 60 { return "刚刚" }
+        if delta < 3600 { return "\(delta / 60) 分钟前" }
+        if delta < 86_400 { return "\(delta / 3600) 小时前" }
+        return ClaudeDateParser.formatMonthDay(date)
     }
 }

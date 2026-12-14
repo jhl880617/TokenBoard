@@ -685,6 +685,27 @@ enum T3Mapping {
         let lineage = row.t3Object("lineage")
         if lineage["relationshipToParent"]?.stringValue == "fork" {
             summary.forkParentId = lineage["parentThreadId"]?.stringValue
+        } else if lineage["relationshipToParent"]?.stringValue == "subagent" {
+            summary.subagentParentId = lineage["parentThreadId"]?.stringValue
+        }
+        if let runningSubagents = row.t3Int("runningSubagentCount"), runningSubagents > 0 {
+            summary.runningSubagentCount = runningSubagents
+        }
+        summary.latestRunId = row.t3String("latestRunId")
+            ?? row.field("latestRun")?.t3String("runId")
+            ?? row.field("latestRun")?.t3String("id")
+        summary.lastErrorClass = row.t3String("lastErrorClass")
+        summary.usageLimitResetAt = row.t3String("usageLimitResetAt")
+        if let recovery = row.field("limitRecovery"),
+           let runId = recovery.t3String("runId"),
+           let resetAt = recovery.t3String("resetAt") {
+            summary.limitRecovery = CodeLimitRecovery(
+                runId: runId,
+                resetAt: resetAt,
+                autoResume: recovery.t3Bool("autoResume") ?? false,
+                snooze: recovery.t3Bool("snooze"),
+                requestId: recovery.t3String("requestId")
+            )
         }
         return summary
     }
@@ -799,35 +820,86 @@ enum T3Mapping {
         return false
     }
 
+    /// 按父会话 ID 分组收集所有子代理线程，按运行中优先、最近更新降序排列。
+    static func subagentsByParent(shell: CodeJSONValue?, config: CodeJSONValue?) -> [String: [CodeSessionSummary]] {
+        guard let shell else { return [:] }
+        let projects = projectMap(shell: shell)
+        let labels = providerLabels(config: config)
+        let drivers = providerDrivers(config: config)
+        var grouped: [String: [CodeSessionSummary]] = [:]
+
+        func collect(_ rows: [CodeJSONValue], archived: Bool) {
+            for row in rows {
+                let lineage = row.t3Object("lineage")
+                guard lineage["relationshipToParent"]?.stringValue == "subagent",
+                      let parentId = lineage["parentThreadId"]?.stringValue,
+                      !parentId.isEmpty else { continue }
+                let instanceId = row.t3String("providerInstanceId") ?? ""
+                guard let summary = session(
+                    row: row,
+                    project: projects[row.t3String("projectId") ?? ""],
+                    providerLabel: labels[instanceId],
+                    providerDriver: drivers[instanceId],
+                    archived: archived
+                ) else { continue }
+                grouped[parentId, default: []].append(summary)
+            }
+        }
+
+        collect(shell.t3Array("threads"), archived: false)
+        collect(shell.t3Array("archivedThreads"), archived: true)
+
+        for (parentId, list) in grouped {
+            grouped[parentId] = list.sorted { lhs, rhs in
+                let lhsActive = lhs.running || lhs.listStatus == "working" || lhs.listStatus == "preparing"
+                let rhsActive = rhs.running || rhs.listStatus == "working" || rhs.listStatus == "preparing"
+                if lhsActive != rhsActive { return lhsActive }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        }
+        return grouped
+    }
+
     static func sessions(shell: CodeJSONValue?, config: CodeJSONValue?) -> [CodeSessionSummary] {
         guard let shell else { return [] }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
         let drivers = providerDrivers(config: config)
+        let subagents = subagentsByParent(shell: shell, config: config)
         var result: [CodeSessionSummary] = []
         for row in shell.t3Array("threads") {
             // 子代理线程挂在父线程下，T3 的主列表不单独列它们（本机 133 条里有 96 条是这种）。
             guard !isHiddenLineage(row) else { continue }
             let instanceId = row.t3String("providerInstanceId") ?? ""
-            guard let summary = session(
+            guard var summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],
                 providerLabel: labels[instanceId],
                 providerDriver: drivers[instanceId],
                 archived: false
             ) else { continue }
+            if let children = subagents[summary.id], !children.isEmpty {
+                let activeChildren = children.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
+                summary.subagentCount = children.count
+                summary.runningSubagentCount = max(summary.runningSubagentCount ?? 0, activeChildren)
+            }
             result.append(summary)
         }
         for row in shell.t3Array("archivedThreads") {
             guard !isHiddenLineage(row) else { continue }
             let instanceId = row.t3String("providerInstanceId") ?? ""
-            guard let summary = session(
+            guard var summary = session(
                 row: row,
                 project: projects[row.t3String("projectId") ?? ""],
                 providerLabel: labels[instanceId],
                 providerDriver: drivers[instanceId],
                 archived: true
             ) else { continue }
+            if let children = subagents[summary.id], !children.isEmpty {
+                let activeChildren = children.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
+                summary.subagentCount = children.count
+                summary.runningSubagentCount = max(summary.runningSubagentCount ?? 0, activeChildren)
+            }
             result.append(summary)
         }
         return result
@@ -1075,6 +1147,38 @@ enum T3Mapping {
         .object(["setModelFavorites": .array([.object([
             "provider": .string(item.engine), "model": .string(item.modelId), "favorite": .bool(favorite)
         ])])])
+    }
+
+    static func autoResumeLimitedThreads(config: CodeJSONValue?) -> Bool {
+        config.flatMap(settings)?.t3Bool("autoResumeLimitedThreads") ?? false
+    }
+
+    static func autoResumeSettingPatch(_ enabled: Bool) -> CodeJSONValue {
+        .object(["autoResumeLimitedThreads": .bool(enabled)])
+    }
+
+    static func limitRecoveryCommandPayload(
+        commandId: String = UUID().uuidString,
+        threadId: String,
+        runId: String,
+        resetAt: String,
+        autoResume: Bool,
+        snooze: Bool? = nil
+    ) -> CodeJSONValue {
+        var recovery: [String: CodeJSONValue] = [
+            "runId": .string(runId),
+            "resetAt": .string(resetAt),
+            "autoResume": .bool(autoResume),
+        ]
+        if let snooze {
+            recovery["snooze"] = .bool(snooze)
+        }
+        return .object([
+            "commandId": .string(commandId),
+            "type": .string("thread.metadata.update"),
+            "threadId": .string(threadId),
+            "limitRecovery": .object(recovery),
+        ])
     }
 
     /// 解析 T3 服务端配置的收藏模型（兼容 settings.favoriteModels 数组/字典、providers[].favoriteModels 与 model.isFavorite）。

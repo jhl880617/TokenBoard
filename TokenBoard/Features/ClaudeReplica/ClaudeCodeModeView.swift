@@ -1111,6 +1111,8 @@ struct ClaudeCodeModeView: View {
             gitBranch: session.gitBranch,
             addedLines: treeStats?.added ?? session.gitAdded,
             removedLines: treeStats?.removed ?? session.gitRemoved,
+            subagentCount: session.totalSubagentCount,
+            runningSubagentCount: session.activeSubagentCount,
             isPinned: session.pinnedAt != nil,
             isSnoozed: session.snoozedUntil != nil,
             activityStartedAt: session.activityStartedAt,
@@ -1412,6 +1414,8 @@ private struct CodeSessionRowLabel: View, Equatable {
     let gitBranch: String?
     let addedLines: Int
     let removedLines: Int
+    let subagentCount: Int
+    let runningSubagentCount: Int
     let isPinned: Bool
     let isSnoozed: Bool
     let activityStartedAt: String?
@@ -1464,6 +1468,20 @@ private struct CodeSessionRowLabel: View, Equatable {
                                 .foregroundStyle(ClaudePalette.placeholderInk)
                             Text(gitBranch)
                                 .lineLimit(1)
+                        }
+                        if subagentCount > 0 {
+                            Text("·")
+                                .foregroundStyle(ClaudePalette.placeholderInk)
+                            HStack(spacing: 3) {
+                                if runningSubagentCount > 0 {
+                                    Circle()
+                                        .fill(BoardTheme.accent)
+                                        .frame(width: 5, height: 5)
+                                }
+                                Text("\(subagentCount) 子代理")
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(runningSubagentCount > 0 ? BoardTheme.accent : ClaudePalette.secondaryInk)
                         }
                         if addedLines > 0 { Text("+\(addedLines)").foregroundStyle(ClaudePalette.statusGreen) }
                         if removedLines > 0 { Text("−\(removedLines)").foregroundStyle(ClaudePalette.destructive) }

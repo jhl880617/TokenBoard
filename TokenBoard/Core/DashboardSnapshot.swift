@@ -28,9 +28,10 @@ enum ConnectionError: Error {
 enum SnapshotRequest {
     static func load(
         perform: () async throws -> (Data, URLResponse),
+        allowsRetry: Bool = true,
         waitBeforeRetry: () async throws -> Void = { try await Task.sleep(for: .milliseconds(800)) }
     ) async throws -> Data {
-        for attempt in 0...1 {
+        for attempt in 0...(allowsRetry ? 1 : 0) {
             do {
                 let (data, response) = try await perform()
                 guard let http = response as? HTTPURLResponse else { throw ConnectionError.badResponse }
@@ -46,7 +47,7 @@ enum SnapshotRequest {
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     throw CancellationError()
                 }
-                guard attempt == 0 && shouldRetry(error) else { throw error }
+                guard allowsRetry && attempt == 0 && shouldRetry(error) else { throw error }
                 try await waitBeforeRetry()
             }
         }
@@ -747,12 +748,32 @@ extension ProviderAccount {
         return visibleWindows.filter { $0.quotaTrackKey(for: id) == trackKey }
     }
 
+    func visibleWindows(forTrack trackKey: String?, asOf date: Date) -> [QuotaWindow] {
+        visibleWindows(forTrack: trackKey).filter { window in
+            guard let resetAt = window.resetAt else { return true }
+            return resetAt > date
+        }
+    }
+
+    func hasExpiredWindows(forTrack trackKey: String?, asOf date: Date) -> Bool {
+        let base = visibleWindows(forTrack: trackKey)
+        guard !base.isEmpty else { return false }
+        return base.allSatisfy { window in
+            guard let resetAt = window.resetAt else { return false }
+            return resetAt <= date
+        }
+    }
+
     var allTrackGroups: [QuotaTrackGroup] {
         trackGroups(from: windows)
     }
 
     var visibleTrackGroups: [QuotaTrackGroup] {
         trackGroups(from: visibleWindows)
+    }
+
+    func visibleTrackGroups(asOf date: Date) -> [QuotaTrackGroup] {
+        trackGroups(from: visibleWindows(forTrack: nil, asOf: date))
     }
 
     private func trackGroups(from source: [QuotaWindow]) -> [QuotaTrackGroup] {
@@ -1007,9 +1028,13 @@ final class DashboardStore {
     }
 
     #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
-    /// 本地已有机场来源时丢掉 Mac 快照里的机场卡片，避免同一订阅出现两张卡。
+    /// 本地已有机场来源时丢掉 Mac 快照里的机场卡片，避免同一订阅出现两张卡；无远端快照时也能独立展示手机来源。
     private func snapshotApplyingVPN(_ base: DashboardSnapshot?) -> DashboardSnapshot? {
-        guard let base, !vpnBalances.isEmpty else { return base }
+        guard !vpnBalances.isEmpty else { return base }
+        guard let base else {
+            let observed = vpnBalances.compactMap(\.observedAt).max() ?? .now
+            return DashboardSnapshot(generatedAt: observed, isDemo: false, accounts: [], balances: vpnBalances, usage: [])
+        }
         let kept = base.balances.filter { !Self.isVPNSource($0.id) }
         return base.replacingBalances(kept + vpnBalances)
     }
@@ -1026,7 +1051,35 @@ final class DashboardStore {
 
     private func publishWidget() {
         widgetTask?.cancel()
-        guard let merged = snapshot, !merged.isDemo else { return }
+        guard var merged = snapshot, !merged.isDemo else {
+            // 仅在所有来源都被显式移除（未配网关且无手机本地来源）时清理旧小组件快照；临时断线保留上次成功值。
+            if !ConnectionSettings.configured && vpnBalances.isEmpty && !DirectChatSettings.isConfigured && remoteSnapshot == nil {
+                widgetQueue.async {
+                    SharedStorage.clearSnapshot()
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
+            }
+            return
+        }
+        var seenAccounts = Set<String>()
+        let dedupAccounts = merged.accounts.filter { seenAccounts.insert($0.id).inserted }
+        var combinedBalances = merged.balances
+        if let direct = directBalance, !combinedBalances.contains(where: { $0.id == direct.id }) {
+            combinedBalances.append(direct)
+        }
+        var seenBalances = Set<String>()
+        let dedupBalances = combinedBalances.filter { seenBalances.insert($0.id).inserted }
+        merged = DashboardSnapshot(
+            generatedAt: merged.generatedAt,
+            isDemo: false,
+            accounts: dedupAccounts,
+            balances: dedupBalances,
+            usage: merged.usage,
+            isStale: merged.isStale,
+            timeZone: merged.timeZone,
+            refreshingSources: merged.refreshingSources,
+            staleSources: merged.staleSources
+        )
         widgetQueue.async { [weak self] in
             do {
                 try SharedStorage.save(merged)

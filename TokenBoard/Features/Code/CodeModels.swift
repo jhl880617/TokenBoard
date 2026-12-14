@@ -226,6 +226,14 @@ struct CodeWorkspacesResponse: Codable, Sendable {
     let browse: CodeWorkspaceBrowseNode
 }
 
+struct CodeLimitRecovery: Codable, Hashable, Sendable {
+    let runId: String
+    let resetAt: String
+    var autoResume: Bool
+    var snooze: Bool? = nil
+    var requestId: String? = nil
+}
+
 struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var engine: String
@@ -268,6 +276,46 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var activityStartedAt: String? = nil
     /// T3 原生 lineage.parentThreadId（当 relationshipToParent == "fork" 时有值）。
     var forkParentId: String? = nil
+    /// 挂载在该会话下的子代理总数与运行中数量。
+    var subagentCount: Int? = nil
+    var runningSubagentCount: Int? = nil
+    /// 当自身为子代理线程时，指向所属父会话 ID。
+    var subagentParentId: String? = nil
+    /// 最近一轮 runId，供限额恢复等元数据命令使用。
+    var latestRunId: String? = nil
+    /// T3 错误分类（如 "usage_limit"）。
+    var lastErrorClass: String? = nil
+    /// 触发额度限制后的预计重置时间（ISO8601）。
+    var usageLimitResetAt: String? = nil
+    /// T3 限额恢复配置（重置后自动继续 / 稍后处理）。
+    var limitRecovery: CodeLimitRecovery? = nil
+
+    var isSubagent: Bool {
+        if let subagentParentId, !subagentParentId.isEmpty { return true }
+        return false
+    }
+
+    var totalSubagentCount: Int {
+        max(0, subagentCount ?? 0)
+    }
+
+    var activeSubagentCount: Int {
+        max(0, runningSubagentCount ?? 0)
+    }
+
+    var isRateLimited: Bool {
+        listStatus == "limited" || lastErrorClass == "usage_limit"
+    }
+
+    var isAutoResumeScheduled: Bool {
+        limitRecovery?.autoResume == true
+    }
+
+    var effectiveLimitResetAt: String? {
+        if let reset = limitRecovery?.resetAt, !reset.isEmpty { return reset }
+        if let reset = usageLimitResetAt, !reset.isEmpty { return reset }
+        return nil
+    }
 
     var engineDisplayName: String {
         if let engineLabel, !engineLabel.isEmpty { return engineLabel }
@@ -966,6 +1014,7 @@ struct CodeSessionsListResponse: Codable, Sendable {
     let sessions: [CodeSessionSummary]
     let unavailableEngines: [String]?
     var projects: [CodeProject]? = nil
+    var subagentsByParent: [String: [CodeSessionSummary]]? = nil
 }
 
 /// T3 的项目图标：自选 lucide / emoji / 文字缩写，颜色是调色板 token。

@@ -115,7 +115,52 @@ struct T3ModelPreferencesChecks {
         let parsed = T3Mapping.scheduledTask(task)
         precondition(parsed?.definition?.field("webhook") == nil && parsed?.scheduleText == "每 1 分钟")
         precondition(parsed?.definition?.t3String("projectId") == "p")
-        print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批与任务定义检查通过")
+
+        // 子代理映射与限额自动继续协议检查
+        let shellWithSubagentsAndLimit = try decode(#"""
+        {
+          "projects": [{"id":"proj-1","title":"Demo","workspaceRoot":"/tmp/demo"}],
+          "threads": [
+            {
+              "id":"parent-1","projectId":"proj-1","title":"主会话","createdAt":"2026-12-13T10:00:00Z","updatedAt":"2026-12-13T10:05:00Z",
+              "status":"failed","latestRunId":"run-99","lastErrorClass":"usage_limit","usageLimitResetAt":"2026-12-13T12:00:00Z",
+              "limitRecovery":{"runId":"run-99","resetAt":"2026-12-13T12:00:00Z","autoResume":true}
+            },
+            {
+              "id":"sub-1","projectId":"proj-1","title":"子代理 A","createdAt":"2026-12-13T10:01:00Z","updatedAt":"2026-12-13T10:06:00Z",
+              "status":"running",
+              "lineage":{"parentThreadId":"parent-1","relationshipToParent":"subagent"}
+            },
+            {
+              "id":"sub-2","projectId":"proj-1","title":"子代理 B","createdAt":"2026-12-13T10:02:00Z","updatedAt":"2026-12-13T10:04:00Z",
+              "status":"idle",
+              "lineage":{"parentThreadId":"parent-1","relationshipToParent":"subagent"}
+            }
+          ]
+        }
+        """#)
+        let mappedSessions = T3Mapping.sessions(shell: shellWithSubagentsAndLimit, config: config)
+        let mappedSubagents = T3Mapping.subagentsByParent(shell: shellWithSubagentsAndLimit, config: config)
+        precondition(mappedSessions.count == 1 && mappedSessions[0].id == "parent-1")
+        precondition(mappedSessions[0].totalSubagentCount == 2 && mappedSessions[0].activeSubagentCount == 1)
+        precondition(mappedSessions[0].isRateLimited && mappedSessions[0].isAutoResumeScheduled)
+        precondition(mappedSessions[0].effectiveLimitResetAt == "2026-12-13T12:00:00Z")
+        precondition(mappedSubagents["parent-1"]?.map(\.id) == ["sub-1", "sub-2"])
+        precondition(mappedSubagents["parent-1"]?.first?.isSubagent == true)
+        precondition(mappedSubagents["parent-1"]?.first?.subagentParentId == "parent-1")
+
+        let cmdPayload = T3Mapping.limitRecoveryCommandPayload(
+            threadId: "parent-1", runId: "run-99", resetAt: "2026-12-13T12:00:00Z", autoResume: true, snooze: true
+        )
+        precondition(cmdPayload.t3String("type") == "thread.metadata.update")
+        precondition(cmdPayload.t3String("threadId") == "parent-1")
+        precondition(cmdPayload.field("limitRecovery")?.t3Bool("autoResume") == true)
+        precondition(cmdPayload.field("limitRecovery")?.t3Bool("snooze") == true)
+        let autoConfig = try decode(#"{"settings":{"autoResumeLimitedThreads":true}}"#)
+        precondition(T3Mapping.autoResumeLimitedThreads(config: autoConfig) == true)
+        precondition(T3Mapping.autoResumeSettingPatch(true).t3Bool("autoResumeLimitedThreads") == true)
+
+        print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批、任务定义、子代理与限额自动继续检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
     }
 }

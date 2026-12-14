@@ -404,12 +404,13 @@ class SnapshotSource:
     def read_partial(self, *, force=False):
         return self._request(force, partial=True, follow=True)
 
-    def read_settled(self):
-        # 补拉重用已经启动的采集，即使线路慢、首包到达时已经越过普通读缓存期。
+    def read_settled(self, *, max_age=30):
+        # 补拉重用已经启动或刚完成的采集；若缓存已超过补拉复用窗口则按普通时效重新采集。
         with self._lock:
             flight = self._queued or self._active
-            if flight is None and self._published is not None:
-                return self._published
+            if flight is None and self._published is not None and self._last_at:
+                if time.monotonic() - self._last_at < max_age:
+                    return self._published
         return flight.complete.result() if flight is not None else self.read()
 
     def read(self, *, force=False):
@@ -1157,9 +1158,10 @@ def make_handler(source, secret, chat_store=None):
                 force = force_raw in ("1", "true", "yes")
                 partial = self.headers.get("X-TokenBoard-Partial")
                 allows_cache = self.headers.get("X-TokenBoard-Stale-OK") == "1"
-                if partial == "1" and allows_cache and hasattr(source, "read_partial"):
+                is_widget_snapshot = path == "/api/v1/snapshot" and qs.get("widget") == ["1"]
+                if partial == "1" and allows_cache and hasattr(source, "read_partial") and not is_widget_snapshot:
                     snapshot = source.read_partial(force=force)
-                elif partial == "0" and not force and hasattr(source, "read_settled"):
+                elif partial == "0" and not force and not is_widget_snapshot and hasattr(source, "read_settled"):
                     snapshot = source.read_settled()
                 else:
                     snapshot = source.read(force=True) if force else source.read()
@@ -1167,10 +1169,12 @@ def make_handler(source, secret, chat_store=None):
                     return self._send(503, b"{}")
                 if path == "/api/v1/widget":
                     snapshot = widget_snapshot(snapshot)
-                elif path == "/api/v1/snapshot" and qs.get("widget") == ["1"]:
-                    # 与 App 使用同一解码结构，但不传输半年账本或价格匹配数据。
-                    snapshot = {**{k: snapshot[k] for k in ("generatedAt", "isDemo", "isStale", "accounts", "balances")
-                                   if k in snapshot}, "usage": []}
+                elif is_widget_snapshot:
+                    # 与 App 使用同一解码结构，保留来源新鲜度状态，但不传输半年账本或价格匹配数据。
+                    snapshot = {**{k: snapshot[k] for k in (
+                        "generatedAt", "isDemo", "isStale", "accounts", "balances",
+                        "staleSources", "refreshingSources"
+                    ) if k in snapshot}, "usage": []}
                 body = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
             except Exception:
                 return self._send(503, b"{}")

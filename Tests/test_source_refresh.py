@@ -213,6 +213,89 @@ class RefreshChecks(unittest.TestCase):
             httpd.server_close()
             thread.join(2)
 
+    def test_independent_widget_refresh_collects_after_ttl_and_keeps_source_status(self):
+        clock = [100.0]
+        calls = []
+        values = [
+            {**account("codex", 0.5), "observedAt": "2026-12-13T12:00:00Z"},
+            {**account("codex", 0.8), "observedAt": "2026-12-13T12:05:00Z"},
+        ]
+        flaky_calls = []
+
+        def fetch_codex():
+            calls.append(1)
+            return values[min(len(calls) - 1, len(values) - 1)]
+
+        def fetch_flaky():
+            flaky_calls.append(1)
+            if len(flaky_calls) == 1:
+                return account("claude", 0.4)
+            raise OSError("upstream down")
+
+        self.jobs = {
+            "quota:codex": Source(fetch_codex, 60, 1),
+            "quota:claude": Source(fetch_flaky, 60, 1),
+        }
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.source, "sample"))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def load(path, partial=None):
+            url = f"http://127.0.0.1:{httpd.server_port}{path}"
+            headers = {"Authorization": "Bearer sample", "X-TokenBoard-Stale-OK": "1"}
+            if partial is not None:
+                headers["X-TokenBoard-Partial"] = partial
+            with urlopen(Request(url, headers=headers), timeout=2) as response:
+                return json.load(response)
+
+        try:
+            with patch("native_server.time.monotonic", side_effect=lambda: clock[0]), \
+                    patch("source_refresh.time.monotonic", side_effect=lambda: clock[0]):
+                first = load("/api/v1/snapshot?widget=1", partial="0")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(first["accounts"][0]["observedAt"], "2026-12-13T12:00:00Z")
+                self.assertEqual(first["usage"], [])
+                self.assertNotIn("dailyActivity", first)
+
+                # 未过期时主应用补拉复用原轮，不新开采集
+                clock[0] = 110.0
+                reused = load("/api/v1/snapshot", partial="0")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(reused["accounts"][0]["observedAt"], "2026-12-13T12:00:00Z")
+
+                # 缓存过期后，仅发小组件独立刷新请求（不启动主应用）应触发新一轮采集并保留 staleSources
+                clock[0] = 200.0
+                second = load("/api/v1/snapshot?widget=1", partial="0")
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(second["accounts"][0]["observedAt"], "2026-12-13T12:05:00Z")
+                self.assertEqual(second["accounts"][0]["windows"][0]["remaining"], 0.8)
+                self.assertEqual(second["staleSources"], ["quota:claude"])
+                self.assertEqual(second["usage"], [])
+                self.assertNotIn("dailyActivity", second)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(2)
+
+    def test_empty_source_finishing_first_does_not_preempt_first_valid_partial(self):
+        release = threading.Event()
+
+        def slow_valid():
+            release.wait(2)
+            return account("codex", 0.7)
+
+        self.jobs = {
+            "quota:empty": Source(lambda: None, 60, 1),
+            "quota:codex": Source(slow_valid, 60, 1),
+        }
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(self.source.read_cached)
+            time.sleep(0.08)
+            self.assertFalse(fut.done())
+            release.set()
+            first = fut.result(timeout=1)
+        self.assertEqual(first["accounts"], [account("codex", 0.7)])
+
 
 if __name__ == "__main__":
     unittest.main()

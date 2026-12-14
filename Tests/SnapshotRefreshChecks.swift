@@ -70,6 +70,32 @@ private actor StaleProbe: SnapshotRepository {
         let staleStore = DashboardStore(repository: StaleProbe())
         await staleStore.load()
         precondition(staleStore.snapshot?.isStale == true && staleStore.errorMessage != nil)
-        print("重试、认证错误、取消和缓存警告检查通过。")
+
+        // allowsRetry: false 时遇到 503/超时不再额外重试，保证快速回退。
+        calls = 0
+        do {
+            _ = try await SnapshotRequest.load(perform: {
+                calls += 1
+                return (Data(), response(503))
+            }, allowsRetry: false, waitBeforeRetry: {})
+            preconditionFailure("allowsRetry=false 时 503 应直接抛错")
+        } catch {
+            precondition(calls == 1)
+        }
+
+        // 小组件/额度窗口按参考时间点过滤已过期窗口。
+        let now = Date(timeIntervalSince1970: 1_765_600_000)
+        let acct = ProviderAccount(
+            id: "codex", name: "Codex", plan: "Pro", symbol: "bolt",
+            windows: [
+                QuotaWindow(id: "5h", title: "5 小时", remaining: 0.4, resetDescription: "", resetAt: now.addingTimeInterval(-3600)),
+                QuotaWindow(id: "7d", title: "7 天", remaining: 0.8, resetDescription: "", resetAt: now.addingTimeInterval(3600)),
+            ]
+        )
+        precondition(acct.visibleWindows(forTrack: nil, asOf: now).map(\.id) == ["7d"])
+        precondition(acct.hasExpiredWindows(forTrack: nil, asOf: now) == false)
+        precondition(acct.visibleWindows(forTrack: nil, asOf: now.addingTimeInterval(7200)).isEmpty)
+        precondition(acct.hasExpiredWindows(forTrack: nil, asOf: now.addingTimeInterval(7200)) == true)
+        print("重试、认证错误、取消、快速回退、窗口过期和缓存警告检查通过。")
     }
 }

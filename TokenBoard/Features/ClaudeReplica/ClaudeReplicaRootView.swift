@@ -39,6 +39,7 @@ struct ClaudeReplicaRootView: View {
 
     @State private var dockMenuTab: ClaudeDockTab?
     @State private var dockBarVisualHeight: CGFloat = 0
+    @State private var codeSessionReturnStack: [String] = []
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
@@ -292,6 +293,7 @@ struct ClaudeReplicaRootView: View {
         }
         .onChange(of: store.mode) { oldMode, newMode in
             if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
+                codeSessionReturnStack.removeAll()
                 codeStore.leaveSession()
             }
             if newMode != .usage {
@@ -455,7 +457,12 @@ struct ClaudeReplicaRootView: View {
                 store: codeStore,
                 sessionID: sid,
                 goBack: { returnByButton(width: width) },
-                onOpenSession: { newID in store.mode = .codeSession(newID) },
+                onOpenSession: { newID in
+                    guard newID != sid else { return }
+                    codeSessionReturnStack.append(sid)
+                    codeStore.prepareSessionCache(newID)
+                    pushPage { store.mode = .codeSession(newID) }
+                },
                 topInset: topInset
             )
         case .usage:
@@ -562,6 +569,7 @@ struct ClaudeReplicaRootView: View {
         isComposerFocused = false
         isProjectSearching = false
         isCodeSearching = false
+        codeSessionReturnStack.removeAll()
         store.returnPage = nil
         if store.mode != tab.rootMode {
             withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)) {
@@ -718,7 +726,7 @@ struct ClaudeReplicaRootView: View {
         case .chat: store.returnPage
         case .recent: .chat
         case .project(_, fromList: true): .projects
-        case .codeSession: .code
+        case .codeSession: codeSessionReturnStack.last.map { .codeSession($0) } ?? .code
         default: nil
         }
     }
@@ -971,7 +979,10 @@ struct ClaudeReplicaRootView: View {
             withAnimation(nil) {
                 if let destination {
                     if store.mode.codeSessionID != nil, destination.codeSessionID == nil {
+                        codeSessionReturnStack.removeAll()
                         codeStore.leaveSession()
+                    } else if destination.codeSessionID != nil, !codeSessionReturnStack.isEmpty {
+                        codeSessionReturnStack.removeLast()
                     }
                     store.returnPage = nil
                     store.mode = destination

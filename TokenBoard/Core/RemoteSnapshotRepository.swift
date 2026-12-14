@@ -751,12 +751,11 @@ actor RemoteSnapshotRepository: SnapshotRepository {
             request.setValue("1", forHTTPHeaderField: "X-TokenBoard-Stale-OK")
             let session = self.session
             do {
-                loaded = try await SnapshotRequest.load(perform: { try await session.data(for: request) },
-                    waitBeforeRetry: {
-                        // 有备用线路时直接切换，强刷不能因超时反复触发采集。
-                        if fastFallback || force { throw URLError(.timedOut) }
-                        try await Task.sleep(for: .milliseconds(800))
-                    })
+                loaded = try await SnapshotRequest.load(
+                    perform: { try await session.data(for: request) },
+                    allowsRetry: !(fastFallback || force),
+                    waitBeforeRetry: { try await Task.sleep(for: .milliseconds(800)) }
+                )
                 break
             } catch {
                 if Task.isCancelled { throw error }

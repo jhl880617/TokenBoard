@@ -115,7 +115,10 @@ struct TokenWidgetView: View {
     }
     private var selectedTrackKey: String? { quotaTarget?.trackKey }
     private var displayedWindows: [QuotaWindow] {
-        account?.visibleWindows(forTrack: selectedTrackKey) ?? []
+        account?.visibleWindows(forTrack: selectedTrackKey, asOf: entry.date) ?? []
+    }
+    private var allWindowsExpiredAtEntryDate: Bool {
+        account?.hasExpiredWindows(forTrack: selectedTrackKey, asOf: entry.date) == true
     }
     private var balance: BalanceAccount? {
         guard let snapshot = entry.snapshot, let balanceID = WidgetServiceTarget.parseBalanceID(entry.serviceID) else {
@@ -185,7 +188,7 @@ struct TokenWidgetView: View {
     @ViewBuilder private func content(timestampAtBottom: Bool) -> some View {
         if let account, !displayedWindows.isEmpty {
             let windows = displayedWindows
-            let trackGroups = selectedTrackKey == nil ? account.visibleTrackGroups : []
+            let trackGroups = selectedTrackKey == nil ? account.visibleTrackGroups(asOf: entry.date) : []
             VStack(alignment: .leading, spacing: 0) {
                 header(providerName, timestampAtBottom: timestampAtBottom, compactTimestamp: usesCompactHeader)
                 if windows.count == 1, let window = windows.first {
@@ -224,9 +227,10 @@ struct TokenWidgetView: View {
         let title = account.map { _ in providerName }
             ?? WidgetServiceTarget.fallbackHeaderName(for: serviceID, savedName: entry.serviceName)
         let statusMessage = account?.normalizedStatusMessage
+            ?? (allWindowsExpiredAtEntryDate ? "额度已重置，待更新" : nil)
         let isUpstream = account?.isUpstreamIssue == true
         let statusAccent = Color(red: 0.71, green: 0.57, blue: 0.38)
-        let trailingText = statusMessage != nil ? updateTime : (entry.isOffline ? "离线" : "暂无")
+        let trailingText = allWindowsExpiredAtEntryDate ? "待更新" : (statusMessage != nil ? updateTime : (entry.isOffline ? "离线" : "暂无"))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
                 WidgetProviderIcon(asset: icon)

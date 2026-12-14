@@ -304,9 +304,11 @@ actor T3CodeBackend {
         status: CodeHostStatus,
         route: String,
         list: CodeSessionsListResponse,
-        catalog: CodeModelCatalog?
+        catalog: CodeModelCatalog?,
+        autoResumeLimitedThreads: Bool
     )? {
         guard client != nil, hasShellSnapshot else { return nil }
+        let shell = shellValue()
         let threads = Array(rows.values) + Array(archivedRows.values)
         let status = T3Mapping.hostStatus(
             config: config,
@@ -314,19 +316,26 @@ actor T3CodeBackend {
             threads: threads,
             ok: true
         )
-        let sessions = T3Mapping.sessions(shell: shellValue(), config: config)
+        let sessions = T3Mapping.sessions(shell: shell, config: config)
             .sorted { lhs, rhs in
                 let left = lhs.pinnedAt != nil
                 let right = rhs.pinnedAt != nil
                 if left != right { return left }
                 return lhs.updatedAt > rhs.updatedAt
             }
-        let projects = T3Mapping.projects(shell: shellValue(), sessions: sessions)
+        let projects = T3Mapping.projects(shell: shell, sessions: sessions)
+        let subagents = T3Mapping.subagentsByParent(shell: shell, config: config)
         return (
             status,
             routeLabel,
-            CodeSessionsListResponse(sessions: sessions, unavailableEngines: nil, projects: projects),
-            catalog
+            CodeSessionsListResponse(
+                sessions: sessions,
+                unavailableEngines: nil,
+                projects: projects,
+                subagentsByParent: subagents
+            ),
+            catalog,
+            T3Mapping.autoResumeLimitedThreads(config: config)
         )
     }
 
@@ -1598,6 +1607,16 @@ actor T3CodeBackend {
         summary.contextTokens = usage.used
         summary.contextWindow = usage.window
         summary.awaitingApproval = summary.awaitingApproval || !(state?.approvals.isEmpty ?? true)
+        let subagents = (Array(rows.values) + Array(archivedRows.values)).filter { candidate in
+            let lineage = candidate.t3Object("lineage")
+            return lineage["relationshipToParent"]?.stringValue == "subagent"
+                && lineage["parentThreadId"]?.stringValue == threadId
+        }
+        if !subagents.isEmpty {
+            summary.subagentCount = subagents.count
+            let liveRunning = subagents.filter { T3Mapping.isRunning(row: $0) }.count
+            summary.runningSubagentCount = max(summary.runningSubagentCount ?? 0, liveRunning)
+        }
         return summary
     }
 
@@ -1765,7 +1784,8 @@ actor T3CodeBackend {
 
     func listSessions(engine: String, force: Bool) async throws -> CodeSessionsListResponse {
         try await ensureConnected()
-        let sessions = T3Mapping.sessions(shell: shellValue(), config: config)
+        let shell = shellValue()
+        let sessions = T3Mapping.sessions(shell: shell, config: config)
             .filter { engine == "all" || $0.engine == engine }
             .sorted { lhs, rhs in
                 let left = lhs.pinnedAt != nil
@@ -1776,7 +1796,8 @@ actor T3CodeBackend {
         return CodeSessionsListResponse(
             sessions: sessions,
             unavailableEngines: nil,
-            projects: T3Mapping.projects(shell: shellValue(), sessions: sessions)
+            projects: T3Mapping.projects(shell: shell, sessions: sessions),
+            subagentsByParent: T3Mapping.subagentsByParent(shell: shell, config: config)
         )
     }
 
@@ -2035,6 +2056,48 @@ actor T3CodeBackend {
             throw T3CodeError.invalidResponse
         }
         return result
+    }
+
+    /// 更新单个会话的限额恢复配置（重置后自动继续 / 稍后处理）。
+    func updateLimitRecovery(
+        sessionId: String,
+        runId: String,
+        resetAt: String,
+        autoResume: Bool,
+        snooze: Bool? = nil
+    ) async throws {
+        try await ensureConnected()
+        let payload = T3Mapping.limitRecoveryCommandPayload(
+            threadId: sessionId,
+            runId: runId,
+            resetAt: resetAt,
+            autoResume: autoResume,
+            snooze: snooze
+        )
+        _ = try await call("orchestration.dispatchCommand", payload: payload)
+    }
+
+    /// 更新 T3 全局「限额重置后自动继续」开关。
+    func setAutoResumeLimitedThreads(_ enabled: Bool) async throws -> Bool {
+        try await ensureConnected()
+        await waitForInitialConfig()
+        guard let currentClient = client, config != nil else { throw T3CodeError.disconnected }
+        let response = try await call("server.updateSettings", payload: .object([
+            "patch": T3Mapping.autoResumeSettingPatch(enabled)
+        ]))
+        guard client === currentClient, var current = config?.objectValue else { throw T3CodeError.disconnected }
+        let updatedSettings = response.field("settings") ?? response
+        var fields = config.flatMap(T3Mapping.settings)?.objectValue ?? [:]
+        let resolved = updatedSettings.t3Bool("autoResumeLimitedThreads") ?? enabled
+        fields["autoResumeLimitedThreads"] = .bool(resolved)
+        current["settings"] = .object(fields)
+        config = .object(current)
+        notifyShellObservers()
+        return resolved
+    }
+
+    func currentAutoResumeLimitedThreads() -> Bool {
+        T3Mapping.autoResumeLimitedThreads(config: config)
     }
 
     func fetchWorkspaces(browse: String?) async throws -> CodeWorkspacesResponse {

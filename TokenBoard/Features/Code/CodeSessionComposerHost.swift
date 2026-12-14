@@ -112,6 +112,12 @@ struct CodeSessionComposerHost: View {
                 }
             }
 
+            if let session, session.isRateLimited, !readOnly {
+                rateLimitRecoveryBanner(for: session)
+                    .padding(.horizontal, 12)
+                    .transition(.opacity)
+            }
+
             if !sessionPendingSubmissions.isEmpty, !readOnly {
                 pendingOutboxBar
                     .padding(.horizontal, 12)
@@ -251,6 +257,116 @@ struct CodeSessionComposerHost: View {
     }
 
     // MARK: - 等待发送（离线 / 附件未就绪）
+
+    /// 限额自动继续恢复条（对齐 T3 的 thread.metadata.update limitRecovery）。
+    private func rateLimitRecoveryBanner(for session: CodeSessionSummary) -> some View {
+        let resetDate = session.effectiveLimitResetAt.flatMap(ClaudeDateParser.parse)
+        let resetTimeText = resetDate.map(Self.formatResetClock)
+        let isPastReset = resetDate.map { $0 <= Date() } ?? false
+        let isScheduled = session.isAutoResumeScheduled
+        let isSnoozed = session.snoozedUntil != nil
+        let hasRunAndReset = session.effectiveLimitResetAt != nil
+            && !(session.limitRecovery?.runId ?? session.latestRunId ?? "").isEmpty
+        let accentColor = isScheduled ? BoardTheme.accent : ClaudePalette.claudeCoral
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: isScheduled ? "clock.badge.checkmark.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isScheduled ? "已开启限额重置后自动继续" : "当前会话已达限额")
+                        .font(BoardFont.sans(13, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.ink)
+                    if isPastReset {
+                        Text(resetTimeText.map { "已于 \($0) 重置，请手动重试这个会话。" } ?? "重置时间已过，请手动重试这个会话。")
+                            .font(BoardFont.sans(11.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    } else if let resetTimeText {
+                        Text(isScheduled ? "预计于 \(resetTimeText) 自动恢复执行" : "预计于 \(resetTimeText) 重置额度")
+                            .font(BoardFont.sans(11.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                }
+                Spacer(minLength: 4)
+                if store.isUpdatingLimitRecovery {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+            }
+
+            if !isPastReset, hasRunAndReset {
+                HStack(spacing: 8) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { await store.toggleAutoResumeForActiveSession() }
+                    } label: {
+                        Text(isScheduled ? "取消自动继续" : "重置后自动继续")
+                            .font(BoardFont.sans(12, weight: .semibold))
+                            .foregroundStyle(isScheduled ? ClaudePalette.ink : Color.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                isScheduled ? ClaudePalette.canvas : BoardTheme.accent,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    isScheduled ? ClaudePalette.border : Color.clear,
+                                    lineWidth: 0.5
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isUpdatingLimitRecovery)
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task {
+                            if isSnoozed {
+                                await store.wakeSnoozedActiveSession()
+                            } else {
+                                await store.snoozeLimitedActiveSession()
+                            }
+                        }
+                    } label: {
+                        Text(isSnoozed ? "立即唤醒" : "重置后再处理")
+                            .font(BoardFont.sans(12, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(ClaudePalette.canvas, in: Capsule())
+                            .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isUpdatingLimitRecovery)
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(ClaudePalette.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(accentColor.opacity(0.28), lineWidth: 0.75)
+        )
+    }
+
+    private static let resetClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static func formatResetClock(_ date: Date) -> String {
+        resetClockFormatter.string(from: date)
+    }
 
     private var pendingOutboxBar: some View {
         VStack(alignment: .leading, spacing: 6) {

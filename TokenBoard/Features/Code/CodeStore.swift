@@ -22,7 +22,26 @@ final class CodeStore {
     var scheduledTasks: [CodeScheduledTask] = []
     var scheduledTaskError: String?
     var archivedSessions: [CodeSessionSummary] = []
+    /// 按父会话 ID 索引的子代理会话列表（与 T3 lineage.parentThreadId 同步）。
+    var subagentsByParent: [String: [CodeSessionSummary]] = [:]
+    /// T3 全局设置：限额重置后自动继续。
+    var autoResumeLimitedThreads: Bool = false
+    var isUpdatingLimitRecovery = false
     var activeSession: CodeSessionSummary?
+
+    func subagents(for parentID: String) -> [CodeSessionSummary] {
+        subagentsByParent[parentID] ?? []
+    }
+
+    func sessionSummary(for id: String) -> CodeSessionSummary? {
+        if let active = activeSession, active.id == id { return active }
+        if let found = sessions.first(where: { $0.id == id }) { return found }
+        if let found = archivedSessions.first(where: { $0.id == id }) { return found }
+        for list in subagentsByParent.values {
+            if let found = list.first(where: { $0.id == id }) { return found }
+        }
+        return nil
+    }
     @ObservationIgnored private var suppressTimelineGroupRebuild = false
     var timeline: [CodeTimelineItem] = [] {
         didSet {
@@ -266,6 +285,8 @@ final class CodeStore {
             sessions = []
             projects = []
             archivedSessions = []
+            subagentsByParent = [:]
+            autoResumeLimitedThreads = false
             scheduledTasks = []
             scheduledTaskError = nil
             hostStatus = nil
@@ -557,14 +578,31 @@ final class CodeStore {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.id < $1.id
         }
+        let nextSubagents = snapshot.list.subagentsByParent ?? [:]
         let sessionsChanged = sessions != nextSessions
         let projectsChanged = snapshot.list.projects.map { $0 != projects } ?? false
 
         if hostStatus != snapshot.status { hostStatus = snapshot.status }
         if activeRouteLabel != snapshot.route { activeRouteLabel = snapshot.route }
         if sessionsChanged { sessions = nextSessions }
+        if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
+        if autoResumeLimitedThreads != snapshot.autoResumeLimitedThreads {
+            autoResumeLimitedThreads = snapshot.autoResumeLimitedThreads
+        }
         if let nextProjects = snapshot.list.projects, nextProjects != projects {
             projects = nextProjects
+        }
+        if let currentID = activeSession?.id,
+           let latest = nextSessions.first(where: { $0.id == currentID })
+               ?? nextSubagents.values.lazy.flatMap({ $0 }).first(where: { $0.id == currentID }) {
+            activeSession?.subagentCount = latest.subagentCount
+            activeSession?.runningSubagentCount = latest.runningSubagentCount
+            activeSession?.listStatus = latest.listStatus
+            activeSession?.lastErrorClass = latest.lastErrorClass
+            activeSession?.usageLimitResetAt = latest.usageLimitResetAt
+            activeSession?.limitRecovery = latest.limitRecovery
+            activeSession?.snoozedUntil = latest.snoozedUntil
+            activeSession?.latestRunId = latest.latestRunId
         }
         if statusError != nil { statusError = nil }
 
@@ -636,6 +674,10 @@ final class CodeStore {
                 return $0.id < $1.id
             }
             if sessions != next { sessions = next }
+            let nextSubagents = list.subagentsByParent ?? [:]
+            if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
+            let autoResume = await T3CodeBackend.shared.currentAutoResumeLimitedThreads()
+            if autoResumeLimitedThreads != autoResume { autoResumeLimitedThreads = autoResume }
             lastSuccessfulRefreshAt = Date()
             if let projects = list.projects, projects != self.projects { self.projects = projects }
         } catch is CancellationError {
@@ -1144,7 +1186,7 @@ final class CodeStore {
         #endif
         if activeSession?.id == id, !timeline.isEmpty { return true }
         guard let ram = cachedTimelines[id], !ram.isEmpty else { return false }
-        let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
+        let knownSession = sessionSummary(for: id)
         isLoadingOlderHistory = false
         pendingApprovals = []
         queuedRuns = []
@@ -1191,7 +1233,7 @@ final class CodeStore {
         // 远端订阅与本地读盘、排版并行。仍由同一个加载任务按缓存、最新快照的顺序提交。
         async let remoteDetail = T3CodeBackend.shared.getSessionDetail(id: id, withResources: false)
         if activeSession?.id != id {
-            let knownSession = sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
+            let knownSession = sessionSummary(for: id)
             if let ram = cachedTimelines[id], !ram.isEmpty {
                 setTimeline(ram, prebuiltGroups: cachedTimelineGroups[id])
                 if cachedTimelineGroups[id] == nil {
@@ -2161,6 +2203,133 @@ final class CodeStore {
             if activeSession?.id == session.id {
                 sessionError = error.localizedDescription
             }
+        }
+    }
+
+    // MARK: - 限额自动继续（Rate-Limit Auto-Continue）
+
+    func toggleAutoResumeForActiveSession() async {
+        guard !isUpdatingLimitRecovery,
+              let session = activeSession,
+              let resetAt = session.effectiveLimitResetAt,
+              let runId = session.limitRecovery?.runId ?? session.latestRunId, !runId.isEmpty
+        else { return }
+        let nextAutoResume = !session.isAutoResumeScheduled
+        let nextRecovery = CodeLimitRecovery(runId: runId, resetAt: resetAt, autoResume: nextAutoResume)
+        #if DEBUG
+        if isDebugDemoMode {
+            activeSession?.limitRecovery = nextRecovery
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].limitRecovery = nextRecovery
+            }
+            return
+        }
+        #endif
+        isUpdatingLimitRecovery = true
+        defer { isUpdatingLimitRecovery = false }
+        do {
+            try await T3CodeBackend.shared.updateLimitRecovery(
+                sessionId: session.id,
+                runId: runId,
+                resetAt: resetAt,
+                autoResume: nextAutoResume
+            )
+            if activeSession?.id == session.id {
+                activeSession?.limitRecovery = nextRecovery
+            }
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].limitRecovery = nextRecovery
+            }
+        } catch {
+            if activeSession?.id == session.id {
+                sessionError = error.localizedDescription
+            }
+        }
+    }
+
+    func snoozeLimitedActiveSession() async {
+        guard !isUpdatingLimitRecovery,
+              let session = activeSession,
+              let resetAt = session.effectiveLimitResetAt,
+              let runId = session.limitRecovery?.runId ?? session.latestRunId, !runId.isEmpty
+        else { return }
+        #if DEBUG
+        if isDebugDemoMode {
+            activeSession?.snoozedUntil = resetAt
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].snoozedUntil = resetAt
+            }
+            return
+        }
+        #endif
+        isUpdatingLimitRecovery = true
+        defer { isUpdatingLimitRecovery = false }
+        do {
+            try await T3CodeBackend.shared.updateLimitRecovery(
+                sessionId: session.id,
+                runId: runId,
+                resetAt: resetAt,
+                autoResume: session.isAutoResumeScheduled,
+                snooze: true
+            )
+            if activeSession?.id == session.id {
+                activeSession?.snoozedUntil = resetAt
+            }
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].snoozedUntil = resetAt
+            }
+        } catch {
+            if activeSession?.id == session.id {
+                sessionError = error.localizedDescription
+            }
+        }
+    }
+
+    func wakeSnoozedActiveSession() async {
+        guard !isUpdatingLimitRecovery, let session = activeSession else { return }
+        #if DEBUG
+        if isDebugDemoMode {
+            activeSession?.snoozedUntil = nil
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].snoozedUntil = nil
+            }
+            return
+        }
+        #endif
+        isUpdatingLimitRecovery = true
+        defer { isUpdatingLimitRecovery = false }
+        do {
+            try await T3CodeBackend.shared.organizeThread(id: session.id, action: "unsnooze")
+            if activeSession?.id == session.id {
+                activeSession?.snoozedUntil = nil
+            }
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i].snoozedUntil = nil
+            }
+        } catch {
+            if activeSession?.id == session.id {
+                sessionError = error.localizedDescription
+            }
+        }
+    }
+
+    func setAutoResumeLimitedThreads(_ enabled: Bool) async {
+        let previous = autoResumeLimitedThreads
+        autoResumeLimitedThreads = enabled
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured else {
+            autoResumeLimitedThreads = previous
+            sessionError = "尚未连接 T3，无法更新设置。"
+            return
+        }
+        do {
+            let confirmed = try await T3CodeBackend.shared.setAutoResumeLimitedThreads(enabled)
+            autoResumeLimitedThreads = confirmed
+        } catch {
+            autoResumeLimitedThreads = previous
+            sessionError = "更新限额自动继续设置失败：\(error.localizedDescription)"
         }
     }
 
