@@ -40,8 +40,6 @@ struct ClaudeReplicaRootView: View {
     @State private var dockMenuTab: ClaudeDockTab?
     @State private var dockBarVisualHeight: CGFloat = 0
     @State private var codeSessionReturnStack: [String] = []
-    @State private var safeAreaCompensation = EdgeInsets()
-    @State private var windowSafeAreaInsets = EdgeInsets()
     @Namespace private var dockSelectionNamespace
     @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
@@ -121,9 +119,6 @@ struct ClaudeReplicaRootView: View {
             if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo")
                 || args.contains("--claude-code-live") || args.contains("--claude-code-live-home") {
                 store.mode = .code
-            }
-            if args.contains("--claude-usage-demo") || args.contains("--claude-usage-live-proof") {
-                store.mode = .usage
             }
             if let idx = args.firstIndex(of: "--file-preview"), idx + 1 < args.count {
                 debugPreviewPath = args[idx + 1]
@@ -481,7 +476,6 @@ struct ClaudeReplicaRootView: View {
                 onOpenSidebar: { setSidebar(open: true, feedback: true) }
             )
             .environment(\.claudeDockVisibility, usageDockVisibility)
-            .environment(\.claudeNavigationSafeAreaCompensation, safeAreaCompensation)
         case .recent, .projects, .project:
             ClaudeBrowseView(
                 store: store,
@@ -786,14 +780,6 @@ struct ClaudeReplicaRootView: View {
         GeometryReader { geo in
             let viewportWidth = geo.size.width
             let sidebarWidth = viewportWidth * 0.762
-            let effectiveTopInset = max(geo.safeAreaInsets.top, windowSafeAreaInsets.top)
-            let effectiveBottomInset = max(geo.safeAreaInsets.bottom, windowSafeAreaInsets.bottom)
-            let effectiveInsets = EdgeInsets(
-                top: effectiveTopInset,
-                leading: geo.safeAreaInsets.leading,
-                bottom: effectiveBottomInset,
-                trailing: geo.safeAreaInsets.trailing
-            )
             let progress = dragProgress ?? (store.isSidebarOpen ? 1 : 0)
             let sidebarOffset = sidebarWidth * progress
             let sidebarShade = 0.33 * (1 - max(0, (progress - 0.52) / 0.48))
@@ -806,25 +792,9 @@ struct ClaudeReplicaRootView: View {
             ZStack(alignment: .leading) {
                 ClaudePalette.canvas.ignoresSafeArea()
 
-                // 放在未加任何安全区补偿的根 ZStack 内，稳定测量 SwiftUI 实际安全区是否塌缩。
-                ClaudeWindowSafeAreaReader { compensation, winInsets in
-                    if abs(safeAreaCompensation.top - compensation.top) > 0.5 ||
-                       abs(safeAreaCompensation.bottom - compensation.bottom) > 0.5 {
-                        safeAreaCompensation = compensation
-                    }
-                    if abs(windowSafeAreaInsets.top - winInsets.top) > 0.5 ||
-                       abs(windowSafeAreaInsets.bottom - winInsets.bottom) > 0.5 {
-                        windowSafeAreaInsets = winInsets
-                    }
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
                 ZStack(alignment: .leading) {
                     ClaudePalette.sidebar.ignoresSafeArea()
                     ClaudeSidebarView(store: store, onNavigate: closeSidebarAndNavigate)
-                    .safeAreaPadding(.top, safeAreaCompensation.top)
-                    .safeAreaPadding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: sidebarWidth)
                     Color.black.opacity(sidebarShade)
                         .ignoresSafeArea()
@@ -836,17 +806,15 @@ struct ClaudeReplicaRootView: View {
                 .accessibilityHidden(!store.isSidebarOpen)
 
                 pageLayers(
-                    viewportWidth: viewportWidth, insets: effectiveInsets, progress: progress,
+                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets, progress: progress,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
-                    .safeAreaPadding(.top, store.mode == .usage ? 0 : safeAreaCompensation.top)
-                    .safeAreaPadding(.bottom, safeAreaCompensation.bottom)
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .modifier(ClaudePaneCornerMask(
                         progress: progress,
-                        topInset: effectiveTopInset,
-                        bottomInset: effectiveBottomInset
+                        topInset: geo.safeAreaInsets.top,
+                        bottomInset: geo.safeAreaInsets.bottom
                     ))
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
@@ -864,14 +832,13 @@ struct ClaudeReplicaRootView: View {
                                 filter: $recentFilter,
                                 isSelecting: $selectingRecent
                             )
-                            .padding(.top, safeAreaCompensation.top)
                         }
                     }
                     .accessibilityHidden(store.isSidebarOpen)
                     .overlay {
                         paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
-                            .padding(.top, -effectiveTopInset)
-                            .padding(.bottom, -effectiveBottomInset)
+                            .padding(.top, -geo.safeAreaInsets.top)
+                            .padding(.bottom, -geo.safeAreaInsets.bottom)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -1249,7 +1216,7 @@ private struct ClaudeRecentConversationAccessory: View, Animatable {
         }
         .claudeJoinedCapsule()
         .frame(height: 48)
-        .padding(.top, 2)
+        .padding(.top, -2)
         .padding(.trailing, 20)
     }
 }
@@ -1431,7 +1398,5 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     }
 }
-
-
 
 

@@ -836,194 +836,10 @@ private struct ClaudeDockVisibilityKey: EnvironmentKey {
     static let defaultValue: ClaudeDockVisibilityTracker? = nil
 }
 
-private struct ClaudeNavigationSafeAreaCompensationKey: EnvironmentKey {
-    static let defaultValue = EdgeInsets()
-}
-
 extension EnvironmentValues {
     var claudeDockVisibility: ClaudeDockVisibilityTracker? {
         get { self[ClaudeDockVisibilityKey.self] }
         set { self[ClaudeDockVisibilityKey.self] = newValue }
-    }
-
-    /// 供根容器向 `NavigationStack` 内部页面透传安全区补偿值，避免 `UINavigationController` 截断外层 `.safeAreaPadding`。
-    var claudeNavigationSafeAreaCompensation: EdgeInsets {
-        get { self[ClaudeNavigationSafeAreaCompensationKey.self] }
-        set { self[ClaudeNavigationSafeAreaCompensationKey.self] = newValue }
-    }
-}
-
-/// 统一机型预期安全区计算，避免 iPhone Air 等灵动岛机型在系统安全区塌缩时顶栏与底部控件越界。
-enum ClaudeDeviceSafeArea {
-    @MainActor
-    static func expectedInsets(for window: UIWindow) -> EdgeInsets {
-        let winInsets = window.safeAreaInsets
-        let statusBarTop = window.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
-        let isPortrait = window.bounds.height > window.bounds.width
-        let minPortraitTop: CGFloat = {
-            guard isPortrait else { return 0 }
-            let w = round(window.bounds.width)
-            let h = round(window.bounds.height)
-            // iPhone Air (420×912pt) 灵动岛位置更靠下，原生顶部安全区为 68pt，高于常规机型的 54/59/62pt。
-            if w == 420 && h == 912 { return 68 }
-            if (w == 402 && h == 874) || (w == 440 && h == 956) { return 62 }
-            if (w == 393 && h == 852) || (w == 430 && h == 932) { return 59 }
-            return 0
-        }()
-        let minPortraitBottom: CGFloat = (isPortrait && minPortraitTop > 0) ? 34 : 0
-        return EdgeInsets(
-            top: max(winInsets.top, statusBarTop, minPortraitTop),
-            leading: winInsets.left,
-            bottom: max(winInsets.bottom, minPortraitBottom),
-            trailing: winInsets.right
-        )
-    }
-}
-
-/// 异步测量容器在 window 中的上下安全区缺口，供根容器、引导页与弹窗页面统一补偿。
-struct ClaudeWindowSafeAreaReader: UIViewRepresentable {
-    let onUpdate: (EdgeInsets, EdgeInsets) -> Void
-
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.onUpdate = onUpdate
-        return view
-    }
-
-    func updateUIView(_ view: ProbeView, context: Context) {
-        view.onUpdate = onUpdate
-        view.scheduleReport()
-    }
-
-    final class ProbeView: UIView {
-        var onUpdate: ((EdgeInsets, EdgeInsets) -> Void)?
-        private var lastCompensation = EdgeInsets()
-        private var lastWindowInsets = EdgeInsets()
-        private var hasReported = false
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            scheduleReport()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            scheduleReport()
-        }
-
-        override func safeAreaInsetsDidChange() {
-            super.safeAreaInsetsDidChange()
-            scheduleReport()
-        }
-
-        func scheduleReport() {
-            DispatchQueue.main.async { [weak self] in
-                self?.reportIfNeeded()
-            }
-        }
-
-        private func reportIfNeeded() {
-            guard let window, bounds.height > 1 else { return }
-            let expected = ClaudeDeviceSafeArea.expectedInsets(for: window)
-            let frameInWindow = convert(bounds, to: window)
-            let topDeficit = max(0, expected.top - frameInWindow.minY)
-            let bottomClearance = max(0, window.bounds.height - frameInWindow.maxY)
-            let bottomDeficit = max(0, expected.bottom - bottomClearance)
-            let comp = EdgeInsets(top: topDeficit, leading: 0, bottom: bottomDeficit, trailing: 0)
-            guard !hasReported
-                || abs(lastCompensation.top - comp.top) > 0.5
-                || abs(lastCompensation.bottom - comp.bottom) > 0.5
-                || abs(lastWindowInsets.top - expected.top) > 0.5
-                || abs(lastWindowInsets.bottom - expected.bottom) > 0.5 else { return }
-            hasReported = true
-            lastCompensation = comp
-            lastWindowInsets = expected
-            onUpdate?(comp, expected)
-        }
-
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
-    }
-}
-
-/// 放在顶栏外层 ZStack(alignment: .top) 顶部的 1pt 探针，仅测顶部缺口，内层加 padding 不移动探针自身，杜绝震荡。
-struct ClaudeTopClearanceProbe: UIViewRepresentable {
-    let onDeficitChange: (CGFloat) -> Void
-
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.onDeficitChange = onDeficitChange
-        return view
-    }
-
-    func updateUIView(_ view: ProbeView, context: Context) {
-        view.onDeficitChange = onDeficitChange
-        view.scheduleReport()
-    }
-
-    final class ProbeView: UIView {
-        var onDeficitChange: ((CGFloat) -> Void)?
-        private var lastDeficit: CGFloat = -1
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            scheduleReport()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            scheduleReport()
-        }
-
-        override func safeAreaInsetsDidChange() {
-            super.safeAreaInsetsDidChange()
-            scheduleReport()
-        }
-
-        func scheduleReport() {
-            DispatchQueue.main.async { [weak self] in
-                self?.reportIfNeeded()
-            }
-        }
-
-        private func reportIfNeeded() {
-            guard let window, bounds.width > 1 else { return }
-            let expected = ClaudeDeviceSafeArea.expectedInsets(for: window)
-            let frameInWindow = convert(bounds, to: window)
-            let deficit = max(0, expected.top - frameInWindow.minY)
-            guard lastDeficit < 0 || abs(lastDeficit - deficit) > 0.5 else { return }
-            lastDeficit = deficit
-            onDeficitChange?(deficit)
-        }
-
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
-    }
-}
-
-private struct ClaudeSafeAreaGuardModifier: ViewModifier {
-    let edges: Edge.Set
-    @State private var compensation = EdgeInsets()
-
-    func body(content: Content) -> some View {
-        content
-            .safeAreaPadding(.top, edges.contains(.top) ? compensation.top : 0)
-            .safeAreaPadding(.bottom, edges.contains(.bottom) ? compensation.bottom : 0)
-            .background {
-                ClaudeWindowSafeAreaReader { comp, _ in
-                    if abs(compensation.top - comp.top) > 0.5 ||
-                       abs(compensation.bottom - comp.bottom) > 0.5 {
-                        compensation = comp
-                    }
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-    }
-}
-
-extension View {
-    /// 自动检测当前视图在 window 中的安全区缺口并按需补齐，正常环境下补偿为 0。
-    func claudeSafeAreaGuard(edges: Edge.Set = [.top, .bottom]) -> some View {
-        modifier(ClaudeSafeAreaGuardModifier(edges: edges))
     }
 }
 
@@ -1133,7 +949,7 @@ struct ClaudeTopHeaderBackdrop: View {
     let topInset: CGFloat
 
     var body: some View {
-        let totalHeight = max(1, topInset + 80)
+        let totalHeight = max(1, topInset + 76)
         ClaudeProgressiveHeaderBlur()
             .frame(height: totalHeight)
             .offset(y: -topInset)
@@ -1190,17 +1006,11 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
     @ViewBuilder var center: () -> Center
     @ViewBuilder var trailing: () -> Trailing
     @Environment(\.claudeDockVisibility) private var dockVisibility
-    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
     @State private var backToken = UUID()
-    @State private var measuredTopDeficit: CGFloat = 0
 
     private var isBackLeading: Bool {
         if case .back = leading { return true }
         return false
-    }
-
-    private var effectiveTopCompensation: CGFloat {
-        max(navigationSafeAreaCompensation.top, measuredTopDeficit)
     }
 
     init(
@@ -1218,39 +1028,28 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            ClaudeTopClearanceProbe { deficit in
-                if abs(measuredTopDeficit - deficit) > 0.5 {
-                    measuredTopDeficit = deficit
+        Group {
+            if alignsTitleLeading {
+                HStack(spacing: 10) {
+                    leadingButton
+                    center().frame(maxWidth: .infinity, alignment: .leading)
+                    trailing().fixedSize(horizontal: true, vertical: false)
                 }
-            }
-            .frame(height: 1)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-
-            Group {
-                if alignsTitleLeading {
-                    HStack(spacing: 10) {
+            } else {
+                ZStack {
+                    center().padding(.horizontal, 108)
+                    HStack {
                         leadingButton
-                        center().frame(maxWidth: .infinity, alignment: .leading)
-                        trailing().fixedSize(horizontal: true, vertical: false)
-                    }
-                } else {
-                    ZStack {
-                        center().padding(.horizontal, 108)
-                        HStack {
-                            leadingButton
-                            Spacer()
-                            trailing()
-                        }
+                        Spacer()
+                        trailing()
                     }
                 }
             }
-            .frame(height: 48)
-            .padding(.horizontal, 20)
-            .padding(.top, 2 + effectiveTopCompensation)
-            .padding(.bottom, 8)
         }
+        .frame(height: 48)
+        .padding(.horizontal, 20)
+        .padding(.top, -2)
+        .padding(.bottom, 8)
         .background {
             if showsBlurBackdrop {
                 ClaudeProgressiveHeaderBlur()

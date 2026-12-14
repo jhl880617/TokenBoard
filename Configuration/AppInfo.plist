@@ -28,5 +28,10 @@
 	<string>$(AppIdentifierPrefix)$(TOKENBOARD_BUNDLE_ID).shared</string>
 	<key>UILaunchStoryboardName</key>
 	<string>TokenBoardLaunch</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
 </dict>
 </plist>

@@ -60,7 +60,7 @@ struct ClaudeChatView: View {
     private static let attachmentCountLimit = 5
     private static let inlineTextLimit = 64 * 1024
     private let toolbarHeight: CGFloat = 48
-    private let toolbarTopPadding: CGFloat = 2
+    private let toolbarTopPadding: CGFloat = -2
     private let toolbarBottomPadding: CGFloat = 8
 
     private static func nextGreeting(excluding previous: String? = nil) -> String {

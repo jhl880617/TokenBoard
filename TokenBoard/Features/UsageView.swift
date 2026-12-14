@@ -16,7 +16,6 @@ struct UsageView: View {
     @State private var window: T3UsageWindow = .month
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
 
     init(
         store: DashboardStore,
@@ -161,7 +160,7 @@ struct UsageView: View {
                         Text(error).foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     UsageUpdatedFooter(store: store)
-                }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28 + navigationSafeAreaCompensation.bottom)
+                }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .safeAreaInset(edge: .top, spacing: 0) {

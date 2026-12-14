@@ -6,42 +6,26 @@ struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
     let title: String
     @ViewBuilder var leading: () -> Leading
     @ViewBuilder var trailing: () -> Trailing
-    @State private var topDeficit: CGFloat = 0
-
-    private var resolvedTopPadding: CGFloat {
-        topDeficit > 0.5 ? max(16, topDeficit + 4) : 16
-    }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            ClaudeTopClearanceProbe { deficit in
-                if abs(topDeficit - deficit) > 0.5 {
-                    topDeficit = deficit
+        ZStack {
+            Text(title)
+                .font(BoardFont.sans(17, weight: .semibold))
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+                .padding(.horizontal, 68)
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    leading()
+                    Spacer(minLength: 0)
+                    trailing()
                 }
             }
-            .frame(height: 1)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-
-            ZStack {
-                Text(title)
-                    .font(BoardFont.sans(17, weight: .semibold))
-                    .foregroundStyle(ClaudePalette.ink)
-                    .lineLimit(1)
-                    .padding(.horizontal, 68)
-                GlassEffectContainer(spacing: 12) {
-                    HStack(spacing: 12) {
-                        leading()
-                        Spacer(minLength: 0)
-                        trailing()
-                    }
-                }
-            }
-            .frame(height: 44)
-            .padding(.horizontal, 16)
-            .padding(.top, resolvedTopPadding)
-            .padding(.bottom, 10)
         }
+        .frame(height: 44)
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
         .background {
             ClaudeProgressiveHeaderBlur()
                 .ignoresSafeArea(edges: .top)
@@ -152,7 +136,6 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .claudeSafeAreaGuard(edges: .bottom)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .background(ClaudeInteractivePopEnabler(enabled: true))
             .toolbar(.hidden, for: .navigationBar)

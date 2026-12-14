@@ -6,7 +6,6 @@ struct ModelPricingView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.boardBottomBarHeight) private var bottomBarHeight
-    @Environment(\.claudeNavigationSafeAreaCompensation) private var navigationSafeAreaCompensation
 
     @State private var payload: ModelPricesPayload? = ModelPricingClient.loadCachedSync()
     @State private var isLoading = false
@@ -181,7 +180,7 @@ struct ModelPricingView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
-                .padding(.bottom, 36 + navigationSafeAreaCompensation.bottom)
+                .padding(.bottom, 36)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .safeAreaInset(edge: .bottom, spacing: 0) {

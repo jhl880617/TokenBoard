@@ -82,7 +82,6 @@ struct TokenBoardOnboardingView: View {
                 chatSetupStep
             }
         }
-        .claudeSafeAreaGuard()
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .fullScreenCover(isPresented: $showsQRScanner) {
             CodeQRScannerSheet(
