@@ -251,7 +251,7 @@ private struct ClaudeTableBlock: View {
     let header: [String]
     let aligns: [ClaudeTableAlign]
     let rows: [[String]]
-    @State private var availableWidth: CGFloat = 372
+    @State private var availableWidth: CGFloat = 384
 
     private var columns: Int {
         max(header.count, rows.map(\.count).max() ?? 0)

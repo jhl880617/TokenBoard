@@ -901,10 +901,10 @@ struct ClaudeChatView: View {
             followsLatest = true
             Task {
                 for attempt in 0..<4 {
+                    guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
                     transcriptPosition.scrollTo(edge: .bottom)
                     if attempt < 3 { try? await Task.sleep(nanoseconds: 60_000_000) }
                 }
-                awayFromBottom = false
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -931,13 +931,13 @@ struct ClaudeChatView: View {
             ClaudeHaptics.impact()
             isReadingWithGesture = false
             followsLatest = true
-            // 单次 scrollTo 在长对话里经常停在半空，连着补几次。
+            // 单次 scrollTo 在长对话里经常停在半空，连着补几次；不手动改 awayFromBottom，由 onScrollGeometryChange 同步。
             Task {
                 for attempt in 0..<4 {
+                    guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
                     transcriptPosition.scrollTo(edge: .bottom)
                     if attempt < 3 { try? await Task.sleep(nanoseconds: 60_000_000) }
                 }
-                awayFromBottom = false
             }
         } label: {
             ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
