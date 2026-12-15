@@ -299,7 +299,7 @@ class ReconnectChecks(unittest.TestCase):
         code = root / "TokenBoard/Features/Code"
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             binary = Path(tmp) / "check"
-            subprocess.run(["swiftc", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
+            subprocess.run(["swiftc", "-D", "DEBUG", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
                             root / "TokenBoard/Core/DashboardSnapshot.swift",
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit")),

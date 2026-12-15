@@ -3077,13 +3077,14 @@ actor T3CodeBackend {
             dataBase64: png.base64EncodedString()
         )
         do {
-            try await ensureConnected()
-            guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
-            let row = try await upload(testUpload, baseURL: baseURL)
-            guard let id = row.t3String("id") else { throw T3CodeError.invalidResponse }
+            let host = pairedHostKey
+            let (id, _) = try await uploadAttachment(testUpload, expectedHost: host)
+            guard activeHostKey == host, pairedHostKey == host else { throw T3CodeError.disconnected }
             let data = try await attachmentData(attachmentId: id)
             print("tokenboard.attach.ok bytes=\(data.count) id=\(id)")
-            _ = try? await call("attachments.delete", payload: .object(["attachmentId": .string(id)]))
+            if activeHostKey == host, pairedHostKey == host {
+                _ = try? await call("attachments.delete", payload: .object(["attachmentId": .string(id)]))
+            }
         } catch {
             print("tokenboard.attach.fail \(error)")
         }
