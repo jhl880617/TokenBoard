@@ -790,18 +790,17 @@ class AntigravityUsageReader:
 
 
 class WorkBuddyGatewayUsageReader:
-    """Directly read request-level token usage from local WorkBuddy Gateway stats.json."""
+    """Directly read request-level token usage from an explicit WorkBuddy Gateway stats.json path."""
 
     def __init__(self, stats_path=None):
-        self.stats_path = Path(stats_path) if stats_path is not None else (
-            Path.home() / "Library/Application Support/WorkBuddy Gateway/stats.json"
-        )
+        env_path = os.environ.get("TOKENBOARD_WORKBUDDY_STATS", "").strip()
+        self.stats_path = Path(stats_path) if stats_path is not None else (Path(env_path) if env_path else None)
         self._lock = threading.Lock()
         self._signature = None
         self._rows = []
 
     def is_available(self):
-        return self.stats_path.is_file()
+        return bool(self.stats_path and self.stats_path.is_file())
 
     def _read(self):
         data = json.loads(self.stats_path.read_text(encoding="utf-8", errors="ignore"))
@@ -847,6 +846,8 @@ class WorkBuddyGatewayUsageReader:
         return rows
 
     def records(self, now=None):
+        if not self.stats_path:
+            return []
         now_ts = (now or datetime.now(timezone.utc)).timestamp()
         with self._lock:
             try:

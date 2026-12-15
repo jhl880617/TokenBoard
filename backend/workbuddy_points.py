@@ -62,6 +62,8 @@ def _snapshot(data):
 
 
 def _multipliers(status_path):
+    if not status_path:
+        return {}
     try:
         data = json.loads(Path(status_path).read_text(encoding="utf-8"))
         out = {}
@@ -96,7 +98,9 @@ def _legacy_rate(path, snapshot):
 
 class WorkBuddyPoints:
     def __init__(self, path, status_path, legacy_path):
-        self.path, self.status_path, self.legacy_path = Path(path), Path(status_path), Path(legacy_path)
+        self.path = Path(path)
+        self.status_path = Path(status_path) if status_path else None
+        self.legacy_path = Path(legacy_path)
         self.lock = threading.Lock()
 
     def _open(self):

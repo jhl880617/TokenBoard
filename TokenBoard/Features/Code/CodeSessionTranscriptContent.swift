@@ -297,14 +297,11 @@ struct CodeSessionTranscriptContent: View {
                     if !item.text.isEmpty {
                         HStack {
                             Spacer(minLength: 42)
-                            Text(item.text)
-                                .font(BoardFont.sans(16))
-                                .foregroundStyle(ClaudePalette.ink)
-                                .lineSpacing(4)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 11)
-                                .background(ClaudePalette.warmSand, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            ClaudeUserBubble(
+                                text: item.text,
+                                fontSize: 16,
+                                textSelectionEnabled: true
+                            )
                         }
                     }
                 }

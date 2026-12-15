@@ -1697,10 +1697,8 @@ def build_default_source(config_dir: Path = CONF) -> SnapshotSource:
         None,
         config_dir / "native_usage_snapshots.sqlite3",
     )
-    wb_status = Path(os.environ.get(
-        "TOKENBOARD_WORKBUDDY_STATUS",
-        str(HOME / "Library/Application Support/WorkBuddy Gateway/workbuddy-status.json"),
-    ))
+    wb_status_env = os.environ.get("TOKENBOARD_WORKBUDDY_STATUS", "").strip()
+    wb_status = Path(wb_status_env) if wb_status_env else None
     points = WorkBuddyPoints(
         config_dir / "native_workbuddy_points.sqlite3",
         wb_status,

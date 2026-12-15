@@ -44,7 +44,7 @@ tbcode init
 该命令会完成三件事：
 1. 生成 `0600` 权限的访问令牌 `~/.config/tokenboard/native-api-token`；
 2. 创建默认配置 `~/.config/tokenboard/code-config.json`（默认仅监听 `127.0.0.1:8766`）；
-3. 自动探测本机已安装的 CLI 与本地代理状态（Codex、Claude Code、Pi、Grok、Antigravity、Kiro、WorkBuddy Gateway）。
+3. 自动探测本机已安装的 CLI 状态（Codex、Claude Code、Pi、Grok、Antigravity、Kiro）。
 
 ### 3. 启动守护服务（前台试跑或安装为开机自启）
 

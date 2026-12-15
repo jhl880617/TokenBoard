@@ -1047,22 +1047,181 @@ struct ClaudeSelectableMessage: UIViewRepresentable {
     }
 }
 
-private struct ClaudeUserBubble: View {
+struct ClaudeUserBubble: View {
     let text: String
+    var fontSize: CGFloat = ClaudeChatTypography.bodySize
     var backgroundOpacity: Double = 1
+    var textSelectionEnabled: Bool = false
+    var collapsible: Bool = true
     static let cornerRadius: CGFloat = 20
     static let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     static let horizontalInset: CGFloat = 16
     static let verticalInset: CGFloat = 11
+    /// 对齐 T3 桌面端 `max-h-44`（176pt）长消息折叠阈值。
+    static let collapsedMaxHeight: CGFloat = 176
+    private static let overflowTolerance: CGFloat = 12
+    private static let fadeHeight: CGFloat = 32
+    private static let footerSpacing: CGFloat = 8
+
+    @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 短单行消息不可能超过 176pt，跳过折叠容器以保持零开销。
+    private var needsCollapsibleLayout: Bool {
+        collapsible && (text.utf16.count > 100 || text.contains("\n"))
+    }
+
+    @ViewBuilder
+    private var messageText: some View {
+        if textSelectionEnabled {
+            Text(text)
+                .font(BoardFont.sans(fontSize))
+                .foregroundStyle(ClaudePalette.ink)
+                .lineSpacing(4)
+                .textSelection(.enabled)
+        } else {
+            Text(text)
+                .font(BoardFont.sans(fontSize))
+                .foregroundStyle(ClaudePalette.ink)
+                .lineSpacing(4)
+        }
+    }
 
     var body: some View {
-        Text(text)
-            .font(BoardFont.sans(ClaudeChatTypography.bodySize))
-            .foregroundStyle(ClaudePalette.ink)
-            .lineSpacing(4)
-            .padding(.horizontal, Self.horizontalInset)
-            .padding(.vertical, Self.verticalInset)
-            .background(ClaudePalette.warmSand.opacity(backgroundOpacity), in: Self.shape)
+        Group {
+            if needsCollapsibleLayout {
+                CollapsibleUserTextLayout(
+                    isExpanded: isExpanded,
+                    collapsedMaxHeight: Self.collapsedMaxHeight,
+                    overflowTolerance: Self.overflowTolerance,
+                    fadeHeight: Self.fadeHeight,
+                    footerSpacing: Self.footerSpacing
+                ) {
+                    ClippedTopTextLayout {
+                        messageText
+                    }
+                    .clipped()
+                    .contentShape(Rectangle())
+
+                    LinearGradient(
+                        colors: [
+                            ClaudePalette.warmSand.opacity(0),
+                            ClaudePalette.warmSand.opacity(backgroundOpacity)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                    .clipped()
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Text(isExpanded ? "收起" : "显示完整消息")
+                            .font(BoardFont.sans(12.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .clipped()
+                }
+            } else {
+                messageText
+            }
+        }
+        .padding(.horizontal, Self.horizontalInset)
+        .padding(.vertical, Self.verticalInset)
+        .background(ClaudePalette.warmSand.opacity(backgroundOpacity), in: Self.shape)
+    }
+}
+
+/// 顶部对齐裁剪容器：height 为 nil 时回报完整自然高度，传入限高时从顶部截断而不产生省略号。
+private struct ClippedTopTextLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let natural = child.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        if let maxH = proposal.height {
+            return CGSize(width: natural.width, height: min(natural.height, maxH))
+        }
+        return natural
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: nil)
+        )
+    }
+}
+
+/// 单次布局即可同步判断是否超长并折叠，避免首帧全高再收缩导致的滚动跳动。
+/// 子视图顺序：0 = 文本容器，1 = 底部渐隐遮罩，2 = 展开/收起按钮。
+private struct CollapsibleUserTextLayout: Layout {
+    let isExpanded: Bool
+    let collapsedMaxHeight: CGFloat
+    let overflowTolerance: CGFloat
+    let fadeHeight: CGFloat
+    let footerSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 3 else { return .zero }
+        let textNatural = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let isOverflowing = textNatural.height > collapsedMaxHeight + overflowTolerance
+        guard isOverflowing else { return textNatural }
+
+        let footerSize = subviews[2].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let visibleTextHeight = isExpanded ? textNatural.height : collapsedMaxHeight
+        let width = max(textNatural.width, footerSize.width)
+        let height = visibleTextHeight + footerSpacing + footerSize.height
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let textNatural = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        let isOverflowing = textNatural.height > collapsedMaxHeight + overflowTolerance
+
+        guard isOverflowing else {
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: nil)
+            )
+            subviews[1].place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
+            subviews[2].place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
+            return
+        }
+
+        let visibleTextHeight = isExpanded ? textNatural.height : collapsedMaxHeight
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: isExpanded ? nil : collapsedMaxHeight)
+        )
+
+        if isExpanded {
+            subviews[1].place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
+        } else {
+            let actualFadeHeight = min(fadeHeight, visibleTextHeight)
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + visibleTextHeight - actualFadeHeight),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: actualFadeHeight)
+            )
+        }
+
+        let footerSize = subviews[2].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        subviews[2].place(
+            at: CGPoint(x: bounds.maxX - footerSize.width, y: bounds.minY + visibleTextHeight + footerSpacing),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: footerSize.width, height: footerSize.height)
+        )
     }
 }
 

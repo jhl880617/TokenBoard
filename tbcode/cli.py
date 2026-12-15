@@ -57,11 +57,6 @@ def _detect_local_harnesses() -> list[tuple[str, bool, str]]:
             "~/.gemini/antigravity-cli/brain",
         ),
         ("Kiro CLI", bool(shutil.which("kiro-cli") or (home / ".kiro").is_dir()), "~/.kiro"),
-        (
-            "WorkBuddy 反代",
-            (home / "Library/Application Support/WorkBuddy Gateway/workbuddy-status.json").is_file(),
-            "WorkBuddy Gateway",
-        ),
     ]
     return checks
 

@@ -787,7 +787,7 @@ def collect_kiro_account(kiro_cli: str | None = None, kiro_dir: Path | None = No
     }
 
 
-# ---------------------------------------------------------------- WorkBuddy（本地状态文件）
+# ---------------------------------------------------------------- WorkBuddy（状态文件）
 
 def collect_workbuddy_status(
     status_path: Path | None = None,
@@ -795,10 +795,10 @@ def collect_workbuddy_status(
     source_id: str = "workbuddy",
     display_name: str = "WorkBuddy",
 ) -> tuple[dict | None, dict | None]:
-    default_path = Path.home() / "Library/Application Support/WorkBuddy Gateway/workbuddy-status.json"
-    path = Path(status_path) if status_path is not None else Path(
-        os.environ.get("TOKENBOARD_WORKBUDDY_STATUS", str(default_path))
-    )
+    raw_path = status_path if status_path is not None else os.environ.get("TOKENBOARD_WORKBUDDY_STATUS", "").strip()
+    if not raw_path:
+        return None, None
+    path = Path(raw_path)
     if not path.is_file():
         return None, None
     try:
