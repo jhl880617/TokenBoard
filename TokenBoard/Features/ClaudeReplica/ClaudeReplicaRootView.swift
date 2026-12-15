@@ -55,9 +55,7 @@ struct ClaudeReplicaRootView: View {
 
     private let viewportSpace = "claudeSidebarViewport"
 
-    var body: some View {
-        @Bindable var store = store
-
+    private var rootPage: some View {
         Group {
             if showsOnboarding {
                 TokenBoardOnboardingView(
@@ -74,6 +72,11 @@ struct ClaudeReplicaRootView: View {
                     .ignoresSafeArea(.keyboard, edges: store.isSidebarOpen ? .bottom : [])
             }
         }
+    }
+
+    // Keep each modifier group separately type-checked without adding a view wrapper.
+    private var rootWithStartup: some View {
+        rootPage
         .sheet(isPresented: Binding(
             get: { debugPreviewPath != nil },
             set: { if !$0 { debugPreviewPath = nil } }
@@ -105,77 +108,7 @@ struct ClaudeReplicaRootView: View {
                 selectingRecent = false
             }
         }
-        .onAppear {
-            store.bootstrap()
-            resolveOnboarding()
-            if !showsOnboarding && !appliedStartPage {
-                appliedStartPage = true
-                store.mode = ClaudeStartPage.resolve(
-                    raw: startPageRaw,
-                    lastUsedRaw: lastUsedDockTabRaw,
-                    visibleTabs: visibleDockTabs
-                )
-            }
-            #if DEBUG
-            // 验收用：直接停在第 N% 的抽屉进度，检查跟手中途的布局与是否有重影。
-            let args = ProcessInfo.processInfo.arguments
-            if let idx = args.firstIndex(of: "--claude-drag-progress"),
-               idx + 1 < args.count,
-               let value = Double(args[idx + 1]) {
-                dragProgress = min(1, max(0, value))
-            }
-            if args.contains("--claude-project-editor") {
-                store.projectEditor = ClaudeProjectEditorRequest(project: nil)
-            }
-            if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo")
-                || args.contains("--claude-code-live") || args.contains("--claude-code-live-home") {
-                store.mode = .code
-            }
-            if let idx = args.firstIndex(of: "--file-preview"), idx + 1 < args.count {
-                debugPreviewPath = args[idx + 1]
-            }
-            if let idx = args.firstIndex(of: "--claude-code-open"), idx + 1 < args.count {
-                store.mode = .codeSession(args[idx + 1])
-            }
-            if let idx = args.firstIndex(of: "--debug-unpin"), idx + 1 < args.count {
-                let target = args[idx + 1]
-                Task {
-                    do {
-                        try await codeStore.organizeSession(id: target, action: "unpin")
-                        print("tokenboard.debug.unpin.ok")
-                    } catch {
-                        print("tokenboard.debug.unpin.fail \(error)")
-                    }
-                }
-            }
-            if let idx = args.firstIndex(of: "--debug-pin"), idx + 1 < args.count {
-                let target = args[idx + 1]
-                Task {
-                    do {
-                        try await codeStore.organizeSession(id: target, action: "pin")
-                        print("tokenboard.debug.pin.ok")
-                    } catch {
-                        print("tokenboard.debug.pin.fail \(error)")
-                    }
-                }
-            }
-            if args.contains("--debug-attach-test") {
-                Task { await T3CodeBackend.shared.debugAttachmentRoundTrip() }
-            }
-            if args.contains("--debug-auto-pair") {
-                Task {
-                    try? ConnectionSettings.importProvisionIfPresent()
-                    guard ConnectionSettings.configured else { return }
-                    gatewayConfigured = true
-                    NotificationCenter.default.post(name: .tokenboardGatewayPairingCompleted, object: nil)
-                }
-            }
-            if args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo"),
-               let sid = CodeDemoFixtures.demoSessions.first?.id {
-                store.mode = .codeSession(sid)
-            }
-            #endif
-        }
+        .onAppear(perform: bootstrapRoot)
         .onChange(of: scenePhase, initial: true) { _, phase in
             store.handleScenePhaseChange(phase)
             codeStore.handleScenePhaseChange(phase)
@@ -196,6 +129,11 @@ struct ClaudeReplicaRootView: View {
             }
             #endif
         }
+    }
+
+    private var rootWithSheets: some View {
+        @Bindable var store = store
+        return rootWithStartup
         #if DEBUG
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("--settings-proof") {
@@ -236,6 +174,11 @@ struct ClaudeReplicaRootView: View {
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
+    }
+
+    private var rootWithAlerts: some View {
+        @Bindable var store = store
+        return rootWithSheets
         .alert("重命名", item: $store.sessionToRename) { session in
             TextField("会话名称", text: $store.renameDraft)
             Button("取消", role: .cancel) {}
@@ -269,6 +212,10 @@ struct ClaudeReplicaRootView: View {
         } message: { _ in
             Text("项目中的会话将返回最近列表。")
         }
+    }
+
+    var body: some View {
+        rootWithAlerts
         .onOpenURL { url in
             handleIncomingPairingURL(url)
         }
@@ -303,22 +250,98 @@ struct ClaudeReplicaRootView: View {
             )
         }
         .onChange(of: store.mode) { oldMode, newMode in
-            if let tab = newMode.dockTab {
-                lastUsedDockTabRaw = tab.rawValue
-            }
-            if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
-                codeSessionReturnStack.removeAll()
-                codeStore.leaveSession()
-            }
-            if newMode != .usage {
-                usageDockVisibility.reset()
-            }
+            handleModeChange(from: oldMode, to: newMode)
         }
         .onChange(of: dockHiddenTabsRaw) { _, _ in
             ensureVisibleDockTab()
         }
         .onAppear {
             ensureVisibleDockTab()
+        }
+    }
+
+    private func bootstrapRoot() {
+        store.bootstrap()
+        resolveOnboarding()
+        if !showsOnboarding && !appliedStartPage {
+            appliedStartPage = true
+            store.mode = ClaudeStartPage.resolve(
+                raw: startPageRaw,
+                lastUsedRaw: lastUsedDockTabRaw,
+                visibleTabs: visibleDockTabs
+            )
+        }
+        #if DEBUG
+        // 验收用：直接停在第 N% 的抽屉进度，检查跟手中途的布局与是否有重影。
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--claude-drag-progress"),
+           idx + 1 < args.count,
+           let value = Double(args[idx + 1]) {
+            dragProgress = min(1, max(0, value))
+        }
+        if args.contains("--claude-project-editor") {
+            store.projectEditor = ClaudeProjectEditorRequest(project: nil)
+        }
+        if args.contains("--claude-code-demo") || args.contains("--claude-code-empty-demo")
+            || args.contains("--claude-code-live") || args.contains("--claude-code-live-home") {
+            store.mode = .code
+        }
+        if let idx = args.firstIndex(of: "--file-preview"), idx + 1 < args.count {
+            debugPreviewPath = args[idx + 1]
+        }
+        if let idx = args.firstIndex(of: "--claude-code-open"), idx + 1 < args.count {
+            store.mode = .codeSession(args[idx + 1])
+        }
+        if let idx = args.firstIndex(of: "--debug-unpin"), idx + 1 < args.count {
+            let target = args[idx + 1]
+            Task {
+                do {
+                    try await codeStore.organizeSession(id: target, action: "unpin")
+                    print("tokenboard.debug.unpin.ok")
+                } catch {
+                    print("tokenboard.debug.unpin.fail \(error)")
+                }
+            }
+        }
+        if let idx = args.firstIndex(of: "--debug-pin"), idx + 1 < args.count {
+            let target = args[idx + 1]
+            Task {
+                do {
+                    try await codeStore.organizeSession(id: target, action: "pin")
+                    print("tokenboard.debug.pin.ok")
+                } catch {
+                    print("tokenboard.debug.pin.fail \(error)")
+                }
+            }
+        }
+        if args.contains("--debug-attach-test") {
+            Task { await T3CodeBackend.shared.debugAttachmentRoundTrip() }
+        }
+        if args.contains("--debug-auto-pair") {
+            Task {
+                try? ConnectionSettings.importProvisionIfPresent()
+                guard ConnectionSettings.configured else { return }
+                gatewayConfigured = true
+                NotificationCenter.default.post(name: .tokenboardGatewayPairingCompleted, object: nil)
+            }
+        }
+        if args.contains("--claude-code-session-demo") || args.contains("--claude-code-diff-demo"),
+           let sid = CodeDemoFixtures.demoSessions.first?.id {
+            store.mode = .codeSession(sid)
+        }
+        #endif
+    }
+
+    private func handleModeChange(from oldMode: ClaudeReplicaMode, to newMode: ClaudeReplicaMode) {
+        if let tab = newMode.dockTab {
+            lastUsedDockTabRaw = tab.rawValue
+        }
+        if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
+            codeSessionReturnStack.removeAll()
+            codeStore.leaveSession()
+        }
+        if newMode != .usage {
+            usageDockVisibility.reset()
         }
     }
 
