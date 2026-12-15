@@ -629,12 +629,12 @@ enum ClaudeDateParser {
         formatter.formatOptions = [.withInternetDateTime]
         return formatter
     }()
-    nonisolated(unsafe) private static let hhmmFormatter: DateFormatter = {
+    private static let hhmmFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter
     }()
-    nonisolated(unsafe) private static let monthDayFormatter: DateFormatter = {
+    private static let monthDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "M/d"
         return formatter
