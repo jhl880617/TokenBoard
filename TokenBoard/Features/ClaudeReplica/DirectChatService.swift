@@ -1707,7 +1707,8 @@ enum DirectChatClient {
             stream: false
         )
         if config.providerProtocol == .openAICompatible && supportsOpenAIReasoningParam(config.model) {
-            body["max_completion_tokens"] = maxTokens
+            body["max_completion_tokens"] = max(maxTokens, 512)
+            body["reasoning_effort"] = "low"
         } else if config.providerProtocol != .gemini {
             body["max_tokens"] = maxTokens
         }

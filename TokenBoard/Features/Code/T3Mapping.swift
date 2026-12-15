@@ -648,7 +648,7 @@ enum T3Mapping {
             engine: instanceId,
             cwd: cwd,
             projectName: projectName,
-            title: row.t3String("title") ?? "未命名会话",
+            title: { let raw = row.t3String("title") ?? ""; return raw.isEmpty ? "未命名会话" : (raw == "New thread" ? "新会话" : raw) }(),
             createdAt: row.t3String("createdAt") ?? "",
             updatedAt: row.t3String("updatedAt") ?? "",
             messageCount: row.t3Int("visibleItemCount") ?? row.t3Int("itemCount") ?? 0,

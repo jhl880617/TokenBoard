@@ -1426,7 +1426,8 @@ actor T3CodeBackend {
         var snapshot = StatusSnapshot()
         snapshot.running = row.map { T3Mapping.isRunning(row: $0) } ?? false
         snapshot.awaiting = row?.field("pendingRuntimeRequest") != nil || !state.approvals.isEmpty
-        snapshot.title = row?.t3String("title") ?? thread?.t3String("title") ?? ""
+        let rawTitle = row?.t3String("title") ?? thread?.t3String("title") ?? ""
+        snapshot.title = rawTitle == "New thread" ? "新会话" : rawTitle
         snapshot.model = T3Mapping.modelFullId(selection: selection)
         snapshot.thinking = T3Mapping.thinkingLevel(
             selection: selection,
@@ -1751,18 +1752,20 @@ actor T3CodeBackend {
     /// 从当前进度分叉成新会话；返回新会话 id。
     func forkThread(sessionId: String) async throws -> String? {
         try await ensureConnected()
+        let targetThreadId = UUID().uuidString
         let response = try await call(
             "orchestration.dispatchCommand",
             payload: .object([
                 "commandId": .string(UUID().uuidString),
                 "type": .string("thread.fork"),
                 "createdBy": .string("user"),
-                "creationSource": .string("web"),
+                "creationSource": .string("mobile"),
                 "sourceThreadId": .string(sessionId),
+                "targetThreadId": .string(targetThreadId),
                 "sourcePoint": .object(["type": .string("latest_stable")]),
             ])
         )
-        return response.t3String("targetThreadId") ?? response.t3String("threadId") ?? response.t3String("id")
+        return response.t3String("targetThreadId") ?? response.t3String("threadId") ?? response.t3String("id") ?? targetThreadId
     }
 
     func mergeBackThread(sessionId: String, targetId: String) async throws {
@@ -1920,13 +1923,13 @@ actor T3CodeBackend {
     /// beforeRunId 为空表示放到队尾。
     func reorderQueuedRun(sessionId: String, runId: String, beforeRunId: String?) async throws {
         try await ensureConnected()
-        var payload: [String: CodeJSONValue] = [
+        let payload: [String: CodeJSONValue] = [
             "commandId": .string(UUID().uuidString),
             "type": .string("queued-run.reorder"),
             "threadId": .string(sessionId),
             "runId": .string(runId),
+            "beforeRunId": beforeRunId.map(CodeJSONValue.string) ?? .null,
         ]
-        if let beforeRunId { payload["beforeRunId"] = .string(beforeRunId) }
         _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
     }
 
@@ -2412,7 +2415,8 @@ actor T3CodeBackend {
             selection = try modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel)
         }
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let resolvedTitle = trimmedTitle.isEmpty ? "新会话" : trimmedTitle
+        // T3 仅将 "New thread" 识别为占位标题；传中文占位会导致首条消息跳过自动命名。
+        let resolvedTitle = trimmedTitle.isEmpty ? "New thread" : trimmedTitle
         let result = try await call(
             "orchestration.launchThread",
             payload: .object([
@@ -2512,6 +2516,22 @@ actor T3CodeBackend {
                 "type": .string(running && !steer ? "queue_after_active" : "start_immediately"),
             ]),
         ]
+        // 首条消息传 titleSeed，让 T3 在空会话发首条消息时先落临时标题并触发自动命名。
+        let isFreshThread = (threadStreams[sessionId]?.messages.isEmpty ?? true)
+            && (threadStreams[sessionId]?.order.isEmpty ?? true)
+        if isFreshThread {
+            let firstLine = text
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            let seed = firstLine.isEmpty
+                ? (attachments.first?.name ?? "")
+                : (firstLine.count > 80 ? String(firstLine.prefix(79)) + "…" : firstLine)
+            if !seed.isEmpty {
+                payload["titleSeed"] = .string(seed)
+            }
+        }
         if steer { payload["deliveryIntent"] = .string("steer") }
         _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
     }
@@ -2823,8 +2843,9 @@ actor T3CodeBackend {
             "orchestration.dispatchCommand",
             payload: .object([
                 "commandId": .string(UUID().uuidString),
-                "type": .string("thread.title.regenerate"),
+                "type": .string("thread.metadata.update"),
                 "threadId": .string(sessionId),
+                "regenerateTitle": .bool(true),
             ])
         )
     }
