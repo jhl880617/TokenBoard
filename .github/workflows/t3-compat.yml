@@ -74,8 +74,8 @@ jobs:
             build > "$RESULTS/xcodebuild.log" 2>&1 || { tail -100 "$RESULTS/xcodebuild.log"; exit 1; }
           xcrun simctl bootstatus "$DEVICE" -b
           APP="$BUILD/Build/Products/Debug-iphonesimulator/TokenBoard.app"
-          xcrun lipo -verify_arch "$SIM_ARCH" "$APP/TokenBoard"
-          xcrun lipo -verify_arch "$SIM_ARCH" "$APP/PlugIns/TokenBoardWidget.appex/TokenBoardWidget"
+          xcrun lipo "$APP/TokenBoard" -verify_arch "$SIM_ARCH"
+          xcrun lipo "$APP/PlugIns/TokenBoardWidget.appex/TokenBoardWidget" -verify_arch "$SIM_ARCH"
           xcrun simctl install "$DEVICE" "$APP"
           xcrun simctl launch "$DEVICE" local.tokenboard.preview --claude-code-empty-demo
           sleep 3
