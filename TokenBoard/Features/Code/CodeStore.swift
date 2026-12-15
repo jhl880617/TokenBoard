@@ -1993,58 +1993,28 @@ final class CodeStore {
     // MARK: - 消息队列
 
     func editQueuedRun(_ run: CodeQueuedRun, text: String) async {
-        guard let sid = activeSession?.id else { return }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        do {
-            try await T3CodeBackend.shared.editQueuedRun(sessionId: sid, runId: run.id, text: clean)
-        } catch {
-            sessionError = error.localizedDescription
-        }
+        await performQueueChange(.edit(id: run.id, text: clean))
     }
 
-    func cancelQueuedRun(_ run: CodeQueuedRun) async {
+    func cancelQueuedRun(_ run: CodeQueuedRun) async { await performQueueChange(.cancel(id: run.id)) }
+    func promoteQueuedRun(_ run: CodeQueuedRun) async { await performQueueChange(.promote(id: run.id)) }
+    func moveQueuedRun(_ run: CodeQueuedRun, up: Bool) async { await performQueueChange(.move(id: run.id, up: up)) }
+    func resumeQueue() async { await performQueueChange(.resume) }
+
+    private func performQueueChange(_ change: T3QueueChange) async {
         guard let sid = activeSession?.id else { return }
+        let generation = sessionLoadGeneration
+        let version = configurationVersion
+        let host = Self.currentHost
         do {
-            try await T3CodeBackend.shared.cancelQueuedRun(sessionId: sid, runId: run.id)
+            try await T3CodeBackend.shared.changeQueue(sessionId: sid, expectedHost: host, change: change)
+        } catch is CancellationError {
+            return
         } catch {
-            sessionError = error.localizedDescription
-        }
-    }
-
-    func promoteQueuedRun(_ run: CodeQueuedRun) async {
-        guard let sid = activeSession?.id else { return }
-        do {
-            try await T3CodeBackend.shared.promoteQueuedRun(sessionId: sid, runId: run.id)
-        } catch {
-            sessionError = error.localizedDescription
-        }
-    }
-
-    /// 上移 / 下移一条排队消息：按当前列表顺序算「放到谁前面」。
-    func moveQueuedRun(_ run: CodeQueuedRun, up: Bool) async {
-        guard let sid = activeSession?.id,
-              let index = queuedRuns.firstIndex(of: run) else { return }
-        let before: String?
-        if up {
-            guard index > 0 else { return }
-            before = queuedRuns[index - 1].id
-        } else {
-            guard index + 1 < queuedRuns.count else { return }
-            before = index + 2 < queuedRuns.count ? queuedRuns[index + 2].id : nil
-        }
-        do {
-            try await T3CodeBackend.shared.reorderQueuedRun(sessionId: sid, runId: run.id, beforeRunId: before)
-        } catch {
-            sessionError = error.localizedDescription
-        }
-    }
-
-    func resumeQueue() async {
-        guard let sid = activeSession?.id else { return }
-        do {
-            try await T3CodeBackend.shared.resumeQueue(sessionId: sid)
-        } catch {
+            guard sessionLoadGeneration == generation, configurationVersion == version,
+                  activeSession?.id == sid, Self.currentHost == host else { return }
             sessionError = error.localizedDescription
         }
     }
@@ -2768,10 +2738,10 @@ final class CodeStore {
             guard var item = evt.timelineItem ?? payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
             let ordinal = payload["ordinal"]?.intValue ?? item.ordinal
             item.ordinal = ordinal
-            let duplicate = item.role == "user" && item.runId != nil
-                ? timeline.lastIndex { $0.role == "user" && $0.runId == item.runId && $0.text == item.text }
+            let duplicate = item.role == "user"
+                ? item.originMessageID.flatMap { timelineGroupIndex.offset(forMessageID: $0) }
                 : nil
-            if let idx = duplicate ?? timelineOffset(for: item.id) {
+            if let idx = timelineOffset(for: item.id) ?? duplicate {
                 let existing = timeline[idx]
                 guard existing != item else { return }
                 let previousOrdinal = existing.ordinal
@@ -2812,7 +2782,7 @@ final class CodeStore {
             }
             activeSession?.awaitingApproval = true
         case "queue_changed":
-            if let queue = evt.queuedRuns ?? payload["queue"]?.decode(as: [CodeQueuedRun].self) {
+            if let queue = evt.queuedRuns ?? payload["queue"]?.decode(as: [CodeQueuedRun].self), queuedRuns != queue {
                 queuedRuns = queue
             }
         case "approval_resolved":

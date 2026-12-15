@@ -197,7 +197,8 @@ enum T3Mapping {
                 scheduledTaskId: parsed.scheduledTaskId,
                 automationTitle: parsed.title,
                 isAutomation: parsed.isAutomation ? true : nil,
-                ordinal: message.t3Int("ordinal")
+                ordinal: message.t3Int("ordinal"),
+                originMessageID: role == "user" ? id : nil
             ),
             ordinal: message.t3Int("ordinal") ?? Int.max
         )
@@ -315,7 +316,8 @@ enum T3Mapping {
                     scheduledTaskId: scheduledTaskId,
                     automationTitle: automationTitle,
                     isAutomation: isAutomation,
-                    ordinal: item.t3Int("ordinal")
+                    ordinal: item.t3Int("ordinal"),
+                    originMessageID: role == "user" ? item.t3String("messageId") : nil
                 ),
                 ordinal: ordinal
             )
@@ -1695,24 +1697,23 @@ enum T3Mapping {
                 let lp = lhs.t3Int("queuePosition") ?? lhs.t3Int("ordinal") ?? Int.max
                 let rp = rhs.t3Int("queuePosition") ?? rhs.t3Int("ordinal") ?? Int.max
                 if lp != rp { return lp < rp }
-                return (lhs.t3Int("ordinal") ?? 0) < (rhs.t3Int("ordinal") ?? 0)
+                let left = lhs.t3Int("ordinal") ?? 0, right = rhs.t3Int("ordinal") ?? 0
+                return left == right ? (lhs.t3String("id") ?? "") < (rhs.t3String("id") ?? "") : left < right
             }
             .compactMap { run in
-                guard let id = run.t3String("id") else { return nil }
-                let message = run.t3String("userMessageId").flatMap { messages[$0] }
-                if message?.field("delegatedCompletion") != nil || message?.field("notification") != nil {
-                    return nil
-                }
-                let text = message?.field("context")?.field("guest")?.t3String("text")
-                    ?? message?.t3String("text")
+                guard let id = run.t3String("id"),
+                      let message = run.t3String("userMessageId").flatMap({ messages[$0] }),
+                      message.field("delegatedCompletion") == nil, message.field("notification") == nil else { return nil }
+                let text = message.field("context")?.field("guest")?.t3String("text")
+                    ?? message.t3String("text")
                     ?? ""
                 return CodeQueuedRun(
                     id: id,
                     text: text,
-                    requestedAt: run.t3String("requestedAt") ?? message?.t3String("createdAt") ?? "",
+                    requestedAt: run.t3String("requestedAt") ?? message.t3String("createdAt") ?? "",
                     queuePosition: run.t3Int("queuePosition"),
                     isHeld: run.t3Bool("queueHeld") == true,
-                    attachmentCount: message?.t3Array("attachments").count ?? 0
+                    attachmentCount: message.t3Array("attachments").count
                 )
             }
     }

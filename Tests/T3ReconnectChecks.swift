@@ -88,6 +88,45 @@ struct T3ReconnectChecks {
             print("切网保留在途请求通过")
             return
         }
+        if mode == "queue" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                guard let snapshot = event.timelineSnapshot else { continue }
+                precondition(snapshot.timeline.isEmpty && snapshot.queuedRuns.map(\.id) == ["a"])
+                break
+            }
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            while let event = try await iterator.next() {
+                precondition(event.timelineItem == nil, "queued input must not appear twice or before delivery")
+                guard let queue = event.queuedRuns, queue.map(\.id) == ["a", "b"] else { continue }
+                precondition(queue.last?.attachmentCount == 1)
+                break
+            }
+
+            // The RPC acknowledges before the updated rows come back. The second move
+            // must use the confirmed order, not the stale order still rendered by the phone.
+            try await backend.changeQueue(sessionId: "focused", expectedHost: "fixture", change: .move(id: "b", up: true))
+            try await backend.changeQueue(sessionId: "focused", expectedHost: "fixture", change: .move(id: "b", up: false))
+            var sawRestoredOrder = false
+            while let event = try await iterator.next() {
+                if event.queuedRuns?.map(\.id) == ["b", "a"] { sawRestoredOrder = true }
+                if sawRestoredOrder && event.queuedRuns?.map(\.id) == ["a", "b"] { break }
+            }
+            precondition(sawRestoredOrder)
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            var restoredInput = false
+            while let event = try await iterator.next() {
+                if event.timelineItem?.originMessageID == "message-b" { restoredInput = true }
+                if restoredInput && event.queuedRuns?.map(\.id) == ["a"] { break }
+            }
+            precondition(restoredInput)
+            print("T3 2.6 queue: new runs, attachment patch, two ordered gestures, and delivered input passed")
+            return
+        }
         if mode == "controls" {
             await backend.focusThread("focused")
             let connection = await backend.reconnect()

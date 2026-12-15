@@ -91,6 +91,57 @@ class Host(BaseHTTPRequestHandler):
                 mask = self.rfile.read(4)
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
                 msg = json.loads(payload)
+                if mode == "queue" and msg.get("_tag") == "Request":
+                    tag, request_id = msg["tag"], msg["id"]
+                    thread = {"id": "focused", "title": "Queue fixture"}
+                    def chunk(request, value):
+                        self.send_frame({"_tag": "Chunk", "requestId": request, "values": [value]})
+                    def ok(value):
+                        self.send_frame({"_tag": "Exit", "requestId": str(request_id),
+                                         "exit": {"_tag": "Success", "value": value}})
+                    def event(kind, payload):
+                        self.server.queue_seq += 1
+                        chunk(subscriptions["thread"], {"kind": "event", "sequence": self.server.queue_seq,
+                              "event": {"type": kind, "payload": payload}})
+                    def run(letter, position, status="queued"):
+                        return {"id": letter, "userMessageId": "message-" + letter,
+                                "status": status, "queuePosition": position, "ordinal": ord(letter)}
+                    def message(letter, text):
+                        return {"id": "message-" + letter, "runId": letter, "role": "user", "text": text}
+                    def item(letter):
+                        return {"id": "item-" + letter, "messageId": "message-" + letter,
+                                "runId": letter, "type": "user_message", "inputIntent": "queued_turn",
+                                "text": "same prompt", "ordinal": ord(letter)}
+                    if tag == "orchestration.subscribeShell":
+                        chunk(request_id, {"kind": "snapshot", "snapshot": {"threads": [thread], "projects": []}})
+                    elif tag == "subscribeServerConfig":
+                        chunk(request_id, {"config": {"providers": []}})
+                    elif tag == "orchestration.subscribeThread":
+                        subscriptions["thread"] = request_id
+                        chunk(request_id, {"kind": "snapshot", "snapshotSequence": 1, "projection": {
+                            "thread": thread, "runs": [run("a", 1)], "messages": [message("a", "same prompt")],
+                            "turnItems": [item("a")]}})
+                    elif tag == "server.getUsageSummary":
+                        if not self.server.mutations:
+                            event("run.created", run("b", 2))
+                            event("message.updated", {**message("b", "same prompt"),
+                                  "attachments": [{"kind": "image", "name": "fixture.png", "mimeType": "image/png"}]})
+                            event("turn-item.updated", item("b"))
+                        else:
+                            event("run.updated", run("b", 2, "running"))
+                        ok({"result": "ok"})
+                    elif tag == "orchestration.dispatchCommand":
+                        fields = msg["payload"]
+                        assert fields["type"] == "queued-run.reorder" and fields["runId"] == "b"
+                        self.server.mutations.append(fields)
+                        expected = "a" if len(self.server.mutations) == 1 else None
+                        assert fields["beforeRunId"] == expected
+                        ok({"sequence": self.server.queue_seq + 2})
+                        time.sleep(0.12)
+                        positions = (2, 1) if expected == "a" else (1, 2)
+                        event("run.updated", run("a", positions[0]))
+                        event("run.updated", run("b", positions[1]))
+                    continue
                 if mode == "controls" and msg.get("_tag") == "Request":
                     tag = msg["tag"]
                     thread = {"id": "focused", "title": "Fixture", "projectId": "project",
@@ -253,7 +304,7 @@ class ReconnectChecks(unittest.TestCase):
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "protocol", "controls", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+            for mode in ("race", "parallel", "protocol", "controls", "queue", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
                     self.run_case(binary, mode)
 
@@ -267,6 +318,7 @@ class ReconnectChecks(unittest.TestCase):
                 host.mutations = []
                 host.worktree_reads = []
                 host.history_reads = 0
+                host.queue_seq = 1
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
@@ -274,6 +326,8 @@ class ReconnectChecks(unittest.TestCase):
                            check=True, timeout=35)
             if mode == "protocol":
                 self.assertEqual(servers[0].history_reads, 1)
+            if mode == "queue":
+                self.assertEqual([p.get("beforeRunId") for p in servers[0].mutations], ["a", None])
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 3)
@@ -281,7 +335,7 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])
             elif mode != "healthy":
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

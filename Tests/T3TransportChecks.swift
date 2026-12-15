@@ -105,6 +105,7 @@ struct T3TransportChecks {
         textDeltaAndHistory()
         workingTreeRefresh()
         orderedHistoryPages()
+        queueMovesAndVisibility()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -446,6 +447,40 @@ struct T3TransportChecks {
         T3TurnItemOrder.upsert(row("equal-first", 5, text: "live edit"), items: &items, order: &order)
         precondition(order == ["later", "older", "live", "equal-first", "equal-second", "without-ordinal", "remaining"])
         precondition(items["equal-first"]?.t3String("text") == "live edit")
+    }
+
+    private static func queueMovesAndVisibility() {
+        let ids = ["first", "middle", "last"]
+        precondition(T3QueueChange.destination("middle", up: true, queue: ids) == .string("first"))
+        precondition(T3QueueChange.destination("middle", up: false, queue: ids) == .null)
+        precondition(T3QueueChange.destination("first", up: false, queue: ids) == .string("last"))
+        precondition(T3QueueChange.destination("last", up: false, queue: ids) == nil)
+        precondition(T3QueueChange.destination("removed", up: true, queue: ids) == nil)
+        let queued = CodeJSONValue.object(["status": .string("queued")])
+        let cancelled = CodeJSONValue.object(["status": .string("cancelled")])
+        let running = CodeJSONValue.object(["status": .string("running")])
+        let user = CodeJSONValue.object(["type": .string("user_message"), "inputIntent": .string("queued_turn")])
+        let raw = CodeJSONValue.object(["role": .string("user")])
+        precondition(T3QueueChange.hidesQueuedInput(user, run: queued, isTurnItem: true))
+        precondition(T3QueueChange.hidesQueuedInput(user, run: cancelled, isTurnItem: true))
+        precondition(!T3QueueChange.hidesQueuedInput(user, run: running, isTurnItem: true))
+        precondition(T3QueueChange.hidesQueuedInput(raw, run: cancelled, isTurnItem: false))
+        precondition(!T3QueueChange.hidesQueuedInput(raw, run: .object([
+            "status": .string("cancelled"), "startedAt": .string("fixture")
+        ]), isTurnItem: false))
+
+        func userItem(_ id: String, message: String) -> CodeTimelineItem {
+            CodeTimelineItem(id: id, role: "user", text: "same prompt", thinking: "",
+                             model: nil, durationMs: nil, tokensBefore: nil, sourceClient: "fixture",
+                             timestamp: "", toolCall: nil, runId: "same-run", originMessageID: message)
+        }
+        var groups = CodeTimelineGroup.build(from: [userItem("first-fallback", message: "msg-1"),
+                                                     userItem("second", message: "msg-2")])
+        var index = CodeTimelineGroupIndex(groups: groups)
+        precondition(index.offset(forMessageID: "msg-1") == 0 && index.offset(forMessageID: "msg-2") == 1)
+        precondition(index.replace(userItem("turn-item", message: "msg-1"), at: 0, groups: &groups))
+        precondition(index.offset(for: "first-fallback") == nil && index.offset(for: "turn-item") == 0)
+        precondition(index.offset(forMessageID: "msg-1") == 0 && index.offset(forMessageID: "msg-2") == 1)
     }
 
     private static func cancellationAndOversize() async throws {

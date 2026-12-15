@@ -15,6 +15,8 @@ enum T3CodeError: LocalizedError, Sendable {
     case approvalReplyUnconfirmed
     case scheduledTaskChanged
     case scheduledTaskApprovalUnavailable
+    case queueChanged
+    case queueBusy
 
     var errorDescription: String? {
         switch self {
@@ -34,6 +36,8 @@ enum T3CodeError: LocalizedError, Sendable {
         case .approvalReplyUnconfirmed: return "上一次提交还未确认，请先刷新 T3 的状态。"
         case .scheduledTaskChanged: return "任务已在其他设备更改或删除，请刷新后重新编辑。"
         case .scheduledTaskApprovalUnavailable: return "这个模型不支持需要审批的定时任务。"
+        case .queueChanged: return "消息队列已变更，请从当前列表重新选择。"
+        case .queueBusy: return "上一项队列操作还在同步，请稍后再试。"
         case .modelUnavailable:
             return "当前模型已隐藏或不可用，请重新选择模型。"
         case .reasoningUnavailable:
@@ -129,6 +133,7 @@ actor T3CodeBackend {
         var status = StatusSnapshot()
         var queuedMessageIDs: Set<String> = []
         var queuedRuns: [CodeQueuedRun] = []
+        var userItemByMessageID: [String: String] = [:]
     }
 
     private struct HistoryDownloadKey: Hashable {
@@ -143,6 +148,8 @@ actor T3CodeBackend {
     }
 
     private var historyDownloads: [HistoryDownloadKey: HistoryDownload] = [:]
+    private var queueOperations: [String: UUID] = [:]
+    private var queueReceipts: [String: (subscription: UUID, sequence: Int)] = [:]
 
     /// 短连接 HTTP 会话：用于票据竞速、附件上传下载与历史分页，避免死连接长时间阻塞。
     private static func makeHTTPSession() -> URLSession {
@@ -922,6 +929,8 @@ actor T3CodeBackend {
         failWaiters(with: T3CodeError.disconnected)
         for download in historyDownloads.values { download.task.cancel() }
         historyDownloads.removeAll()
+        queueOperations.removeAll()
+        queueReceipts.removeAll()
         for (_, state) in threadStreams {
             state.task?.cancel()
             for consumer in state.consumers.values { consumer.finish(throwing: T3CodeError.disconnected) }
@@ -1171,6 +1180,7 @@ actor T3CodeBackend {
     private func startThreadSubscription(_ threadId: String, existing: Feed? = nil) {
         guard let client else { return }
         if let previous = threadStreams[threadId]?.subscription { cancelHistoryDownloads(subscription: previous) }
+        queueReceipts[threadId] = nil
         let subscription = UUID()
         let acceptsTextDeltas = threadStreams[threadId]?.acceptsTextDeltas ?? true
         let task = Task { [weak self] in
@@ -1192,13 +1202,32 @@ actor T3CodeBackend {
     private func threadStreamEnded(_ threadId: String, subscription: UUID) {
         guard let state = threadStreams[threadId], state.subscription == subscription else { return }
         threadStreams.removeValue(forKey: threadId)
+        queueOperations[threadId] = nil
+        queueReceipts[threadId] = nil
         cancelHistoryDownloads(subscription: subscription)
         failThreadWaiters(for: threadId, with: T3CodeError.disconnected)
         for consumer in state.consumers.values { consumer.finish(throwing: T3CodeError.disconnected) }
     }
 
     private func insert(_ item: CodeJSONValue, into state: inout ThreadStream) {
+        if let id = item.t3String("id"), let old = state.items[id], old.t3String("type") == "user_message",
+           let previousMessage = old.t3String("messageId"),
+           previousMessage != item.t3String("messageId") || item.t3String("type") != "user_message",
+           state.userItemByMessageID[previousMessage] == id {
+            state.userItemByMessageID[previousMessage] = nil
+        }
         T3TurnItemOrder.upsert(item, items: &state.items, order: &state.order)
+        indexUserItem(item, state: &state)
+    }
+
+    private func indexUserItem(_ item: CodeJSONValue?, state: inout ThreadStream) {
+        guard let item, item.t3String("type") == "user_message",
+              let message = item.t3String("messageId"), let id = item.t3String("id") else { return }
+        state.userItemByMessageID[message] = id
+    }
+
+    private func hidesQueuedInput(_ raw: CodeJSONValue, state: ThreadStream, isTurnItem: Bool) -> Bool {
+        T3QueueChange.hidesQueuedInput(raw, run: raw.t3String("runId").flatMap { state.runs[$0] }, isTurnItem: isTurnItem)
     }
 
     private func handleThreadValue(threadId: String, subscription: UUID, value: CodeJSONValue) {
@@ -1236,6 +1265,11 @@ actor T3CodeBackend {
                 projection.t3Array("turnItems") + projection.t3Array("visibleTurnItems").compactMap { $0.field("item") },
                 items: &state.items, order: &state.order
             )
+            state.userItemByMessageID.removeAll(keepingCapacity: true)
+            for id in state.order {
+                let item = state.items[id]
+                indexUserItem(item, state: &state)
+            }
             state.messages.removeAll()
             state.plans.removeAll()
             state.runs.removeAll()
@@ -1310,6 +1344,7 @@ actor T3CodeBackend {
                 guard let payload else { break }
                 let previousItem = payload.t3String("id").flatMap { state.items[$0] }
                 insert(payload, into: &state)
+                if hidesQueuedInput(payload, state: state, isTurnItem: true) { break }
                 if let previousItem,
                    let id = payload.t3String("id"),
                    let itemType = payload.t3String("type"),
@@ -1361,8 +1396,9 @@ actor T3CodeBackend {
                 // 同一条用户消息同时有 message 与 turn item 两套事件，item 才是对话流的权威来源
                 // （t3code packages/client-runtime/src/work-log/threadFeed.ts 只用 item），
                 // 已经有对应 item 时不再单独发气泡，否则会变成两个气泡。
-                let hasItem = state.items.values.contains { $0.t3String("messageId") == id }
+                let hasItem = state.userItemByMessageID[id] != nil
                 if payload.t3String("role") == "user", !hasItem,
+                   !state.queuedMessageIDs.contains(id), !hidesQueuedInput(payload, state: state, isTurnItem: false),
                    let entry = T3Mapping.messageEntry(payload, engine: engineName(threadId: threadId, state: state)) {
                     projectedItem = entry.item
                     projectedItem?.ordinal = entry.ordinal
@@ -1402,11 +1438,19 @@ actor T3CodeBackend {
                     state.status = next
                     pending.append(("status_changed", statusPayload(next)))
                 }
-            case "run.updated":
+            case "run.created", "run.updated":
                 if let payload, let id = payload.t3String("id") {
-                    queueMayHaveChanged = state.runs[id]?.t3String("status") == "queued"
-                        || payload.t3String("status") == "queued"
+                    let wasQueued = state.runs[id]?.t3String("status") == "queued"
+                    let queued = payload.t3String("status") == "queued"
+                    queueMayHaveChanged = wasQueued || queued
                     state.runs[id] = payload
+                    if wasQueued, !queued, payload.t3String("status") != "cancelled",
+                       let messageID = payload.t3String("userMessageId"),
+                       let itemID = state.userItemByMessageID[messageID], let item = state.items[itemID],
+                       let entry = timelineEntry(item, threadId: threadId, state: state) {
+                        projectedItem = entry.item
+                        pending.append(("timeline_item", [:]))
+                    }
                 }
             case "checkpoint.captured":
                 if let payload, let id = payload.t3String("id"),
@@ -1624,6 +1668,7 @@ actor T3CodeBackend {
         // The message projection is only a compatibility fallback.
         guard !state.order.isEmpty else {
             return state.messages.values
+                .filter { !hidesQueuedInput($0, state: state, isTurnItem: false) }
                 .compactMap { T3Mapping.messageEntry($0, engine: engine)?.item }
                 .sorted { $0.timestamp < $1.timestamp }
         }
@@ -1631,7 +1676,8 @@ actor T3CodeBackend {
             ?? state.projection?.field("thread")?.field("modelSelection")
         let model = T3Mapping.modelFullId(selection: selection)
         return (ids ?? state.order[...]).compactMap { id in
-            state.items[id].flatMap { T3Mapping.timelineEntry($0, model: model, engine: engine)?.item }
+            guard let item = state.items[id], !hidesQueuedInput(item, state: state, isTurnItem: true) else { return nil }
+            return T3Mapping.timelineEntry(item, model: model, engine: engine)?.item
         }
     }
 
@@ -2076,79 +2122,87 @@ actor T3CodeBackend {
 
     // MARK: - 消息队列
 
-    private func queueCommand(_ type: String, sessionId: String, runId: String) async throws {
-        _ = try await call(
-            "orchestration.dispatchCommand",
-            payload: .object([
-                "commandId": .string(UUID().uuidString),
-                "type": .string(type),
-                "threadId": .string(sessionId),
-                "runId": .string(runId),
-            ])
-        )
-    }
-
-    func editQueuedRun(sessionId: String, runId: String, text: String) async throws {
+    func changeQueue(sessionId: String, expectedHost: String, change: T3QueueChange) async throws {
+        try Task.checkCancellation()
+        guard expectedHost == pairedHostKey else { throw T3CodeError.disconnected }
         try await ensureConnected()
-        _ = try await call(
-            "orchestration.dispatchCommand",
-            payload: .object([
-                "commandId": .string(UUID().uuidString),
-                "type": .string("queued-run.edit"),
-                "threadId": .string(sessionId),
-                "runId": .string(runId),
-                "text": .string(text),
-            ])
-        )
-    }
+        guard expectedHost == pairedHostKey, activeHostKey == expectedHost else { throw T3CodeError.disconnected }
+        try await ensureThread(sessionId)
+        try Task.checkCancellation()
+        guard expectedHost == pairedHostKey, activeHostKey == expectedHost, let source = client,
+              let subscription = threadStreams[sessionId]?.subscription else { throw T3CodeError.disconnected }
 
-    func cancelQueuedRun(sessionId: String, runId: String) async throws {
-        try await ensureConnected()
-        try await queueCommand("queued-run.cancel", sessionId: sessionId, runId: runId)
-    }
+        guard queueOperations[sessionId] == nil else { throw T3CodeError.queueBusy }
+        let pending = UUID()
+        queueOperations[sessionId] = pending
+        defer { if queueOperations[sessionId] == pending { queueOperations[sessionId] = nil } }
 
-    /// beforeRunId 为空表示放到队尾。
-    func reorderQueuedRun(sessionId: String, runId: String, beforeRunId: String?) async throws {
-        try await ensureConnected()
-        let payload: [String: CodeJSONValue] = [
-            "commandId": .string(UUID().uuidString),
-            "type": .string("queued-run.reorder"),
-            "threadId": .string(sessionId),
-            "runId": .string(runId),
-            "beforeRunId": beforeRunId.map(CodeJSONValue.string) ?? .null,
+        // Wait for the acknowledged order before interpreting a second up/down gesture.
+        if let receipt = queueReceipts[sessionId], receipt.subscription == subscription {
+            let deadline = ContinuousClock.now + .milliseconds(600)
+            while (threadStreams[sessionId]?.serverSequence ?? 0) < receipt.sequence {
+                guard source === client, activeHostKey == expectedHost, pairedHostKey == expectedHost,
+                      threadStreams[sessionId]?.subscription == subscription else { throw T3CodeError.disconnected }
+                if ContinuousClock.now >= deadline {
+                    // A legacy or stalled peer may acknowledge without delivering the
+                    // corresponding update. Repair only this subscription; do not resend.
+                    if let stalled = threadStreams[sessionId], stalled.subscription == subscription {
+                        stalled.task?.cancel()
+                        threadStreams[sessionId]?.hasSnapshot = false
+                        startThreadSubscription(sessionId)
+                    }
+                    throw T3CodeError.queueBusy
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        guard source === client, activeHostKey == expectedHost, pairedHostKey == expectedHost,
+              let state = threadStreams[sessionId], state.subscription == subscription else { throw T3CodeError.disconnected }
+        let thread = threadRow(sessionId) ?? state.projection?.field("thread")
+        guard thread?.t3String("archivedAt") == nil, thread?.t3String("deletedAt") == nil else {
+            throw T3CodeError.queueChanged
+        }
+        if let runID = change.runID, !state.queuedRuns.contains(where: { $0.id == runID }) {
+            throw T3CodeError.queueChanged
+        }
+
+        var fields: [String: CodeJSONValue] = [
+            "commandId": .string(pending.uuidString), "threadId": .string(sessionId)
         ]
-        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
-    }
-
-    /// 把排队消息提前塞进当前正在跑的回合，当插话处理。
-    func promoteQueuedRun(sessionId: String, runId: String) async throws {
-        try await ensureConnected()
-        let target = threadStreams[sessionId]?.runs.values
-            .first { $0.t3String("status") == "running" }?.t3String("id")
-            ?? threadRow(sessionId)?.t3String("activeRunId")
-        guard let target else { throw T3CodeError.invalidResponse }
-        _ = try await call(
-            "orchestration.dispatchCommand",
-            payload: .object([
-                "commandId": .string(UUID().uuidString),
-                "type": .string("queued-message.promote-to-steer"),
-                "threadId": .string(sessionId),
-                "queuedRunId": .string(runId),
-                "targetRunId": .string(target),
-            ])
-        )
-    }
-
-    func resumeQueue(sessionId: String) async throws {
-        try await ensureConnected()
-        _ = try await call(
-            "orchestration.dispatchCommand",
-            payload: .object([
-                "commandId": .string(UUID().uuidString),
-                "type": .string("queue.resume"),
-                "threadId": .string(sessionId),
-            ])
-        )
+        switch change {
+        case .edit(let id, let text):
+            guard !state.approvals.values.contains(where: { $0.request.questions?.isEmpty == false }) else {
+                throw T3CodeError.queueChanged
+            }
+            fields["type"] = .string("queued-run.edit")
+            fields["runId"] = .string(id)
+            fields["text"] = .string(text)
+        case .cancel(let id):
+            fields["type"] = .string("queued-run.cancel")
+            fields["runId"] = .string(id)
+        case .move(let id, let up):
+            guard let destination = T3QueueChange.destination(id, up: up, queue: state.queuedRuns.map(\.id)) else { return }
+            fields["type"] = .string("queued-run.reorder")
+            fields["runId"] = .string(id)
+            fields["beforeRunId"] = destination
+        case .promote(let id):
+            let candidate = state.runs.values
+                .filter { ["preparing", "starting", "running", "waiting"].contains($0.t3String("status") ?? "") }
+                .max { ($0.t3Int("ordinal") ?? 0) < ($1.t3Int("ordinal") ?? 0) }
+            guard let target = candidate?.t3String("id") ?? thread?.t3String("activeRunId"), target != id else {
+                throw T3CodeError.queueChanged
+            }
+            fields["type"] = .string("queued-message.promote-to-steer")
+            fields["queuedRunId"] = .string(id)
+            fields["targetRunId"] = .string(target)
+        case .resume:
+            guard !state.queuedRuns.isEmpty else { return }
+            fields["type"] = .string("queue.resume")
+        }
+        let result = try await call("orchestration.dispatchCommand", payload: .object(fields))
+        if let sequence = result.t3Int("sequence"), threadStreams[sessionId]?.subscription == subscription {
+            queueReceipts[sessionId] = (subscription, sequence)
+        }
     }
 
     func modelCatalog() async throws -> CodeModelCatalog? {
@@ -2379,6 +2433,10 @@ actor T3CodeBackend {
         let added = T3TurnItemOrder.mergePage(
             pageItems.map { $0.field("item") ?? $0 }, items: &state.items, order: &state.order
         )
+        for id in added {
+            let item = state.items[id]
+            indexUserItem(item, state: &state)
+        }
         for message in page.t3Array("messages") {
             if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }
         }

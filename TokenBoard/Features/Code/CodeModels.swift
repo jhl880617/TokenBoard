@@ -584,6 +584,8 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var automationTitle: String? = nil
     var isAutomation: Bool? = nil
     var ordinal: Int? = nil
+    /// Stable v2 message identity: a raw message and its turn item represent the same input.
+    var originMessageID: String? = nil
 }
 
 extension CodeTimelineItem {
@@ -783,6 +785,7 @@ struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
 struct CodeTimelineGroupIndex: Sendable {
     private var starts: [Int] = []
     private var offsetsByID: [String: Int] = [:]
+    private var offsetsByMessageID: [String: Int] = [:]
 
     init(groups: [CodeTimelineGroup] = []) {
         var offset = 0
@@ -790,15 +793,18 @@ struct CodeTimelineGroupIndex: Sendable {
             starts.append(offset)
             for item in group.items {
                 offsetsByID[item.id] = offset
+                if item.role == "user", let id = item.originMessageID { offsetsByMessageID[id] = offset }
                 offset += 1
             }
         }
     }
 
     func offset(for id: String) -> Int? { offsetsByID[id] }
+    func offset(forMessageID id: String) -> Int? { offsetsByMessageID[id] }
 
     mutating func append(_ item: CodeTimelineItem, at offset: Int, groups: inout [CodeTimelineGroup]) {
         offsetsByID[item.id] = offset
+        if item.role == "user", let id = item.originMessageID { offsetsByMessageID[id] = offset }
         if CodeTimelineGroup.isResponseItem(item),
            let last = groups.indices.last, groups[last].isResponse {
             var rows = groups[last].items
@@ -827,6 +833,10 @@ struct CodeTimelineGroupIndex: Sendable {
             if offsetsByID[old.id] == offset { offsetsByID[old.id] = nil }
             offsetsByID[item.id] = offset
         }
+        if old.role == "user", let id = old.originMessageID,
+           old.originMessageID != item.originMessageID || item.role != "user",
+           offsetsByMessageID[id] == offset { offsetsByMessageID[id] = nil }
+        if item.role == "user", let id = item.originMessageID { offsetsByMessageID[id] = offset }
         if Self.sameSummaryInputs(old, item) {
             groups[group].items[index] = item
         } else {
@@ -900,6 +910,40 @@ struct CodeQueuedRun: Codable, Identifiable, Hashable, Sendable {
     let queuePosition: Int?
     let isHeld: Bool
     let attachmentCount: Int
+}
+
+enum T3QueueChange: Sendable {
+    case edit(id: String, text: String)
+    case cancel(id: String)
+    case promote(id: String)
+    case move(id: String, up: Bool)
+    case resume
+
+    var runID: String? {
+        switch self {
+        case .edit(let id, _), .cancel(let id), .promote(let id), .move(let id, _): id
+        case .resume: nil
+        }
+    }
+
+    static func destination(_ id: String, up: Bool, queue: [String]) -> CodeJSONValue? {
+        guard let index = queue.firstIndex(of: id) else { return nil }
+        if up { return index > 0 ? .string(queue[index - 1]) : nil }
+        guard index + 1 < queue.count else { return nil }
+        return index + 2 < queue.count ? .string(queue[index + 2]) : .null
+    }
+
+    static func hidesQueuedInput(_ raw: CodeJSONValue, run: CodeJSONValue?, isTurnItem: Bool) -> Bool {
+        let user = isTurnItem ? raw.t3String("type") == "user_message" : raw.t3String("role") == "user"
+        guard user else { return false }
+        let status = run?.t3String("status")
+        if status == "queued" { return true }
+        if status == "cancelled" {
+            if isTurnItem { return raw.t3String("inputIntent") == "queued_turn" }
+            return run?.t3String("startedAt") == nil
+        }
+        return false
+    }
 }
 
 enum CodePendingSubmissionStatus: Codable, Equatable, Sendable {
