@@ -21,7 +21,8 @@ enum T3Settings {
     static let candidateURLs = CommandLine.arguments.dropFirst(2).map { "http://127.0.0.1:" + $0 }
     static let routes = candidateURLs.map { T3Route(url: $0, origin: .discovered) }
     static var lastGoodURL: String?
-    static func token() throws -> String { "test" }
+    static var fixtureToken = "test"
+    static func token() throws -> String { fixtureToken }
     static func sameRoute(_ a: String?, _ b: String?) -> Bool { a == b }
     static func saveRoutes(_ routes: [String]) {}
     static func saveServerVersion(_ version: String) {}
@@ -87,6 +88,46 @@ struct T3ReconnectChecks {
             precondition(value.t3String("result") == "ok")
             print("切网保留在途请求通过")
             return
+        }
+        if mode.hasPrefix("warmShell") {
+            let phases = backend.observeLinkPhase()
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            let before = await backend.currentCachedShellSnapshot()?.presentation.byID["focused"]
+            precondition(before?.title == "Original")
+            if mode == "warmShellCredential" { T3Settings.fixtureToken = "renewed-token" }
+            let drop = try await backend.fetchUsageSummary(payload: .object([:]))
+            precondition(drop.t3String("result") == "drop")
+            // The server withholds its marker even after a valid replayed row.
+            // Neither that row nor a cache hit can report the second connection live.
+            if ["warmShellReplay", "warmShellUnchanged", "warmShellNoReceipt"].contains(mode) {
+                for await phase in phases {
+                    if case .reconnecting = phase { break }
+                }
+                try await Task.sleep(for: .milliseconds(130))
+                let inReplay = await backend.currentLinkPhase()
+                let early = await backend.currentCachedShellSnapshot()
+                precondition(!inReplay.isConnected && early == nil)
+            }
+            let deadline = ContinuousClock.now + .seconds(6)
+            while ContinuousClock.now < deadline {
+                let phase = await backend.currentLinkPhase()
+                let snapshot = await backend.currentCachedShellSnapshot()
+                if mode == "warmShellPermission", case .failed = phase {
+                    precondition(snapshot == nil)
+                    print("warm shell fixture: denied ticket does not expose cached sessions")
+                    return
+                }
+                if phase.isConnected, let row = snapshot?.presentation.byID["focused"] {
+                    let expected = mode == "warmShellReplay" ? "Replayed" : mode == "warmShellUnchanged" ? "Original" : "Fresh"
+                    if row.title == expected {
+                        print("warm shell fixture:", mode, "delivered", expected)
+                        return
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            preconditionFailure("Warm/cold reconnect did not deliver the expected authoritative shell")
         }
         if mode == "bulk" {
             let initial = await backend.reconnect()

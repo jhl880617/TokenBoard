@@ -107,6 +107,7 @@ struct T3TransportChecks {
         orderedHistoryPages()
         queueMovesAndVisibility()
         try sparseShell()
+        try warmShellReplay()
         try fileQuoteContext()
         bulkTriagePolicy()
         fileScopeBoundaries()
@@ -114,6 +115,91 @@ struct T3TransportChecks {
         try approvalReplyPolicy()
         try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
+    }
+
+    private static func warmShellReplay() throws {
+        func encoded(_ s: String) throws -> CodeJSONValue {
+            try JSONDecoder().decode(CodeJSONValue.self, from: Data(s.utf8))
+        }
+        let original = try encoded(#"{"id":"focused","title":"Original","snoozedUntil":"tomorrow"}"#)
+        let route = URL(string: "https://fixture.local:4312/a")!
+        let credential = Data([4, 7])
+        let origin = T3ShellResumeOrigin(host: "host-1", route: route, credential: credential)
+        precondition(origin == T3ShellResumeOrigin(host: "host-1", route: route, credential: credential))
+        precondition(origin != T3ShellResumeOrigin(host: "host-2", route: route, credential: credential))
+        precondition(origin != T3ShellResumeOrigin(host: "host-1", route: route, credential: Data([8])))
+        precondition(origin != T3ShellResumeOrigin(host: "host-1",
+                       route: URL(string: "https://fixture.local:4312/b")!, credential: credential))
+        precondition(T3ShellReplay(rows: [:], archived: [:], projects: [:], sequence: 10) == nil)
+        func start() -> T3ShellReplay {
+            T3ShellReplay(rows: ["focused": original], archived: [:], projects: [:], sequence: 10)!
+        }
+
+        let exact = try encoded(#"{"kind":"synchronized"}"#)
+        let finish = try encoded(#"{"kind":"synchronized","throughSequence":19}"#)
+        let patch = try encoded(#"{"kind":"thread.patched","sequence":12,"location":"active","threadId":"focused","patch":{"title":"Replayed","snoozedUntil":null}}"#)
+        let orderedCursor = try encoded(#"{"kind":"cursor","sequence":15}"#)
+        let regressedCursor = try encoded(#"{"kind":"cursor","sequence":11}"#)
+        let conflictingDuplicate = try encoded(#"{"kind":"cursor","sequence":12}"#)
+        let missingBase = try encoded(#"{"kind":"thread.patched","sequence":13,"location":"active","threadId":"other","patch":{"title":"Missing"}}"#)
+        let snapshotRequired = try encoded(#"{"kind":"snapshot-required"}"#)
+        let malformedMarker = try encoded(#"{"kind":"synchronized","throughSequence":null}"#)
+        let fresh = try encoded(#"{"kind":"snapshot","snapshot":{"threads":[],"projects":[],"snapshotSequence":1}}"#)
+        let enrichment = try encoded(#"{"kind":"snapshot","resolvedRepositoryIdentityRoots":["/fixture"],"snapshot":{"threads":[],"projects":[],"snapshotSequence":16}}"#)
+
+        var replay = start()
+        precondition(replay.request.t3Int("afterSequence") == 10)
+        precondition(replay.consume(enrichment) == .waiting)
+        guard case .resumed(let untouched) = replay.consume(exact) else { preconditionFailure("same cursor") }
+        precondition(untouched.field("snapshot")?.t3Int("snapshotSequence") == 10)
+        precondition(untouched.field("snapshot")?.t3Array("threads") == [original])
+
+        replay = start()
+        precondition(replay.consume(patch) == .waiting)
+        precondition(replay.consume(patch) == .waiting)
+        precondition(replay.consume(orderedCursor) == .waiting)
+        guard case .resumed(let updated) = replay.consume(finish) else { preconditionFailure("numbered marker") }
+        let data = updated.field("snapshot")
+        precondition(data?.t3Int("snapshotSequence") == 19)
+        precondition(data?.t3Array("threads").first?.t3String("title") == "Replayed")
+        precondition(data?.t3Array("threads").first?.objectValue?["snoozedUntil"] == .null)
+
+        replay = start()
+        precondition(replay.consume(patch) == .waiting && replay.consume(exact) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(patch) == .waiting && replay.consume(regressedCursor) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(patch) == .waiting && replay.consume(conflictingDuplicate) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(missingBase) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(snapshotRequired) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(malformedMarker) == .fullRequired)
+        replay = start()
+        precondition(replay.consume(fresh) == .fresh(fresh))
+        replay = start()
+        for _ in 0..<192 { precondition(replay.consume(enrichment) == .waiting) }
+        precondition(replay.consume(enrichment) == .fullRequired)
+
+        var rows: [String: CodeJSONValue] = [:]
+        for i in 0..<4_000 {
+            let id = "thread-\(i)"
+            rows[id] = .object(["id": .string(id), "title": .string("Representative Code shell run"),
+                                "projectId": .string("repo"), "status": .string("idle"),
+                                "updatedAt": .string("2026-12-15T08:00:00.000Z")])
+        }
+        var large = T3ShellReplay(rows: rows, archived: [:], projects: [:], sequence: 10)!
+        let requestBytes = try JSONEncoder().encode(large.request).count
+        guard case .resumed(let full) = large.consume(exact) else { preconditionFailure("large same cursor") }
+        let returned = Dictionary(uniqueKeysWithValues: full.field("snapshot")!.t3Array("threads").map {
+            ($0.t3String("id")!, $0)
+        })
+        precondition(returned == rows)
+        let coldBytes = try JSONEncoder().encode(full).count
+        let warmBytes = try JSONEncoder().encode(exact).count + requestBytes
+        precondition(coldBytes > warmBytes * 100)
+        print("warm same-cursor synthetic 4,000-row shell, identical cached rows: full shell \(coldBytes) bytes, warm request + completion \(warmBytes) bytes before framing")
     }
 
     private static func streamedFrames() async throws {

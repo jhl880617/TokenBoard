@@ -24,6 +24,11 @@ struct T3ShellPresentationCache {
 
 /// 把 T3 的线程 / 条目 / 请求 / 配置翻译成现有界面结构，纯函数，不持有状态。
 enum T3Mapping {
+    // Memory only: a cached shell may never survive changing the paired credential.
+    static func shellCredentialIdentity(_ token: String) -> Data {
+        Data(SHA256.hash(data: Data(token.utf8)))
+    }
+
     struct TimelineEntry {
         let item: CodeTimelineItem
         let ordinal: Int

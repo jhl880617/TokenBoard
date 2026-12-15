@@ -186,6 +186,19 @@ actor T3CodeBackend {
     private var shellRepairTask: Task<Void, Never>?
     private var shellSubscription = UUID()
     private var shellCursor = T3ShellCursor()
+    private var shellResumeSupported = false
+    private var shellBaselineIsAuthoritative = false
+    private var activeShellCredential: Data?
+    private var recentShell: RecentShell?
+    private var recentShellExpiry: Task<Void, Never>?
+
+    private struct RecentShell: Sendable {
+        let id: UUID
+        let origin: T3ShellResumeOrigin
+        let expiresAt: ContinuousClock.Instant
+        let replay: T3ShellReplay
+    }
+
     private var configTask: Task<Void, Never>?
     private var connecting: Task<Void, Error>?
     private var shellPresentationCache = T3ShellPresentationCache()
@@ -468,7 +481,8 @@ actor T3CodeBackend {
     /// 切网时旧连接先掉线，交给已启动的候选任务接管。
     private func handleUnexpectedDrop(for droppedClient: T3Client) {
         guard client === droppedClient else { return }
-        clearTransport()
+        rememberRecentShell()
+        clearTransport(keepRecentShell: true)
         if connecting != nil {
             setPhase(.reconnecting(attempt: 1))
             return
@@ -567,6 +581,7 @@ actor T3CodeBackend {
             if !isNetworkSatisfied || isInBackground {
                 setPhase(.offline)
             } else if !isRetryableError(failure) {
+                forgetRecentShell()
                 setPhase(.failed(failure.localizedDescription))
             } else {
                 consecutiveFailures += 1
@@ -615,13 +630,15 @@ actor T3CodeBackend {
 
         if client == nil, !linkPhase.isBusy { setPhase(.connecting) }
         let start = ContinuousClock.now
-        let ready = try await raceRoutes(candidates, token: token, attempt: attempt)
+        let credential = T3Mapping.shellCredentialIdentity(token)
+        let ready = try await raceRoutes(candidates, token: token, host: host, credential: credential,
+                                         attempt: attempt)
         let winner = ready.client
         await winner.onUnexpectedDrop { [weak self, weak winner] in
             guard let winner else { return }
             Task { await self?.handleUnexpectedDrop(for: winner) }
         }
-        guard !Task.isCancelled, host == pairedHostKey else {
+        guard !Task.isCancelled, host == pairedHostKey, (try? T3Settings.token()) == token else {
             await winner.disconnect()
             throw CancellationError()
         }
@@ -637,6 +654,9 @@ actor T3CodeBackend {
         client = winner
         activeBaseURL = ready.url
         activeHostKey = host
+        activeShellCredential = credential
+        shellResumeSupported = ready.resumedShell
+        forgetRecentShell()
         routeFailures[ready.url.absoluteString] = nil
         handleShellValue(ready.snapshot, from: winner)
         startShellSubscription(on: winner, existing: ready.shell)
@@ -690,13 +710,14 @@ actor T3CodeBackend {
         let client: T3Client
         let shell: Feed
         let snapshot: CodeJSONValue
+        let resumedShell: Bool
         let config: Feed
         let thread: (String, T3Client.Subscription)?
     }
 
     /// 各候选仅做只读订阅。快照前的增量不能作为可用依据，胜出后沿用同一条流。
     private static func prepareRoute(_ url: URL, token: String, http: URLSession, sockets: URLSession,
-                                     focused: String?, attempt: Int) async throws -> ReadyRoute {
+                                     focused: String?, attempt: Int, recent: RecentShell?) async throws -> ReadyRoute {
         let start = ContinuousClock.now
         let ticket = try await T3Client.fetchWebSocketTicket(baseURL: url, accessToken: token,
             session: http, timeoutInterval: attempt == 1 ? 5 : 8)
@@ -706,38 +727,91 @@ actor T3CodeBackend {
         let candidate = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token), session: sockets)
         do {
             try await candidate.connect(skipDescriptorCheck: true, preFetchedTicket: ticket)
-            let shell = await candidate.subscribe("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
+            // Search config and focused thread concurrently with initial shell sync.
+            let resume = recent.flatMap { $0.expiresAt > .now ? $0.replay : nil }
+            let shell = await candidate.subscription("orchestration.subscribeShell",
+                                                     payload: resume?.request ?? T3ShellWire.completionRequest)
             let config = await candidate.subscribe("subscribeServerConfig", payload: .object([
                 "omitKeybindings": .bool(true), "usageLimitSources": .bool(true),
                 "providerStatusDeltas": .bool(true), "modelCapabilityProfiles": .bool(true)
             ]))
             var thread: (String, T3Client.Subscription)?
             if let focused { thread = (focused, await subscribeThread(focused, on: candidate)) }
-            let snapshot = try await withThrowingTaskGroup(of: CodeJSONValue.self) { group in
-                group.addTask {
-                    for try await value in shell {
-                        if value.t3String("kind") == "snapshot", value.field("resolvedRepositoryIdentityRoots") == nil {
-                            let data = value.field("snapshot") ?? value
-                            guard data.field("threads")?.arrayValue != nil || data.field("projects")?.arrayValue != nil
-                                else { throw T3CodeError.invalidResponse }
-                            return value
-                        }
-                    }
-                    throw T3CodeError.disconnected
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(attempt == 1 ? 10 : 14))
-                    throw T3CodeError.timeout
-                }
-                defer { group.cancelAll() }
-                guard let value = try await group.next() else { throw T3CodeError.disconnected }
-                return value
-            }
+            let prepared = try await prepareInitialShell(on: candidate, subscription: shell,
+                                                         resume: resume, attempt: attempt)
             try Task.checkCancellation()
-            return ReadyRoute(url: url, client: candidate, shell: shell, snapshot: snapshot, config: config, thread: thread)
+            return ReadyRoute(url: url, client: candidate, shell: prepared.feed, snapshot: prepared.snapshot,
+                              resumedShell: prepared.resumed, config: config, thread: thread)
         } catch {
             await candidate.disconnect()
             throw error
+        }
+    }
+
+    private static func prepareInitialShell(
+        on candidate: T3Client, subscription: T3Client.Subscription, resume: T3ShellReplay?, attempt: Int
+    ) async throws -> (feed: Feed, snapshot: CodeJSONValue, resumed: Bool) {
+        if let resume {
+            let result = try? await withThrowingTaskGroup(of: T3ShellReplay.Step.self) { group in
+                group.addTask {
+                    var replay = resume
+                    for try await value in subscription.stream {
+                        let step = replay.consume(value)
+                        if step != .waiting { return step }
+                    }
+                    return .fullRequired
+                }
+                group.addTask {
+                    try await Task.sleep(for: .milliseconds(1_200))
+                    return .fullRequired
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? .fullRequired
+            }
+            try Task.checkCancellation()
+            if case .resumed(let snapshot) = result {
+                return (subscription.stream, snapshot, true)
+            }
+            if case .fresh(let snapshot) = result {
+                return (subscription.stream, snapshot, false)
+            }
+
+            // Old/restarted peers, unavailable replay, malformed data and timeouts
+            // fall back on the same socket, without trusting any replayed row.
+            await candidate.cancelSubscription(subscription)
+            let cold = await candidate.subscription("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
+            return (cold.stream, try await awaitFullShell(cold.stream, attempt: attempt), false)
+        }
+        do {
+            return (subscription.stream, try await awaitFullShell(subscription.stream, attempt: attempt), false)
+        } catch T3ClientError.serverFailure {
+            // Some protocol-v2 peers strictly reject the optional marker argument.
+            // Repeat the read with the previous payload; permissions still come from T3.
+            try Task.checkCancellation()
+            await candidate.cancelSubscription(subscription)
+            let compatible = await candidate.subscription("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
+            return (compatible.stream, try await awaitFullShell(compatible.stream, attempt: attempt), false)
+        }
+    }
+
+    private static func awaitFullShell(_ shell: Feed, attempt: Int) async throws -> CodeJSONValue {
+        try await withThrowingTaskGroup(of: CodeJSONValue.self) { group in
+            group.addTask {
+                for try await value in shell {
+                    guard value.t3String("kind") == "snapshot", value.field("resolvedRepositoryIdentityRoots") == nil
+                    else { continue }
+                    guard T3ShellWire.isFullSnapshot(value) else { throw T3CodeError.invalidResponse }
+                    return value
+                }
+                throw T3CodeError.disconnected
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(attempt == 1 ? 10 : 14))
+                throw T3CodeError.timeout
+            }
+            defer { group.cancelAll() }
+            guard let value = try await group.next() else { throw T3CodeError.disconnected }
+            return value
         }
     }
 
@@ -747,7 +821,9 @@ actor T3CodeBackend {
         let result: Result<ReadyRoute, Error>
     }
 
-    private func raceRoutes(_ candidates: [String], token: String, attempt: Int) async throws -> ReadyRoute {
+    private func raceRoutes(
+        _ candidates: [String], token: String, host: String, credential: Data, attempt: Int
+    ) async throws -> ReadyRoute {
         let network = (lastPathSignature ?? "initial") + "|"
         let last = T3Settings.lastGoodURL
         func score(_ address: String) -> Double {
@@ -755,6 +831,7 @@ actor T3CodeBackend {
         }
         let ordered = candidates.sorted { score($0) < score($1) }
         let http = session, sockets = wsSession, focused = focusedThread
+        let reusable = recentShell.flatMap { $0.expiresAt > .now ? $0 : nil }
         let delay = ordered.first.flatMap { routeHistory[network + $0] }
             .map { min(0.15, max(0.025, $0.latency * 1.2)) } ?? 0.015
         var winner: ReadyRoute?
@@ -768,8 +845,10 @@ actor T3CodeBackend {
                         try Task.checkCancellation()
                         guard let url = URL(string: address) else { throw T3ClientError.invalidURL }
                         start = .now
+                        let origin = T3ShellResumeOrigin(host: host, route: url, credential: credential)
+                        let recent = reusable.flatMap { $0.origin == origin ? $0 : nil }
                         let ready = try await Self.prepareRoute(url, token: token, http: http, sockets: sockets,
-                                                               focused: focused, attempt: attempt)
+                                                               focused: focused, attempt: attempt, recent: recent)
                         let parts = start.duration(to: .now).components
                         let elapsed = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
                         return RouteResult(address: address, elapsed: elapsed, result: .success(ready))
@@ -916,7 +995,37 @@ actor T3CodeBackend {
         clearTransport()
     }
 
-    private func clearTransport() {
+    private func rememberRecentShell() {
+        guard hasShellSnapshot, shellResumeSupported, shellBaselineIsAuthoritative, !shellCursor.awaitingSnapshot,
+              let sequence = shellCursor.sequence,
+              let host = activeHostKey, host == pairedHostKey, !T3Settings.environmentId.isEmpty,
+              let route = activeBaseURL, let credential = activeShellCredential,
+              let replay = T3ShellReplay(rows: rows, archived: archivedRows, projects: projectsById, sequence: sequence)
+        else { return }
+        forgetRecentShell()
+        let id = UUID()
+        let expires = ContinuousClock.now + .seconds(60)
+        recentShell = RecentShell(id: id, origin: T3ShellResumeOrigin(host: host, route: route, credential: credential),
+                                  expiresAt: expires, replay: replay)
+        recentShellExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
+            await self?.expireRecentShell(id)
+        }
+    }
+
+    private func expireRecentShell(_ id: UUID) {
+        guard recentShell?.id == id else { return }
+        forgetRecentShell()
+    }
+
+    private func forgetRecentShell() {
+        recentShell = nil
+        recentShellExpiry?.cancel()
+        recentShellExpiry = nil
+    }
+
+    private func clearTransport(keepRecentShell: Bool = false) {
+        if !keepRecentShell { forgetRecentShell() }
         let current = client
         client = nil
         activeBaseURL = nil
@@ -928,6 +1037,9 @@ actor T3CodeBackend {
         shellTask = nil
         shellSubscription = UUID()
         shellCursor = T3ShellCursor()
+        shellResumeSupported = false
+        shellBaselineIsAuthoritative = false
+        activeShellCredential = nil
         configTask = nil
         rows.removeAll()
         archivedRows.removeAll()
@@ -1042,6 +1154,7 @@ actor T3CodeBackend {
             shellRepairTask?.cancel()
             shellRepairTask = nil
             shellCursor.install(snapshot.t3Int("snapshotSequence") ?? value.t3Int("snapshotSequence"))
+            shellBaselineIsAuthoritative = shellCursor.sequence != nil
             rows.removeAll()
             archivedRows.removeAll()
             projectsById.removeAll()
@@ -1065,17 +1178,30 @@ actor T3CodeBackend {
             return
         }
         let sequence = kind == "synchronized" ? value.t3Int("throughSequence") : value.t3Int("sequence")
+        if kind == "synchronized", !shellCursor.awaitingSnapshot,
+           let confirmedBase = shellCursor.sequence,
+           value.objectValue?["throughSequence"] == nil || sequence.map({ $0 >= confirmedBase }) == true {
+            shellResumeSupported = true
+        }
         guard shellCursor.accepts(sequence) else { return }
 
         switch kind {
         case "cursor", "synchronized":
             shellCursor.accept(sequence)
         case "thread.updated":
-            guard let row = value.field("thread"), let id = row.t3String("id") else { return }
+            guard let row = value.field("thread"), let id = row.t3String("id") else {
+                shellBaselineIsAuthoritative = false
+                return
+            }
+            if sequence == nil { shellBaselineIsAuthoritative = false }
             shellCursor.accept(sequence)
             putShellRow(row, id: id, archived: value.t3String("location") == "archive")
         case "thread.patched":
-            guard let id = value.t3String("threadId"), let patch = value.field("patch") else { return }
+            guard let id = value.t3String("threadId"), let patch = value.field("patch") else {
+                shellBaselineIsAuthoritative = false
+                return
+            }
+            if sequence == nil { shellBaselineIsAuthoritative = false }
             let archived = value.t3String("location") == "archive"
             if archived, threadRow(id) == nil {
                 // The archive has its own query; a missing old archive row is not a broken active shell.
@@ -1090,26 +1216,38 @@ actor T3CodeBackend {
             shellCursor.accept(sequence)
             putShellRow(row, id: id, archived: archived)
         case "thread.removed":
-            guard let id = value.t3String("threadId") else { return }
+            guard let id = value.t3String("threadId") else {
+                shellBaselineIsAuthoritative = false
+                return
+            }
+            if sequence == nil { shellBaselineIsAuthoritative = false }
             shellCursor.accept(sequence)
             guard rows[id] != nil || archivedRows[id] != nil else { return }
             if rows[id] != nil { rows.removeValue(forKey: id) }
             if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
             notifyShellObservers()
         case "project.updated":
-            guard let project = value.field("project"), let id = project.t3String("id") else { return }
+            guard let project = value.field("project"), let id = project.t3String("id") else {
+                shellBaselineIsAuthoritative = false
+                return
+            }
+            if sequence == nil { shellBaselineIsAuthoritative = false }
             shellCursor.accept(sequence)
             guard projectsById[id] != project else { return }
             projectsById[id] = project
             notifyShellObservers()
         case "project.removed":
-            guard let id = value.t3String("projectId") else { return }
+            guard let id = value.t3String("projectId") else {
+                shellBaselineIsAuthoritative = false
+                return
+            }
+            if sequence == nil { shellBaselineIsAuthoritative = false }
             shellCursor.accept(sequence)
             guard projectsById[id] != nil else { return }
             projectsById.removeValue(forKey: id)
             notifyShellObservers()
         default:
-            break
+            shellBaselineIsAuthoritative = false
         }
     }
 
@@ -2981,6 +3119,8 @@ actor T3CodeBackend {
                 "workspaceRoot": .string(root),
             ])
         )
+        // This local insertion is not tied to the stream cursor. Do not replay it.
+        shellBaselineIsAuthoritative = false
         projectsById[projectId] = .object([
             "id": .string(projectId),
             "title": .string(title),
@@ -3413,6 +3553,7 @@ actor T3CodeBackend {
             ])
         )
         if type == "thread.delete" {
+            if threadRow(id) != nil { shellBaselineIsAuthoritative = false }
             rows.removeValue(forKey: id)
             archivedRows.removeValue(forKey: id)
         }
