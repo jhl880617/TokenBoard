@@ -52,9 +52,10 @@
 ## 不开个人 Mac 的验收
 
 - 自动回归：`bash scripts/check-t3-compat.sh`。Swift 测试使用同一个客户端 actor 和模拟线路，不需要任何真实配对、模型或账号凭据。Python 用中国时区跑既有账本测试。Mac 会额外跑本地 HTTP/WebSocket、切网、首帧和 100 次断线恢复测试。
-- [GitHub Actions macOS 26 标准 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 可构建、装入并启动 iOS 26 模拟器，输出截图、日志和模拟器包。公开仓库的标准 runner 免费；它不是交互式远程 Mac。
+- [GitHub Actions macOS 26 标准 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 在 Xcode 26.5 的 iPhone 17 / iOS 26.5 模拟器构建、装入并启动 App，输出截图、日志和与 runner 架构一致的模拟器包。公开仓库的标准 runner 免费；它不是交互式远程 Mac。
+- `feat/t3-direct-parity` 默认只运行 ARM64。如果分配不到 Apple Silicon runner，可将**同一候选提交**推到约定的 `feat/t3-direct-parity-intel` 临时分支，单独运行 [Intel 标准镜像](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md)。不自动开启第二台 runner，也无需改 `main`；如果工作流日后已在默认分支，可在 Actions 手动选架构。Intel 测试使用同样的 Xcode、iOS 模拟器和验证入口，但不能代替 Apple Silicon 或 iPhone 上的原生性能验收。
 - 用自己的 iPhone 点按：工作流还会生成与项目原流程一致的 **未签名** IPA。个人设备必须由用户已有的签名方式签名再安装，不包含 Apple 证书，不能保证共享钥匙串/小组件或推送能力。不要覆盖原安装，除非所用签名与包标识的差异和后果已确认。
-- 如果手边有另一台已可使用的 Mac，下载 ARM64 模拟器包，在 Xcode iOS 26 模拟器中安装，即可交互验收；不需要保持个人 Mac 开机。不注册外部云真机、TestFlight 或其他对外发布。TestFlight 可作为团队后续选项，需要正常的 Apple Developer Program/App Store Connect 签名和授权。
+- 如果手边有另一台已可使用的 Mac，下载对应架构的模拟器包（Apple Silicon 用 `arm64`，Intel 用 `x86_64`），在 Xcode iOS 26.5 模拟器中安装，即可交互验收；不需要保持个人 Mac 开机。不注册外部云真机、TestFlight 或其他对外发布。TestFlight 可作为团队后续选项，需要正常的 Apple Developer Program/App Store Connect 签名和授权。
 - 只要目标是真实会话，上游宿主当然要在线：个人 Mac 关机时不能连回它的本地 T3，只能测模拟或其他已授权在线的 T3。个人网络、连接稳定性和真机手感最后用同一 iPhone、同一 T3 版本与同一线路对照。
 
 ## 建议的对照验收

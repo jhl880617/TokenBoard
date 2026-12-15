@@ -2,8 +2,14 @@ name: TokenBoard T3 direct compatibility
 
 on:
   push:
-    branches: [feat/t3-direct-parity]
+    branches: [feat/t3-direct-parity, feat/t3-direct-parity-intel]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Hosted Mac architecture for validation
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
 
 permissions:
   contents: read
@@ -14,7 +20,8 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: macos-26
+    # The exact Intel branch is an opt-in fallback before this workflow exists on main.
+    runs-on: ${{ (github.ref_name == 'feat/t3-direct-parity-intel' || (github.event_name == 'workflow_dispatch' && inputs.runner == 'macos-26-intel')) && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
@@ -31,36 +38,48 @@ jobs:
 
       - name: Build app and smoke test launch on iOS 26
         shell: bash
+        env:
+          CI_RUNNER_ARCH: ${{ runner.arch }}
         run: |
           set -euo pipefail
           RESULTS="$RUNNER_TEMP/tokenboard-results"
           BUILD="$RUNNER_TEMP/tokenboard-derived"
           mkdir -p "$RESULTS"
+          SIM_ARCH="$(uname -m)"
+          case "$CI_RUNNER_ARCH:$SIM_ARCH" in
+            ARM64:arm64|X64:x86_64) ;;
+            *) echo "Unexpected runner architecture: $CI_RUNNER_ARCH ($SIM_ARCH)" >&2; exit 1 ;;
+          esac
+          SIM_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-26-5
           DEVICE="$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          for runtime, entries in sorted(devices.items(), reverse=True):
-              if "iOS-26-" not in runtime:
-                  continue
-              for device in entries:
-                  if device["isAvailable"] and device["name"].startswith("iPhone"):
-                      print(device["udid"])
-                      sys.exit(0)
-          sys.exit("No available iOS 26 iPhone simulator")
-          ')"
+          entries = json.load(sys.stdin)["devices"].get(sys.argv[1], [])
+          for device in entries:
+              if device["isAvailable"] and device["name"] == "iPhone 17":
+                  print(device["udid"])
+                  sys.exit(0)
+          sys.exit("No available iPhone 17 on " + sys.argv[1])
+          ' "$SIM_RUNTIME")"
+          {
+            printf 'commit=%s\nrunner=%s\narchitecture=%s\nruntime=%s\ndevice=iPhone 17\n' \
+              "$GITHUB_SHA" "$CI_RUNNER_ARCH" "$SIM_ARCH" "$SIM_RUNTIME"
+            xcodebuild -version
+          } > "$RESULTS/simulator-environment.txt"
           xcrun simctl boot "$DEVICE"
           xcodebuild -project TokenBoard.xcodeproj -scheme TokenBoard \
             -configuration Debug -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=$DEVICE" \
-            -derivedDataPath "$BUILD" CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath "$BUILD" CODE_SIGNING_ALLOWED=NO ARCHS="$SIM_ARCH" \
             build > "$RESULTS/xcodebuild.log" 2>&1 || { tail -100 "$RESULTS/xcodebuild.log"; exit 1; }
           xcrun simctl bootstatus "$DEVICE" -b
           APP="$BUILD/Build/Products/Debug-iphonesimulator/TokenBoard.app"
+          xcrun lipo -verify_arch "$SIM_ARCH" "$APP/TokenBoard"
+          xcrun lipo -verify_arch "$SIM_ARCH" "$APP/PlugIns/TokenBoardWidget.appex/TokenBoardWidget"
           xcrun simctl install "$DEVICE" "$APP"
           xcrun simctl launch "$DEVICE" local.tokenboard.preview --claude-code-empty-demo
           sleep 3
           xcrun simctl io "$DEVICE" screenshot "$RESULTS/TokenBoard-iOS26.png"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RESULTS/TokenBoard-iOS26-arm64-simulator.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RESULTS/TokenBoard-iOS26-${SIM_ARCH}-simulator.zip"
 
       - name: Build unsigned device archive for optional personal signing
         run: |
