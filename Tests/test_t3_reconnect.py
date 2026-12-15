@@ -74,6 +74,65 @@ class Host(BaseHTTPRequestHandler):
                 mask = self.rfile.read(4)
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
                 msg = json.loads(payload)
+                if mode == "controls" and msg.get("_tag") == "Request":
+                    tag = msg["tag"]
+                    thread = {"id": "focused", "title": "Fixture", "projectId": "project",
+                              "providerInstanceId": "gateway", "modelSelection": {
+                                  "instanceId": "gateway", "model": "openai/gpt-fixture",
+                                  "options": {"reasoningEffort": "high", "speed": "fast"}}}
+                    gateway = {"instanceId": "gateway", "enabled": True, "status": "ready",
+                               "models": [{"slug": "openai/gpt-fixture", "capabilities": {
+                                   "optionDescriptors": [{"id": "reasoningEffort", "type": "select",
+                                                          "role": "reasoning",
+                                                          "options": [{"id": "low"}, {"id": "high"}]}]}}]}
+                    def chunk(value):
+                        self.send_frame({"_tag": "Chunk", "requestId": msg["id"], "values": [value]})
+
+                    def ok(value):
+                        self.send_frame({"_tag": "Exit", "requestId": str(msg["id"]),
+                                         "exit": {"_tag": "Success", "value": value}})
+
+                    if tag == "orchestration.subscribeShell":
+                        chunk({"kind": "snapshot", "snapshot": {"threads": [thread], "projects": [
+                            {"id": "project", "title": "Fixture", "workspaceRoot": "/workspace/app"}]}})
+                    elif tag == "subscribeServerConfig":
+                        chunk({"type": "snapshot", "config": {"providers": [gateway, {
+                            "instanceId": "openai", "enabled": True, "status": "ready", "models": [
+                                {"slug": "gpt-fixture"}]}]}})
+                    elif tag == "orchestration.subscribeThread":
+                        chunk({"kind": "snapshot", "snapshotSequence": 1, "projection": {"thread": thread,
+                            "runtimeRequests": [{"id": "fixture-request", "kind": "permission", "status": "pending",
+                                                 "responseCapability": {"type": "live", "supportsFeedback": True}}],
+                            "turnItems": [{"id": "fixture-item", "type": "approval_request", "requestId": "fixture-request",
+                                           "ordinal": 1, "options": [{"decision": "decline"}]}]}})
+                    elif tag == "orchestration.getThreadProjection":
+                        assert msg["payload"]["fields"] == []
+                        ok({"thread": thread})
+                    elif tag == "scheduledTasks.subscribe":
+                        chunk({"timeZone": "Asia/Shanghai", "tasks": [{
+                            "id": "fixture-task", "title": "Before", "prompt": "Neutral fixture",
+                            "projectId": "project", "enabled": False, "creationSource": "web",
+                            "schedule": {"type": "fixed_time", "timeOfDay": "9:00"},
+                            "workspaceStrategy": {"type": "root"}, "modelSelection": thread["modelSelection"],
+                            "runtimeMode": "approval-required", "interactionMode": "default",
+                            "threadId": "desktop-binding", "threadMode": "continue", "gateScript": "untouched"
+                        }]})
+                    elif tag in ("orchestration.dispatchCommand", "scheduledTasks.upsert"):
+                        payload = msg["payload"]
+                        self.server.mutations.append(payload)
+                        if payload.get("type") == "thread.model-selection.set":
+                            selection = payload["modelSelection"]
+                            assert selection["instanceId"] == "gateway" and selection["model"] == "openai/gpt-fixture"
+                            assert {option["id"]: option["value"] for option in selection["options"]} == {
+                                "reasoningEffort": "low", "speed": "fast"}
+                        elif payload.get("type") == "runtime-request.respond":
+                            assert payload["decision"] == "decline" and payload["feedback"] == "fixture only"
+                        elif tag == "scheduledTasks.upsert":
+                            assert payload["requireExisting"] and not payload["enabled"] and payload["creationSource"] == "web"
+                            assert payload["modelSelection"]["instanceId"] == "gateway"
+                            assert all(key not in payload for key in ("threadId", "threadMode", "gateScript"))
+                        ok({"sequence": 2})
+                    continue
                 if mode == "protocol" and msg.get("_tag") == "Request":
                     tag = msg["tag"]
                     request_id = msg["id"]
@@ -169,9 +228,9 @@ class ReconnectChecks(unittest.TestCase):
             subprocess.run(["swiftc", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
                             root / "TokenBoard/Core/DashboardSnapshot.swift",
                             *(code / (name + ".swift") for name in
-                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile")),
+                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "protocol", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+            for mode in ("race", "parallel", "protocol", "controls", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
                     self.run_case(binary, mode)
 
@@ -182,15 +241,19 @@ class ReconnectChecks(unittest.TestCase):
                 host = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Host))
                 host.mode = role
                 host.attempts = 0
+                host.mutations = []
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
             subprocess.run([binary, mode, *(str(s.server_port) for s in servers)],
                            check=True, timeout=35)
+            if mode == "controls":
+                self.assertEqual(len(servers[0].mutations), 3)
+                self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])
             elif mode != "healthy":
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

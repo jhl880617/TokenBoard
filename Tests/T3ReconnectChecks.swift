@@ -88,6 +88,29 @@ struct T3ReconnectChecks {
             print("切网保留在途请求通过")
             return
         }
+        if mode == "controls" {
+            await backend.focusThread("focused")
+            let connection = await backend.reconnect()
+            precondition(connection.isConnected)
+            let (detail, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
+            let changed = try await backend.updateConfig(sessionId: "focused", thinkingLevel: "low")
+            precondition(changed.instanceID == "gateway" && changed.model == "gateway/openai/gpt-fixture")
+            precondition(changed.thinkingLevel == "low")
+            guard let request = detail.pendingApprovals.first else { preconditionFailure("missing synthetic approval") }
+            // Retrying the same explicit action after the receipt never dispatches it twice.
+            for _ in 0..<2 {
+                try await backend.respondApproval(sessionId: "focused", request: request, feedback: "fixture only",
+                                                  confirmed: false, value: nil, cancelled: false)
+            }
+            let original = CodeScheduledTask(id: "fixture-task", title: "Before", prompt: "Neutral fixture", enabled: true,
+                scheduleText: "每天 09:00", definition: .object([
+                    "projectId": .string("project"),
+                    "schedule": .object(["type": .string("fixed_time"), "timeOfDay": .string("09:00")])]))
+            try await backend.saveScheduledTask(original: original, title: "After", prompt: "Neutral fixture",
+                projectID: "project", schedule: .object(["type": .string("fixed_time"), "timeOfDay": .string("09:30")]))
+            print("模型、拒绝反馈幂等回执和定时编辑保留服务端参数通过")
+            return
+        }
         if mode == "protocol" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()
@@ -109,7 +132,7 @@ struct T3ReconnectChecks {
                     sawDelta = true
                 }
                 if event.type == "timeline_sync" && sawDelta {
-                    let timeline = event.data?.field("timeline")?.decode(as: [CodeTimelineItem].self)
+                    let timeline = event.timelineSnapshot?.timeline
                     precondition(timeline?.first?.text == "🧪 connected")
                     break
                 }

@@ -14,6 +14,7 @@ enum T3Mapping {
         let decisions: [String: String]
         let questionId: String?
         let answerValues: [String: String]
+        let supportsFeedback: Bool
     }
 
     // T3 增量包含完整实例顺序，仅省略三个未变化的数组。先展开本批次的能力引用。
@@ -77,17 +78,7 @@ enum T3Mapping {
     }
 
     static func canonicalThinkingLevel(_ raw: String?) -> String? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
-            return nil
-        }
-        switch raw {
-        case "off", "none", "disabled", "false": return "off"
-        case "minimal", "low": return "low"
-        case "medium", "default": return "medium"
-        case "high": return "high"
-        case "xhigh", "extra_high", "very_high", "max", "ultrathink", "true": return "max"
-        default: return raw
-        }
+        T3ModelWire.canonicalReasoning(raw)
     }
 
     private static let automationPrefixRegex = try? NSRegularExpression(
@@ -542,13 +533,11 @@ enum T3Mapping {
     }
 
     static func isThinkingOption(_ id: String) -> Bool {
-        let key = id.lowercased().filter { $0.isLetter }
-        return ["thinking", "reasoning", "effort", "reasoningeffort", "thinkinglevel"].contains(key)
+        T3ModelWire.reasoningOptionID(id)
     }
 
     static func thinkingLevel(selection: CodeJSONValue?, reasoningOptionId: String?) -> String? {
-        guard let selection, let options = selection.field("options")?.arrayValue else { return nil }
-        for option in options {
+        for option in T3ModelWire.options(in: selection) {
             let optionId = option.t3String("id") ?? ""
             if let wanted = reasoningOptionId {
                 guard optionId == wanted else { continue }
@@ -698,19 +687,17 @@ enum T3Mapping {
 
     static func scheduledTask(_ row: CodeJSONValue) -> CodeScheduledTask? {
         guard let id = row.t3String("id"), let title = row.t3String("title") else { return nil }
+        var fields = row.objectValue?.filter {
+            ["id","schedule","projectId","workspaceStrategy","modelSelection","runtimeMode","interactionMode","updatedAt"].contains($0.key)
+        } ?? [:]
+        if let raw = row.field("schedule"), let normalized = T3ScheduledTaskEdit.schedule(raw) { fields["schedule"] = normalized }
+        let status = row.t3String("lastRunStatus")
         return CodeScheduledTask(
-            id: id,
-            title: title,
-            prompt: row.t3String("prompt") ?? "",
-            enabled: row.t3Bool("enabled") ?? false,
-            scheduleText: scheduleText(row.field("schedule")),
-            definition: .object(row.objectValue?.filter {
-                ["id","schedule","projectId","workspaceStrategy","modelSelection","runtimeMode","interactionMode","updatedAt"].contains($0.key)
-            } ?? [:]),
+            id: id, title: title, prompt: row.t3String("prompt") ?? "", enabled: row.t3Bool("enabled") ?? false,
+            scheduleText: scheduleText(fields["schedule"]), definition: .object(fields),
             nextRunAt: row.t3String("nextRunAt"),
-            lastRunStatus: row.t3String("lastRunStatus"),
-            lastRunError: row.t3String("lastRunError"),
-            runCount: row.t3Int("runCount") ?? 0
+            lastRunStatus: status == "succeeded" && row.t3Bool("lastRunQueued") == true ? "已排队" : status,
+            lastRunError: row.t3String("lastRunError"), runCount: row.t3Int("runCount") ?? 0
         )
     }
 
@@ -875,8 +862,11 @@ enum T3Mapping {
         guard let id = request.t3String("id"), request.t3String("status") == "pending" else { return nil }
         let kind = request.t3String("kind") ?? "permission"
         let createdAt = request.t3String("createdAt") ?? ""
+        let capability = request.field("responseCapability")
+        guard capability?.t3String("type") != "not_resumable" else { return nil }
 
-        if let item, item.t3String("type") == "user_input_request" {
+        if kind == "user_input" || item?.t3String("type") == "user_input_request" {
+            guard let item, item.t3String("type") == "user_input_request" else { return nil }
             let questions = item.t3Array("questions").compactMap(question)
             let first = questions.first
             var values: [String: String] = [:]
@@ -901,7 +891,8 @@ enum T3Mapping {
                 kind: kind,
                 decisions: [:],
                 questionId: first?.id,
-                answerValues: values
+                answerValues: values,
+                supportsFeedback: false
             )
         }
 
@@ -948,7 +939,8 @@ enum T3Mapping {
             kind: kind,
             decisions: decisions,
             questionId: nil,
-            answerValues: [:]
+            answerValues: [:],
+            supportsFeedback: capability?.t3String("type") == "live" && capability?.t3Bool("supportsFeedback") == true
         )
     }
 
@@ -1028,15 +1020,11 @@ enum T3Mapping {
 
     /// 界面给的是规范档位（off/low/medium/high/max），这里换回 T3 的选项 id。
     static func thinkingOption(canonical: String, descriptor: CodeJSONValue?) -> (id: String, value: CodeJSONValue)? {
-        guard let descriptor, let id = descriptor.t3String("id") else { return nil }
-        if descriptor.t3String("type") == "boolean" {
-            return (id, .bool(canonical != "off"))
-        }
-        for option in descriptor.t3Array("options") {
-            guard let optionId = option.t3String("id") else { continue }
-            if canonicalThinkingLevel(optionId) == canonical { return (id, .string(optionId)) }
-        }
-        return nil
+        T3ModelWire.replaceReasoning(requested: canonical, descriptor: descriptor, options: [])?.first
+            .flatMap { option in
+                guard let id = option.t3String("id"), let value = option.field("value") else { return nil }
+                return (id, value)
+            }
     }
 
     static func settings(_ config: CodeJSONValue) -> CodeJSONValue? {

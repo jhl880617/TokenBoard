@@ -104,6 +104,9 @@ struct T3TransportChecks {
         try await cancellationAndOversize()
         textDeltaAndHistory()
         fileScopeBoundaries()
+        try modelWirePolicy()
+        try approvalReplyPolicy()
+        try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
     }
 
@@ -288,6 +291,89 @@ struct T3TransportChecks {
         precondition(T3WorkspacePath.resolve("/elsewhere/fixture.md", roots: ["/"]) == nil)
         precondition(T3WorkspacePath.resolve("/workspace/app", roots: roots)?.relativePath == "")
         precondition(CodeJSONValue.object(["integer": .double(1e40)]).t3Int("integer") == nil)
+    }
+
+    private static func json(_ text: String) throws -> CodeJSONValue {
+        try JSONDecoder().decode(CodeJSONValue.self, from: Data(text.utf8))
+    }
+
+    private static func modelWirePolicy() throws {
+        let old = try json(#"{"instanceId":"gateway","model":"openai/gpt-test","options":{"speed":"fast","effort":"max","thinking":"xhigh","trace":true}}"#)
+        let options = T3ModelWire.options(in: old)
+        precondition(options.count == 4)
+        let unchangedSlug = T3ModelWire.resolve(engine: "gateway", model: old.t3String("model"),
+                                               availableInstances: ["gateway", "openai"], modelIsSlug: true)
+        precondition(unchangedSlug.instanceID == "gateway" && unchangedSlug.slug == "openai/gpt-test")
+        let explicit = T3ModelWire.resolve(engine: "gateway", model: "openai/gpt-test", availableInstances: ["openai"])
+        precondition(explicit.instanceID == "openai" && explicit.slug == "gpt-test")
+        let descriptor = try json(#"{"id":"thinking","type":"select","options":[{"id":"low"},{"id":"xhigh"}]}"#)
+        precondition(T3ModelWire.replaceReasoning(requested: nil, descriptor: descriptor, options: options) == options)
+        let changed = T3ModelWire.replaceReasoning(requested: "low", descriptor: descriptor, options: options)!
+        precondition(changed.contains { $0.t3String("id") == "thinking" && $0.t3String("value") == "low" })
+        precondition(changed.contains { $0.t3String("id") == "effort" && $0.t3String("value") == "max" })
+        let keepAlias = T3ModelWire.replaceReasoning(requested: "max", descriptor: descriptor, options: options)!
+        precondition(keepAlias.contains { $0.t3String("value") == "xhigh" })
+        let clear = T3ModelWire.replaceReasoning(requested: "", descriptor: descriptor, options: options)!
+        precondition(clear.count == 3 && !clear.contains { $0.t3String("id") == "thinking" })
+        precondition(T3ModelWire.replaceReasoning(requested: "unsupported", descriptor: descriptor, options: options) == nil)
+        let bool = try json(#"{"id":"thinking","type":"boolean"}"#)
+        precondition(T3ModelWire.replaceReasoning(requested: "medium", descriptor: bool, options: []) == nil)
+        precondition(T3ModelWire.replaceReasoning(requested: "off", descriptor: bool, options: [])?.first?.t3Bool("value") == false)
+    }
+
+    private static func approvalReplyPolicy() throws {
+        let key = T3RuntimeReplyBook.Key(threadID: "fixture-thread", requestID: "fake-approval")
+        var replies = T3RuntimeReplyBook()
+        let original = try json(#"{"type":"runtime-request.respond","decision":"decline"}"#)
+        let changed = try json(#"{"type":"runtime-request.respond","decision":"accept"}"#)
+        guard case .send(let id) = replies.begin(key, payload: original) else { preconditionFailure() }
+        guard case .inFlight = replies.begin(key, payload: original) else { preconditionFailure("duplicate in flight") }
+        replies.failed(key, commandID: id, ambiguous: true)
+        guard case .conflictingUnconfirmedReply = replies.begin(key, payload: changed) else {
+            preconditionFailure("a changed decision cannot retry an ambiguous approval")
+        }
+        guard case .send(let retryID) = replies.begin(key, payload: original) else { preconditionFailure() }
+        precondition(retryID == id)
+        replies.accepted(key, commandID: retryID)
+        guard case .alreadyAccepted = replies.begin(key, payload: original) else { preconditionFailure() }
+
+        let one = CodeQuestionOption(label: "一", detail: "", value: "a")
+        let two = CodeQuestionOption(label: "二", detail: "", value: "b")
+        let question = CodeQuestion(id: "q", header: "fixture", prompt: "fixture", options: [one, two],
+                                    multiSelect: true, minSelections: 2, allowCustomAnswer: false,
+                                    required: true, initialAnswer: "")
+        let questions = [question]
+        precondition(T3RuntimeReplyBook.encodedAnswers(["q": ["a", "b"]], questions: questions)?.t3Array("q") == [.string("a"), .string("b")])
+        precondition(T3RuntimeReplyBook.encodedAnswers(["q": ["a"]], questions: questions) == nil)
+        precondition(T3RuntimeReplyBook.encodedAnswers(["q": ["a", "a"]], questions: questions) == nil)
+        precondition(T3RuntimeReplyBook.encodedAnswers(["q": ["a", "other"]], questions: questions) == nil)
+        precondition(T3RuntimeReplyBook.encodedAnswers(["new-q": ["a","b"]], questions: questions) == nil)
+    }
+
+    private static func scheduledEditPolicy() throws {
+        let original = CodeScheduledTask(id: "task", title: "First", prompt: "Fixture", enabled: true,
+            scheduleText: "09:00", definition: try json(#"{"projectId":"proj","schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":[1,5]}}"#))
+        let current = try json(#"""
+        {"id":"task","title":"First","prompt":"Fixture","enabled":false,"creationSource":"web",
+         "projectId":"proj","schedule":{"type":"fixed_time","timeOfDay":"9:00","weekdays":[5,1,5]},
+         "workspaceStrategy":{"type":"root"},"modelSelection":{"instanceId":"second","model":"known"},
+         "runtimeMode":"approval-required","interactionMode":"default",
+         "threadId":"new-binding","threadMode":"continue","sendMode":"steer","gateScript":"fixture"}
+        """#)
+        let schedule = try json(#"{"type":"fixed_time","timeOfDay":"10:30","weekdays":[2]}"#)
+        let patch = T3ScheduledTaskEdit.editPayload(original: original, latest: current, title: "Rename", prompt: "Fixture",
+                                                    projectID: "proj", requested: schedule, commandID: "edit-fixture")!
+        precondition(patch.t3Bool("requireExisting") == true && patch.t3Bool("enabled") == false)
+        precondition(patch.t3String("creationSource") == "web" && patch.field("modelSelection")?.t3String("instanceId") == "second")
+        precondition(["threadId","threadMode","sendMode","gateScript","unbindThread"].allSatisfy({ patch.field($0) == nil }))
+        precondition(patch.field("schedule")?.t3String("timeOfDay") == "10:30")
+        let conflict = try json(#"{"id":"task","title":"Desktop edit","prompt":"Fixture","projectId":"proj","schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":[1,5]}}"#)
+        precondition(T3ScheduledTaskEdit.editPayload(original: original, latest: conflict, title: "Rename",
+            prompt: "Fixture", projectID: "proj", requested: schedule, commandID: "edit-conflict") == nil)
+        let once = try json(#"{"type":"once","runAt":"2026-12-16T08:00:00+08:00"}"#)
+        precondition(T3ScheduledTaskEdit.schedule(once) == once)
+        let webhook = try json(#"{"type":"webhook"}"#)
+        precondition(T3ScheduledTaskEdit.schedule(webhook) == nil)
     }
 
     private static func cancellationAndOversize() async throws {

@@ -75,7 +75,7 @@
 set -e
 out=$(mktemp -d /tmp/tokenboard-check.XXXXXX)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Tests -p 'test_*.py'
-common=(TokenBoard/Core/DashboardSnapshot.swift TokenBoard/Features/Code/{CodeModels,T3Mapping}.swift)
+common=(TokenBoard/Core/DashboardSnapshot.swift TokenBoard/Features/Code/{CodeModels,T3Mapping,T3ScheduledTaskEdit}.swift)
 swiftc -D TOKENBOARD_SNAPSHOT_CHECKS -parse-as-library "${common[@]}" TokenBoard/Features/Code/T3UsageStore.swift Tests/T3UsageChecks.swift -o "$out/usage"
 "$out/usage"
 swiftc -D TOKENBOARD_SNAPSHOT_CHECKS -parse-as-library "${common[@]}" Tests/T3ModelPreferencesChecks.swift -o "$out/models"

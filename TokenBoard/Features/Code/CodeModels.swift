@@ -123,6 +123,91 @@ extension CodeJSONValue {
     func t3Object(_ key: String) -> [String: CodeJSONValue] { field(key)?.objectValue ?? [:] }
 }
 
+/// The v2 model contract accepts both a list of {id,value} and a legacy map.
+enum T3ModelWire {
+    static func options(in selection: CodeJSONValue?) -> [CodeJSONValue] {
+        guard let options = selection?.field("options") else { return [] }
+        func validValue(_ value: CodeJSONValue?) -> Bool {
+            value?.boolValue != nil || value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+        if let list = options.arrayValue {
+            return list.filter { $0.t3String("id")?.isEmpty == false && validValue($0.field("value")) }
+        }
+        return (options.objectValue ?? [:]).sorted { $0.key < $1.key }.compactMap { id, value in
+            guard !id.isEmpty, validValue(value) else { return nil }
+            return .object(["id": .string(id), "value": value])
+        }
+    }
+
+    static func reasoningOptionID(_ id: String) -> Bool {
+        let key = id.lowercased().filter { $0.isLetter }
+        return ["thinking", "reasoning", "effort", "reasoningeffort", "thinkinglevel"].contains(key)
+    }
+
+    static func canonicalReasoning(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else { return nil }
+        switch raw {
+        case "off", "none", "disabled", "false": return "off"
+        case "minimal", "low": return "low"
+        case "medium", "default": return "medium"
+        case "high": return "high"
+        case "xhigh", "extra_high", "very_high", "max", "ultrathink", "true": return "max"
+        default: return raw
+        }
+    }
+
+    static func replaceReasoning(
+        requested: String?, descriptor: CodeJSONValue?, options: [CodeJSONValue]
+    ) -> [CodeJSONValue]? {
+        guard let requested else { return options } // nil means do not edit
+        let key = descriptor?.t3String("id")
+        let matches: (CodeJSONValue) -> Bool = { option in
+            guard let id = option.t3String("id") else { return false }
+            return key.map { $0 == id } ?? reasoningOptionID(id)
+        }
+        var output = options.filter { !matches($0) }
+        guard !requested.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return output }
+        guard let descriptor, let key, let canonical = canonicalReasoning(requested) else { return nil }
+        let value: CodeJSONValue
+        switch descriptor.t3String("type") {
+        case "boolean":
+            guard canonical == "off" || canonical == "max" else { return nil }
+            value = .bool(canonical == "max")
+        case "select", nil:
+            let allowed = descriptor.t3Array("options").compactMap { $0.t3String("id") }
+            guard let chosen = allowed.first(where: { $0 == requested }) ??
+                options.first(where: matches)?.t3String("value").flatMap({
+                    allowed.contains($0) && canonicalReasoning($0) == canonical ? $0 : nil
+                }) ??
+                allowed.first(where: { canonicalReasoning($0) == canonical }) else { return nil }
+            value = .string(chosen)
+        default:
+            return nil
+        }
+        output.append(.object(["id": .string(key), "value": value]))
+        return output
+    }
+
+    static func resolve(engine: String, model: String?, availableInstances: Set<String>,
+                        modelIsSlug: Bool = false) -> (instanceID: String, slug: String?) {
+        guard let model, !model.isEmpty else { return (engine, nil) }
+        if !modelIsSlug, let separator = model.firstIndex(of: "/") {
+            let instance = String(model[..<separator])
+            if availableInstances.contains(instance) {
+                return (instance, String(model[model.index(after: separator)...]))
+            }
+        }
+        return (engine, model)
+    }
+}
+
+struct CodeAppliedThreadConfiguration: Sendable {
+    var instanceID: String?
+    var model: String?
+    var thinkingLevel: String?
+    var title: String?
+}
+
 enum CodeHarness: String, CaseIterable, Identifiable {
     case all, pi, codex, antigravity, grok
 
@@ -609,48 +694,57 @@ struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
     let elapsedLabel: String?
 
     static func build(from timeline: [CodeTimelineItem]) -> [CodeTimelineGroup] {
-        var rawGroups: [[CodeTimelineItem]] = []
+        var groups: [CodeTimelineGroup] = []
+        var response: [CodeTimelineItem] = []
         for item in timeline {
-            let isResp = item.role == "assistant" || item.role == "tool"
-            if isResp, let last = rawGroups.last?.first, (last.role == "assistant" || last.role == "tool") {
-                rawGroups[rawGroups.count - 1].append(item)
-            } else {
-                rawGroups.append([item])
+            if isResponseItem(item) {
+                response.append(item)
+                continue
             }
+            if let group = summarize(response) { groups.append(group) }
+            response.removeAll(keepingCapacity: true)
+            if let group = summarize([item]) { groups.append(group) }
         }
-        return rawGroups.compactMap { items in
-            guard let first = items.first else { return nil }
-            let isResponse = first.role == "assistant" || first.role == "tool"
-            guard isResponse else {
-                return CodeTimelineGroup(
-                    id: first.id,
-                    items: items,
-                    isResponse: false,
-                    tools: [],
-                    visibleCompletedIDs: [],
-                    hasFoldedProcessCompleted: false,
-                    elapsedLabel: nil
-                )
-            }
-            let tools = items.compactMap(\.toolCall)
-            let visibleIDs = CodeTimelineItem.visibleResponseItemIDs(in: items, isRunning: false)
-            let hasFolded = items.contains { item in
-                !item.thinking.isEmpty || (
-                    item.role == "assistant"
-                        && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && !visibleIDs.contains(item.id)
-                )
-            }
+        if let group = summarize(response) { groups.append(group) }
+        return groups
+    }
+
+    static func isResponseItem(_ item: CodeTimelineItem) -> Bool {
+        item.role == "assistant" || item.role == "tool"
+    }
+
+    static func summarize(_ items: [CodeTimelineItem]) -> CodeTimelineGroup? {
+        guard let first = items.first else { return nil }
+        let isResponse = first.role == "assistant" || first.role == "tool"
+        guard isResponse else {
             return CodeTimelineGroup(
                 id: first.id,
                 items: items,
-                isResponse: true,
-                tools: tools,
-                visibleCompletedIDs: visibleIDs,
-                hasFoldedProcessCompleted: hasFolded,
-                elapsedLabel: computeElapsedLabel(for: items)
+                isResponse: false,
+                tools: [],
+                visibleCompletedIDs: [],
+                hasFoldedProcessCompleted: false,
+                elapsedLabel: nil
             )
         }
+        let tools = items.compactMap(\.toolCall)
+        let visibleIDs = CodeTimelineItem.visibleResponseItemIDs(in: items, isRunning: false)
+        let hasFolded = items.contains { item in
+            !item.thinking.isEmpty || (
+                item.role == "assistant"
+                    && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !visibleIDs.contains(item.id)
+            )
+        }
+        return CodeTimelineGroup(
+            id: first.id,
+            items: items,
+            isResponse: true,
+            tools: tools,
+            visibleCompletedIDs: visibleIDs,
+            hasFoldedProcessCompleted: hasFolded,
+            elapsedLabel: computeElapsedLabel(for: items)
+        )
     }
 
     static func computeElapsedLabel(for items: [CodeTimelineItem]) -> String? {
@@ -681,6 +775,77 @@ struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
             return secs > 0 ? "\(mins) 分 \(secs) 秒" : "\(mins) 分钟"
         }
         return "\(spanSeconds.formatted(.number.precision(.fractionLength(0...1)))) 秒"
+    }
+}
+
+/// Maps active timeline offsets to presentation groups. Small live mutations
+/// should not regroup, reparse, and reformat unrelated historical turns.
+struct CodeTimelineGroupIndex: Sendable {
+    private var starts: [Int] = []
+    private var offsetsByID: [String: Int] = [:]
+
+    init(groups: [CodeTimelineGroup] = []) {
+        var offset = 0
+        for group in groups {
+            starts.append(offset)
+            for item in group.items {
+                offsetsByID[item.id] = offset
+                offset += 1
+            }
+        }
+    }
+
+    func offset(for id: String) -> Int? { offsetsByID[id] }
+
+    mutating func append(_ item: CodeTimelineItem, at offset: Int, groups: inout [CodeTimelineGroup]) {
+        offsetsByID[item.id] = offset
+        if CodeTimelineGroup.isResponseItem(item),
+           let last = groups.indices.last, groups[last].isResponse {
+            var rows = groups[last].items
+            rows.append(item)
+            groups[last] = CodeTimelineGroup.summarize(rows)!
+        } else {
+            starts.append(offset)
+            groups.append(CodeTimelineGroup.summarize([item])!)
+        }
+    }
+
+    mutating func replace(_ item: CodeTimelineItem, at offset: Int, groups: inout [CodeTimelineGroup]) -> Bool {
+        // Last group start <= item offset.
+        var lo = 0, hi = starts.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if starts[mid] <= offset { lo = mid + 1 } else { hi = mid }
+        }
+        let group = lo - 1
+        guard groups.indices.contains(group),
+              groups[group].isResponse == CodeTimelineGroup.isResponseItem(item) else { return false }
+        let index = offset - starts[group]
+        guard groups[group].items.indices.contains(index) else { return false }
+        let old = groups[group].items[index]
+        if old.id != item.id {
+            if offsetsByID[old.id] == offset { offsetsByID[old.id] = nil }
+            offsetsByID[item.id] = offset
+        }
+        if sameSummaryInputs(old, item) {
+            groups[group].items[index] = item
+        } else {
+            var rows = groups[group].items
+            rows[index] = item
+            groups[group] = CodeTimelineGroup.summarize(rows)!
+        }
+        return true
+    }
+
+    private func sameSummaryInputs(_ a: CodeTimelineItem, _ b: CodeTimelineItem) -> Bool {
+        a.id == b.id && a.role == b.role && a.itemKind == b.itemKind &&
+        a.phase == b.phase && a.delivery == b.delivery && a.runId == b.runId &&
+        a.timestamp == b.timestamp && a.durationMs == b.durationMs && a.toolCall == b.toolCall &&
+        a.thinking.isEmpty == b.thinking.isEmpty && hasText(a.text) == hasText(b.text)
+    }
+
+    private func hasText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
     }
 }
 
@@ -1058,6 +1223,7 @@ struct CodeSessionDetailResponse: Codable, Sendable {
     let git: CodeGitSummary?
     var hasMoreHistory: Bool? = nil
     var historyCursor: String? = nil
+    var queuedRuns: [CodeQueuedRun]? = nil
 }
 
 struct CodeSessionsListResponse: Codable, Sendable {
@@ -1128,6 +1294,14 @@ struct CodeScheduledTask: Codable, Identifiable, Hashable, Sendable {
     var runCount: Int = 0
 }
 
+struct CodeLiveTimelineSnapshot: Sendable {
+    let timeline: [CodeTimelineItem]
+    let approvals: [CodeApprovalRequest]
+    let queuedRuns: [CodeQueuedRun]
+    let hasMoreHistory: Bool
+    let session: CodeSessionSummary?
+}
+
 struct CodeSSEEvent: Decodable, Sendable {
     let seq: Int?
     let type: String
@@ -1135,6 +1309,16 @@ struct CodeSSEEvent: Decodable, Sendable {
     let sourceClient: String?
     let timestamp: String?
     let data: CodeJSONValue?
+
+    // In-process T3 updates already hold native values. Keep legacy SSE wire
+    // decoding, but do not reserialize long histories just to deliver locally.
+    var timelineItem: CodeTimelineItem? = nil
+    var timelineSnapshot: CodeLiveTimelineSnapshot? = nil
+    var queuedRuns: [CodeQueuedRun]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case seq, type, sessionId, sourceClient, timestamp, data
+    }
 }
 
 enum CodeSessionFilter: String, CaseIterable, Identifiable, Sendable {

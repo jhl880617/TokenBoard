@@ -27,6 +27,7 @@ jobs:
         run: |
           xcodebuild -version
           bash scripts/check-t3-compat.sh
+          bash scripts/check-t3-timeline.sh
 
       - name: Build app and smoke test launch on iOS 26
         shell: bash

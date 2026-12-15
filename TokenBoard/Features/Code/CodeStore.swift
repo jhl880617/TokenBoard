@@ -44,11 +44,13 @@ final class CodeStore {
     }
     @ObservationIgnored private var suppressTimelineGroupRebuild = false
     @ObservationIgnored private var timelineRevision: UInt64 = 0
+    @ObservationIgnored private var timelineGroupIndex = CodeTimelineGroupIndex()
     var timeline: [CodeTimelineItem] = [] {
         didSet {
             timelineRevision &+= 1
             guard !suppressTimelineGroupRebuild else { return }
             timelineGroups = CodeTimelineGroup.build(from: timeline)
+            timelineGroupIndex = CodeTimelineGroupIndex(groups: timelineGroups)
         }
     }
     private(set) var timelineGroups: [CodeTimelineGroup] = []
@@ -147,6 +149,7 @@ final class CodeStore {
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var hasPendingShellSync = false
     @ObservationIgnored private var sessionLoadGeneration: Int = 0
+    @ObservationIgnored private var serverConfigurationRevision: UInt64 = 0
 
     @ObservationIgnored private var liveDrafts: [String: String] = [:]
     @ObservationIgnored private var preparedSessionID: String?
@@ -949,6 +952,7 @@ final class CodeStore {
             timeline = items
             suppressTimelineGroupRebuild = false
             timelineGroups = prebuiltGroups
+            timelineGroupIndex = CodeTimelineGroupIndex(groups: prebuiltGroups)
         } else {
             timeline = items
         }
@@ -1558,7 +1562,7 @@ final class CodeStore {
         if isDebugDemoMode {
             guard activeSession?.id == sid else { return false }
             let mapped = attachments.map { CodeTimelineAttachment(kind: $0.kind, name: $0.name, mimeType: $0.mimeType) }
-            timeline.append(
+            appendTimelineItem(
                 CodeTimelineItem(
                     id: "local-demo-\(UUID().uuidString)",
                     role: "user",
@@ -1695,37 +1699,59 @@ final class CodeStore {
             return
         }
         #endif
+        let generation = sessionLoadGeneration
+        let version = configurationVersion
+        let revision = serverConfigurationRevision
         do {
-            try await T3CodeBackend.shared.updateConfig(
-                sessionId: sid,
-                model: model,
-                thinkingLevel: thinkingLevel,
-                title: title
+            let confirmed = try await T3CodeBackend.shared.updateConfig(
+                sessionId: sid, model: model, thinkingLevel: thinkingLevel, title: title
             )
-            guard activeSession?.id == sid else { return }
-            if let switchedEngine {
-                activeSession?.engine = switchedEngine.engine
-                activeSession?.engineLabel = switchedEngine.label
-                activeSession?.engineDriver = switchedEngine.driver
-            }
-            if let model { activeSession?.model = model }
-            if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
-            if let title { activeSession?.title = title }
-            if let i = sessions.firstIndex(where: { $0.id == sid }) {
-                if let switchedEngine {
-                    sessions[i].engine = switchedEngine.engine
-                    sessions[i].engineLabel = switchedEngine.label
-                    sessions[i].engineDriver = switchedEngine.driver
-                }
-                if let model { sessions[i].model = model }
-                if thinkingLevel != nil { sessions[i].thinkingLevel = normalizedThinking }
-                if let title { sessions[i].title = title }
-            }
-            if switchedEngine != nil {
-                loadSessionResources(for: sid, generation: sessionLoadGeneration)
-            }
+            guard activeSession?.id == sid, sessionLoadGeneration == generation,
+                  configurationVersion == version, serverConfigurationRevision == revision else { return }
+            applyThreadConfiguration(confirmed, hasModel: confirmed.instanceID != nil)
         } catch {
-            if activeSession?.id == sid { sessionError = error.localizedDescription }
+            if activeSession?.id == sid, sessionLoadGeneration == generation, configurationVersion == version {
+                sessionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyThreadConfiguration(
+        _ value: CodeAppliedThreadConfiguration, hasModel: Bool,
+        runtimeMode: String? = nil, interactionMode: String? = nil
+    ) {
+        guard let current = activeSession else { return }
+        var next = current
+        if let title = value.title, !title.isEmpty { next.title = title }
+        if hasModel {
+            next.model = value.model
+            next.thinkingLevel = value.thinkingLevel
+        }
+        if let engine = value.instanceID, !engine.isEmpty, next.engine != engine {
+            let record = hostStatus?.engines.first { $0.engine == engine }
+            next.engine = engine
+            next.engineLabel = record?.label
+            next.engineDriver = record?.driver
+        }
+        if let runtimeMode { next.runtimeMode = runtimeMode }
+        if let interactionMode { next.interactionMode = interactionMode }
+        if next != current {
+            activeSession = next
+            if let index = sessions.firstIndex(where: { $0.id == current.id }) {
+                var row = sessions[index]
+                row.title = next.title
+                row.engine = next.engine
+                row.engineLabel = next.engineLabel
+                row.engineDriver = next.engineDriver
+                row.model = next.model
+                row.thinkingLevel = next.thinkingLevel
+                row.runtimeMode = next.runtimeMode
+                row.interactionMode = next.interactionMode
+                if row != sessions[index] { sessions[index] = row }
+            }
+        }
+        if next.engine != current.engine {
+            loadSessionResources(for: next.id, generation: sessionLoadGeneration)
         }
     }
 
@@ -2510,6 +2536,7 @@ final class CodeStore {
             hasMoreHistory = detail.hasMoreHistory ?? false
         }
         pendingApprovals = detail.pendingApprovals
+        if let queued = detail.queuedRuns { queuedRuns = queued }
         if !detail.commands.isEmpty { availableCommands = detail.commands }
         gitSummary = detail.git
         latestSeq = detail.latestSeq
@@ -2603,7 +2630,7 @@ final class CodeStore {
             }
             if let turnDur = payload["turnDurationMs"]?.intValue {
                 if let idx = timeline.lastIndex(where: { $0.role == "assistant" }), timeline[idx].durationMs == nil {
-                    timeline[idx].durationMs = Double(turnDur)
+                    replaceTimelineItem(at: idx) { $0.durationMs = Double(turnDur) }
                 }
             }
             if finishedTurn, let sid = activeSession?.id {
@@ -2631,7 +2658,7 @@ final class CodeStore {
             let text = payload["text"]?.stringValue ?? ""
             let attached = payload["attachments"]?.decode(as: [CodeTimelineAttachment].self)
             guard (!text.isEmpty || !(attached?.isEmpty ?? true)), !timeline.contains(where: { $0.id == id }) else { return }
-            timeline.append(
+            appendTimelineItem(
                 CodeTimelineItem(
                     id: id,
                     role: "user",
@@ -2652,7 +2679,7 @@ final class CodeStore {
             let mid = payload["messageId"]?.stringValue ?? "sse-a-\(evt.seq ?? 0)"
             streamingAssistantID = mid
             if !timeline.contains(where: { $0.id == mid }) {
-                timeline.append(
+                appendTimelineItem(
                     CodeTimelineItem(
                         id: mid,
                         role: "assistant",
@@ -2680,19 +2707,16 @@ final class CodeStore {
         case "assistant_done":
             let mid = payload["messageId"]?.stringValue ?? streamingAssistantID ?? "live-asst"
             ensureAssistantItem(id: mid, timestamp: evt.timestamp)
-            if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                if let finalTxt = payload["text"]?.stringValue, !finalTxt.isEmpty {
-                    timeline[idx].text = finalTxt
-                    activeSession?.preview = String(finalTxt.prefix(100))
+            if let idx = timelineOffset(for: mid) {
+                let finalTxt = payload["text"]?.stringValue
+                let finalThink = payload["thinking"]?.stringValue
+                let duration = payload["durationMs"]?.numberValue
+                replaceTimelineItem(at: idx) { item in
+                    if let finalTxt, !finalTxt.isEmpty { item.text = finalTxt }
+                    if let finalThink, !finalThink.isEmpty { item.thinking = finalThink }
+                    if let duration { item.durationMs = duration }
                 }
-                if let finalThink = payload["thinking"]?.stringValue, !finalThink.isEmpty {
-                    timeline[idx].thinking = finalThink
-                }
-                if case .int(let dur) = payload["durationMs"] {
-                    timeline[idx].durationMs = Double(dur)
-                } else if case .double(let dur) = payload["durationMs"] {
-                    timeline[idx].durationMs = dur
-                }
+                if let finalTxt, !finalTxt.isEmpty { activeSession?.preview = String(finalTxt.prefix(100)) }
             }
             if let ctx = payload["contextTokens"]?.intValue {
                 activeSession?.contextTokens = ctx
@@ -2714,10 +2738,10 @@ final class CodeStore {
         case "tool_update":
             guard let itemId = payload["id"]?.stringValue,
                   let tc = payload["toolCall"]?.decode(as: CodeToolCall.self) else { return }
-            if let idx = timeline.lastIndex(where: { $0.id == itemId }) {
-                timeline[idx].toolCall = tc
+            if let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { $0.toolCall = tc }
             } else {
-                timeline.append(
+                appendTimelineItem(
                     CodeTimelineItem(
                         id: itemId,
                         role: "tool",
@@ -2733,13 +2757,13 @@ final class CodeStore {
                 )
             }
         case "timeline_item":
-            guard var item = payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
+            guard var item = evt.timelineItem ?? payload["item"]?.decode(as: CodeTimelineItem.self) else { return }
             let ordinal = payload["ordinal"]?.intValue ?? item.ordinal
             item.ordinal = ordinal
             let duplicate = item.role == "user" && item.runId != nil
                 ? timeline.lastIndex { $0.role == "user" && $0.runId == item.runId && $0.text == item.text }
                 : nil
-            if let idx = duplicate ?? timeline.lastIndex(where: { $0.id == item.id }) {
+            if let idx = duplicate ?? timelineOffset(for: item.id) {
                 let existing = timeline[idx]
                 guard existing != item else { return }
                 let previousOrdinal = existing.ordinal
@@ -2759,15 +2783,16 @@ final class CodeStore {
                           existing.delivery == item.delivery,
                           existing.toolCall == nil,
                           item.toolCall == nil {
-                    updateStreamingItem(at: idx) { $0 = item }
+                    replaceTimelineItem(at: idx, scroll: true) { $0 = item }
                 } else {
-                    timeline[idx] = item
+                    replaceTimelineItem(at: idx) { $0 = item }
                 }
-            } else if let ord = ordinal,
+            } else if let ord = ordinal, let last = timeline.last,
+                      (last.ordinal ?? Int.max) > ord,
                       let insertIdx = timeline.firstIndex(where: { ($0.ordinal ?? Int.max) > ord }) {
                 timeline.insert(item, at: insertIdx)
             } else {
-                timeline.append(item)
+                appendTimelineItem(item)
             }
             if item.isPrimaryAssistantText {
                 activeSession?.preview = String(item.text.prefix(100))
@@ -2779,7 +2804,7 @@ final class CodeStore {
             }
             activeSession?.awaitingApproval = true
         case "queue_changed":
-            if let queue = payload["queue"]?.decode(as: [CodeQueuedRun].self) {
+            if let queue = evt.queuedRuns ?? payload["queue"]?.decode(as: [CodeQueuedRun].self) {
                 queuedRuns = queue
             }
         case "approval_resolved":
@@ -2788,24 +2813,29 @@ final class CodeStore {
             }
             activeSession?.awaitingApproval = !pendingApprovals.isEmpty
         case "config_changed":
-            if let title = payload["title"]?.stringValue { activeSession?.title = title }
-            if let modelVal = payload["model"] {
-                activeSession?.model = modelVal.isNull ? nil : modelVal.stringValue
-            }
-            if let thinkingVal = payload["thinkingLevel"] {
-                activeSession?.thinkingLevel = thinkingVal.isNull ? nil : thinkingVal.stringValue
-            }
+            serverConfigurationRevision &+= 1
+            applyThreadConfiguration(
+                CodeAppliedThreadConfiguration(
+                    instanceID: payload["instanceId"]?.stringValue, model: payload["model"]?.stringValue,
+                    thinkingLevel: payload["thinkingLevel"]?.stringValue, title: payload["title"]?.stringValue
+                ), hasModel: payload["model"] != nil,
+                runtimeMode: payload["runtimeMode"]?.stringValue,
+                interactionMode: payload["interactionMode"]?.stringValue
+            )
         case "timeline_sync":
-            let syncedSession = payload["session"]?.decode(as: CodeSessionSummary.self)
+            let snapshot = evt.timelineSnapshot
+            let syncedSession = snapshot?.session ?? payload["session"]?.decode(as: CodeSessionSummary.self)
             if let syncedSession {
+                serverConfigurationRevision &+= 1
                 activeSession = syncedSession
             }
-            let syncedHasMore = payload["hasMoreHistory"]?.boolValue
-            if let approvals = payload["approvals"]?.decode(as: [CodeApprovalRequest].self) {
+            let syncedHasMore = snapshot?.hasMoreHistory ?? payload["hasMoreHistory"]?.boolValue
+            if let queued = snapshot?.queuedRuns, queuedRuns != queued { queuedRuns = queued }
+            if let approvals = snapshot?.approvals ?? payload["approvals"]?.decode(as: [CodeApprovalRequest].self) {
                 pendingApprovals = approvals
                 activeSession?.awaitingApproval = !approvals.isEmpty
             }
-            if let items = payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
+            if let items = snapshot?.timeline ?? payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
                 let sid = activeSession?.id ?? syncedSession?.id
                 let fileRoot = activeSession?.cwd ?? syncedSession?.cwd
                 let gen = sessionLoadGeneration
@@ -2829,7 +2859,7 @@ final class CodeStore {
             if let msg = payload["message"]?.stringValue, !msg.isEmpty {
                 let itemID = "notice-\(evt.seq ?? Int.random(in: 1...9999))"
                 guard !timeline.contains(where: { $0.id == itemID }) else { return }
-                timeline.append(
+                appendTimelineItem(
                     CodeTimelineItem(
                         id: itemID,
                         role: "notice",
@@ -2884,49 +2914,84 @@ final class CodeStore {
         pendingThinkingDeltas.removeAll(keepingCapacity: true)
         pendingDeltaTimestamps.removeAll(keepingCapacity: true)
 
-        for mid in order {
-            let textDelta = texts[mid] ?? ""
-            let thinkingDelta = thinkings[mid] ?? ""
-            guard !textDelta.isEmpty || !thinkingDelta.isEmpty else { continue }
+        if order.count == 1, let mid = order.first {
             ensureAssistantItem(id: mid, timestamp: timestamps[mid])
-            if let idx = timeline.lastIndex(where: { $0.id == mid }) {
-                updateStreamingItem(at: idx) {
-                    if !thinkingDelta.isEmpty { $0.thinking += thinkingDelta }
-                    if !textDelta.isEmpty { $0.text += textDelta }
+            if let idx = timelineOffset(for: mid) {
+                replaceTimelineItem(at: idx, scroll: true) {
+                    $0.thinking += thinkings[mid] ?? ""
+                    $0.text += texts[mid] ?? ""
                 }
             }
+            return
         }
-    }
 
-    private func updateStreamingItem(at idx: Int, mutate: (inout CodeTimelineItem) -> Void) {
-        let itemID = timeline[idx].id
-        if let gIdx = timelineGroups.indices.last,
-           let iIdx = timelineGroups[gIdx].items.lastIndex(where: { $0.id == itemID }) {
-            suppressTimelineGroupRebuild = true
-            mutate(&timeline[idx])
-            suppressTimelineGroupRebuild = false
-            timelineGroups[gIdx].items[iIdx] = timeline[idx]
-        } else {
-            mutate(&timeline[idx])
+        // More than one item changed in the same flush (for example reasoning
+        // plus answer text). Publish one coherent snapshot instead of N.
+        var items = timeline
+        var groups = timelineGroups
+        var index = timelineGroupIndex
+        for mid in order {
+            let text = texts[mid] ?? "", thinking = thinkings[mid] ?? ""
+            if let offset = index.offset(for: mid), items.indices.contains(offset), items[offset].id == mid {
+                items[offset].text += text
+                items[offset].thinking += thinking
+                if !index.replace(items[offset], at: offset, groups: &groups) {
+                    groups = CodeTimelineGroup.build(from: items)
+                    index = CodeTimelineGroupIndex(groups: groups)
+                }
+            } else {
+                let item = assistantPlaceholder(id: mid, timestamp: timestamps[mid], text: text, thinking: thinking)
+                index.append(item, at: items.count, groups: &groups)
+                items.append(item)
+            }
         }
+        suppressTimelineGroupRebuild = true
+        timeline = items
+        suppressTimelineGroupRebuild = false
+        timelineGroupIndex = index
+        timelineGroups = groups
         streamScrollTick &+= 1
     }
 
+    private func timelineOffset(for id: String) -> Int? {
+        if let offset = timelineGroupIndex.offset(for: id),
+           timeline.indices.contains(offset), timeline[offset].id == id {
+            return offset
+        }
+        return nil
+    }
+
+    private func appendTimelineItem(_ item: CodeTimelineItem) {
+        let offset = timeline.count
+        suppressTimelineGroupRebuild = true
+        timeline.append(item)
+        suppressTimelineGroupRebuild = false
+        timelineGroupIndex.append(item, at: offset, groups: &timelineGroups)
+    }
+
+    private func replaceTimelineItem(
+        at idx: Int, scroll: Bool = false, mutate: (inout CodeTimelineItem) -> Void
+    ) {
+        suppressTimelineGroupRebuild = true
+        mutate(&timeline[idx])
+        suppressTimelineGroupRebuild = false
+        if !timelineGroupIndex.replace(timeline[idx], at: idx, groups: &timelineGroups) {
+            timelineGroups = CodeTimelineGroup.build(from: timeline)
+            timelineGroupIndex = CodeTimelineGroupIndex(groups: timelineGroups)
+        }
+        if scroll { streamScrollTick &+= 1 }
+    }
+
+    private func assistantPlaceholder(
+        id: String, timestamp: String?, text: String = "", thinking: String = ""
+    ) -> CodeTimelineItem {
+        CodeTimelineItem(id: id, role: "assistant", text: text, thinking: thinking,
+                         model: activeSession?.model, durationMs: nil, tokensBefore: nil,
+                         sourceClient: activeSession?.engine ?? "pi", timestamp: timestamp ?? "", toolCall: nil)
+    }
+
     private func ensureAssistantItem(id: String, timestamp: String?) {
-        guard !timeline.contains(where: { $0.id == id }) else { return }
-        timeline.append(
-            CodeTimelineItem(
-                id: id,
-                role: "assistant",
-                text: "",
-                thinking: "",
-                model: activeSession?.model,
-                durationMs: nil,
-                tokensBefore: nil,
-                sourceClient: activeSession?.engine ?? "pi",
-                timestamp: timestamp ?? "",
-                toolCall: nil
-            )
-        )
+        guard timelineOffset(for: id) == nil else { return }
+        appendTimelineItem(assistantPlaceholder(id: id, timestamp: timestamp))
     }
 }
