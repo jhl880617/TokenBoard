@@ -24,6 +24,11 @@ struct ClaudeCodeModeView: View {
     @State private var sessionToTrash: CodeSessionSummary?
     @State private var renameTitle = ""
     @State private var managementError: String?
+    @State private var selectingSessions = false
+    @State private var selectedSessions: Set<String> = []
+    @State private var batchTask: Task<Void, Never>?
+    @State private var batchID: UUID?
+    @State private var batchMessage: String?
     private let searchSource = "code-search"
     @State private var createdSessionID: String?
     @State private var expandedShelves: Set<String> = []
@@ -382,7 +387,7 @@ struct ClaudeCodeModeView: View {
                     .padding(.bottom, 14)
                 }
                 deviceSection
-                projectPicker
+                projectPicker.disabled(batchID != nil)
                 sessionsSection
             }
             .padding(.bottom, 28)
@@ -409,15 +414,29 @@ struct ClaudeCodeModeView: View {
             header
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack {
-                Spacer()
-                ClaudeNewButton(title: "新建会话") {
-                    ClaudeHaptics.impact()
-                    showsNewSession = true
+            if selectingSessions {
+                sessionSelectionBar
+            } else {
+                HStack {
+                    Spacer()
+                    ClaudeNewButton(title: "新建会话") {
+                        ClaudeHaptics.impact()
+                        showsNewSession = true
+                    }
                 }
+                .padding(.horizontal, 23)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 23)
-            .padding(.vertical, 8)
+        }
+        .onChange(of: projectFilter) { _, _ in selectedSessions.removeAll() }
+        .onChange(of: codeStore.configurationVersion) { _, _ in exitSessionSelection() }
+        .onDisappear { exitSessionSelection() }
+        .alert("批量整理", isPresented: Binding(
+            get: { batchMessage != nil }, set: { if !$0 { batchMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(batchMessage ?? "")
         }
         .claudeZoomSearch(isPresented: $isSearching, id: searchSource, namespace: searchTransition, onDismiss: finishSearch) {
             searchSheet
@@ -634,6 +653,7 @@ struct ClaudeCodeModeView: View {
             ClaudeJoinedCapsule {
                 Button {
                     ClaudeHaptics.impact()
+                    exitSessionSelection()
                     isSearching = true
                 } label: {
                     ClaudeGlyph.search.sized(17)
@@ -646,6 +666,7 @@ struct ClaudeCodeModeView: View {
                     id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
                 )
                 .accessibilityLabel("搜索编程会话")
+                .disabled(batchID != nil)
             } trailing: {
                 Menu {
                     headerMenuItems
@@ -665,6 +686,14 @@ struct ClaudeCodeModeView: View {
 
     @ViewBuilder
     private var headerMenuItems: some View {
+        Button {
+            ClaudeHaptics.selection()
+            selectedSessions.removeAll()
+            selectingSessions = true
+        } label: {
+            Label("选择会话", systemImage: "checkmark.circle")
+        }
+        .disabled(selectingSessions || filteredSessions.isEmpty || !codeStore.linkPhase.isConnected)
         Button {
             ClaudeHaptics.impact()
             showsArchived = true
@@ -962,9 +991,10 @@ struct ClaudeCodeModeView: View {
     private func groupHeader(_ group: SessionGroup) -> some View {
         let expanded = isExpanded(group)
         Button {
-            guard group.collapsible else { return }
+            guard group.collapsible, batchID == nil else { return }
             ClaudeHaptics.impact()
             if expanded {
+                if selectingSessions { selectedSessions.subtract(group.sessions.map(\.id)) }
                 if group.defaultCollapsed {
                     expandedShelves.remove(group.id)
                 } else {
@@ -1032,28 +1062,127 @@ struct ClaudeCodeModeView: View {
         .padding(.horizontal, 20)
     }
 
+    @ViewBuilder
     private func sessionRow(
         _ session: CodeSessionSummary,
         projectsByID: [String: CodeProject],
         surfaceColor: Color = ClaudePalette.canvas
     ) -> some View {
-        let previewColorScheme = colorScheme
         let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-        return Button {
-            ClaudeHaptics.impact()
-            onOpenSession(session.id)
-        } label: {
-            sessionRowLabel(session, projectsByID: projectsByID, surfaceColor: surfaceColor)
+        if selectingSessions {
+            let selected = selectedSessions.contains(session.id)
+            Button {
+                ClaudeHaptics.selection()
+                if selected { selectedSessions.remove(session.id) }
+                else if selectedSessions.count < CodeBulkTriage.selectionLimit { selectedSessions.insert(session.id) }
+                else { batchMessage = "每次最多整理 \(CodeBulkTriage.selectionLimit) 个会话。" }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(selected ? BoardTheme.accent : ClaudePalette.secondaryInk)
+                        .frame(width: 29)
+                        .accessibilityHidden(true)
+                    sessionRowLabel(session, projectsByID: projectsByID, surfaceColor: surfaceColor)
+                }
+                .padding(.leading, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clipShape(shape)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .disabled(batchID != nil)
+        } else {
+            Button {
+                ClaudeHaptics.impact()
+                onOpenSession(session.id)
+            } label: {
+                sessionRowLabel(session, projectsByID: projectsByID, surfaceColor: surfaceColor)
+            }
+            .buttonStyle(.plain)
+            .clipShape(shape)
+            .contentShape(.contextMenuPreview, shape)
+            .contextMenu {
+                sessionSwiftUIMenu(session)
+            } preview: {
+                CodeConversationPreview(store: codeStore, session: session)
+                    .environment(\.colorScheme, colorScheme)
+            }
+        }
+    }
+
+    private var selectedVisibleIDs: [String] {
+        var seen = Set<String>()
+        return listIndex.groups.filter { isExpanded($0) }.flatMap(\.sessions)
+            .map(\.id).filter { selectedSessions.contains($0) && seen.insert($0).inserted }
+    }
+
+    private var sessionSelectionBar: some View {
+        HStack(spacing: 14) {
+            Button(batchID == nil ? "退出多选" : "停止剩余") {
+                if let batchTask { batchTask.cancel() }
+                else { exitSessionSelection() }
+            }
+            .font(BoardFont.sans(13, weight: .medium))
+            .foregroundStyle(ClaudePalette.secondaryInk)
+            Spacer()
+            if batchID != nil { ProgressView().controlSize(.small) }
+            Text("已选 \(selectedVisibleIDs.count) 个")
+                .font(BoardFont.sans(13, weight: .medium))
+                .foregroundStyle(ClaudePalette.ink)
+            Menu {
+                Button("搞定") { runBulkTriage(.settle) }
+                Button("取消搞定") { runBulkTriage(.unsettle) }
+                Button("稍后提醒 · 1 小时") { runBulkTriage(.snooze(Date().addingTimeInterval(3600))) }
+                Button("取消提醒") { runBulkTriage(.unsnooze) }
+                Button("标为未读") { runBulkTriage(.markUnread) }
+            } label: {
+                Text("整理")
+                    .font(BoardFont.sans(13, weight: .semibold))
+                    .foregroundStyle(BoardTheme.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(BoardTheme.accent.opacity(0.13), in: Capsule())
+            }
+            .disabled(batchID != nil || selectedVisibleIDs.isEmpty || !codeStore.linkPhase.isConnected)
+            .accessibilityLabel("批量整理所选会话")
         }
         .buttonStyle(.plain)
-        .clipShape(shape)
-        .contentShape(.contextMenuPreview, shape)
-        .contextMenu {
-            sessionSwiftUIMenu(session)
-        } preview: {
-            CodeConversationPreview(store: codeStore, session: session)
-                .environment(\.colorScheme, previewColorScheme)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 9)
+        .background(ClaudePalette.canvas)
+    }
+
+    private func runBulkTriage(_ action: CodeBulkTriage) {
+        let ids = selectedVisibleIDs
+        guard batchID == nil, !ids.isEmpty else { return }
+        let id = UUID()
+        batchID = id
+        batchTask = Task {
+            do {
+                let result = try await codeStore.organizeSessions(ids: ids, action: action)
+                guard batchID == id else { return }
+                var messages = ["T3 已确认 \(result.confirmed) 项。"]
+                if result.skipped > 0 { messages.append("\(result.skipped) 项不符合条件或状态已变。") }
+                if result.rejected > 0 { messages.append("T3 拒绝 \(result.rejected) 项。") }
+                if result.unconfirmed > 0 { messages.append("\(result.unconfirmed) 项状态未确认，请先刷新再试。") }
+                if result.unattempted > 0 { messages.append("\(result.unattempted) 项未发送。") }
+                exitSessionSelection()
+                batchMessage = messages.joined()
+            } catch {
+                guard batchID == id else { return }
+                exitSessionSelection()
+                if !(error is CancellationError) { batchMessage = error.localizedDescription }
+            }
         }
+    }
+
+    private func exitSessionSelection() {
+        batchTask?.cancel()
+        batchTask = nil
+        batchID = nil
+        selectedSessions.removeAll()
+        selectingSessions = false
     }
 
     /// 与 T3 的 shouldRecedeThreadListRow 一致：已读或进行中的行退到背景里。

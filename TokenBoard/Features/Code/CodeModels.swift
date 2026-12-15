@@ -948,6 +948,73 @@ enum T3QueueChange: Sendable {
     }
 }
 
+/// Reversible T3 list actions only. Batch mode never stops a live run or deletes a thread.
+enum CodeBulkTriage: Sendable {
+    case settle
+    case unsettle
+    case snooze(Date)
+    case unsnooze
+    case markUnread
+
+    static let selectionLimit = 24
+
+    var needsIdleProjection: Bool {
+        switch self { case .settle, .snooze: true; default: false }
+    }
+
+    static func safeIdleProjection(_ response: CodeJSONValue) -> Bool {
+        let projection = response.field("projection") ?? response
+        guard let runs = projection.field("runs")?.arrayValue else { return false }
+        let busy = Set(["queued", "preparing", "starting", "running", "waiting"])
+        return !runs.contains { busy.contains($0.t3String("status") ?? "") }
+            && !projection.t3Array("runtimeRequests").contains { $0.t3String("status") == "pending" }
+    }
+
+    func payload(for row: CodeJSONValue, id: String, now: Date, commandID: UUID = UUID()) -> CodeJSONValue? {
+        guard row.t3String("id") == id, row.t3String("archivedAt") == nil,
+              row.t3String("deletedAt") == nil, row.t3Bool("readOnly") != true else { return nil }
+        let status = row.field("runtime")?.t3String("status") ?? row.t3String("status") ?? ""
+        let waitingForInput = row.field("pendingRuntimeRequest") != nil || row.t3Bool("hasPendingApprovals") == true
+            || row.t3Bool("hasPendingUserInput") == true
+        let busy = waitingForInput || row.t3String("activeRunId") != nil ||
+            ["working", "queued", "preparing", "starting", "running", "waiting"].contains(status)
+        let settled = row.t3String("settledOverride").map { $0 == "settled" } ?? (row.t3String("settledAt") != nil)
+        let snoozed = row.t3String("snoozedUntil").flatMap { ClaudeDateParser.parse($0) }.map { $0 > now } ?? false
+        var fields: [String: CodeJSONValue] = ["commandId": .string(commandID.uuidString), "threadId": .string(id)]
+        switch self {
+        case .settle:
+            guard !settled, !busy, row.field("group") == nil, row.t3Array("pendingBackgroundTasks").isEmpty else { return nil }
+            fields["type"] = .string("thread.settle")
+        case .unsettle:
+            guard settled, !busy, row.field("group") == nil else { return nil }
+            fields["type"] = .string("thread.unsettle")
+            fields["reason"] = .string("user")
+        case .snooze(let until):
+            guard !busy, !settled, until > now, row.field("group") == nil,
+                  row.t3Array("pendingBackgroundTasks").isEmpty else { return nil }
+            fields["type"] = .string("thread.snooze")
+            fields["snoozedUntil"] = .string(ISO8601DateFormatter().string(from: until))
+        case .unsnooze:
+            guard snoozed, !busy, row.field("group") == nil else { return nil }
+            fields["type"] = .string("thread.unsnooze")
+            fields["reason"] = .string("user")
+        case .markUnread:
+            guard !busy, row.t3Bool("latestRunQuiet") != true,
+                  row.t3String("latestRunCompletedAt") != nil || row.field("latestRun")?.t3String("completedAt") != nil else { return nil }
+            fields["type"] = .string("thread.mark-unread")
+        }
+        return .object(fields)
+    }
+}
+
+struct CodeBulkTriageResult: Sendable {
+    var confirmed = 0
+    var skipped = 0
+    var rejected = 0
+    var unconfirmed = 0
+    var unattempted = 0
+}
+
 enum CodePendingSubmissionStatus: Codable, Equatable, Sendable {
     case waitingForConnection
     case uploadingAttachments

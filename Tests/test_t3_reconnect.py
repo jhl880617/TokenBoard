@@ -91,6 +91,30 @@ class Host(BaseHTTPRequestHandler):
                 mask = self.rfile.read(4)
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
                 msg = json.loads(payload)
+                if mode == "bulk" and msg.get("_tag") == "Request":
+                    tag, req = msg["tag"], msg["id"]
+                    def chunk(value):
+                        self.send_frame({"_tag": "Chunk", "requestId": req, "values": [value]})
+                    def ok(value):
+                        self.send_frame({"_tag": "Exit", "requestId": str(req),
+                                         "exit": {"_tag": "Success", "value": value}})
+                    if tag == "orchestration.subscribeShell":
+                        rows = [{"id":"ready","status":"idle"}, {"id":"held","status":"idle"},
+                                {"id":"busy","status":"running","activeRunId":"already-running"}]
+                        chunk({"kind":"snapshot","snapshot":{"threads":rows,"projects":[]}})
+                    elif tag == "subscribeServerConfig":
+                        chunk({"config":{"providers":[]}})
+                    elif tag == "orchestration.getThreadProjection":
+                        id = msg["payload"]["threadId"]
+                        assert id in ("ready", "held") and msg["payload"]["fields"] == ["runs","runtimeRequests"]
+                        self.server.projection_reads.append(id)
+                        ok({"runs": [] if id == "ready" else [{"id":"waiting","status":"queued"}], "runtimeRequests":[]})
+                    elif tag == "orchestration.dispatchCommand":
+                        value = msg["payload"]
+                        assert value["threadId"] == "ready" and value["type"] == "thread.settle"
+                        self.server.mutations.append(value)
+                        ok({"sequence": 1})
+                    continue
                 if mode == "shellDeltas" and msg.get("_tag") == "Request":
                     tag, req = msg["tag"], msg["id"]
                     def chunk(sub, value):
@@ -351,7 +375,7 @@ class ReconnectChecks(unittest.TestCase):
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "protocol", "controls", "queue", "shellDeltas", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+            for mode in ("race", "parallel", "protocol", "controls", "queue", "shellDeltas", "bulk", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
                     self.run_case(binary, mode)
 
@@ -368,6 +392,7 @@ class ReconnectChecks(unittest.TestCase):
                 host.queue_seq = 1
                 host.shell_count = 0
                 host.shell_stage = 0
+                host.projection_reads = []
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
@@ -380,6 +405,9 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].mutations[-1].get("type"), "queued-run.start")
             if mode == "shellDeltas":
                 self.assertEqual(servers[0].shell_count, 2)
+            if mode == "bulk":
+                self.assertEqual(servers[0].projection_reads, ["ready", "held"])
+                self.assertEqual(len(servers[0].mutations), 1)
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 4)
@@ -387,7 +415,7 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])
             elif mode != "healthy":
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "shellDeltas": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

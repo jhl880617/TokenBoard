@@ -149,6 +149,11 @@ struct T3ModelPreferencesChecks {
         precondition(mappedSubagents["parent-1"]?.first?.isSubagent == true)
         precondition(mappedSubagents["parent-1"]?.first?.subagentParentId == "parent-1")
 
+        let unread = try decode(#"{"id":"unread","latestRunCompletedAt":"2026-12-13T10:06:00Z","lastVisitedAt":"2026-12-13T10:05:00Z"}"#)
+        precondition(T3Mapping.session(row: unread, project: nil, providerLabel: nil, archived: false)?.unread == true)
+        let quiet = try decode(#"{"id":"quiet","latestRunQuiet":true,"latestRunCompletedAt":"2026-12-13T10:06:00Z","lastVisitedAt":"2026-12-13T10:05:00Z"}"#)
+        precondition(T3Mapping.session(row: quiet, project: nil, providerLabel: nil, archived: false)?.unread == false)
+
         let cmdPayload = T3Mapping.limitRecoveryCommandPayload(
             threadId: "parent-1", runId: "run-99", resetAt: "2026-12-13T12:00:00Z", autoResume: true, snooze: true
         )

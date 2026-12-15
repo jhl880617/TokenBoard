@@ -771,7 +771,8 @@ enum T3Mapping {
 
     /// T3 用「上次看过的时间」判断未读：最近一轮结束时间比它新就是未读。
     private static func isUnread(row: CodeJSONValue) -> Bool {
-        guard let completed = row.field("latestRun")?.t3String("completedAt") else { return false }
+        guard row.t3Bool("latestRunQuiet") != true,
+              let completed = row.t3String("latestRunCompletedAt") ?? row.field("latestRun")?.t3String("completedAt") else { return false }
         // T3 的 isUnread：没访问记录就算已读，否则从未点开过的线程会全部亮未读。
         guard let visited = row.t3String("lastVisitedAt") else { return false }
         return timestamp(completed) > timestamp(visited)

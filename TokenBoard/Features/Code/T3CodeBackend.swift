@@ -150,6 +150,7 @@ actor T3CodeBackend {
     private var historyDownloads: [HistoryDownloadKey: HistoryDownload] = [:]
     private var queueOperations: [String: UUID] = [:]
     private var queueReceipts: [String: (subscription: UUID, sequence: Int)] = [:]
+    private var bulkTriageInProgress = false
 
     /// 短连接 HTTP 会话：用于票据竞速、附件上传下载与历史分页，避免死连接长时间阻塞。
     private static func makeHTTPSession() -> URLSession {
@@ -2189,6 +2190,87 @@ actor T3CodeBackend {
         default: throw T3CodeError.invalidResponse
         }
         _ = try await call("orchestration.dispatchCommand", payload: .object(command))
+    }
+
+    func organizeThreads(
+        ids: [String], action: CodeBulkTriage, expectedHost: String
+    ) async throws -> CodeBulkTriageResult {
+        var seen = Set<String>()
+        let selected = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !selected.isEmpty, selected.count <= CodeBulkTriage.selectionLimit else { throw T3CodeError.invalidResponse }
+        guard expectedHost == pairedHostKey, !Task.isCancelled, !bulkTriageInProgress else {
+            throw T3CodeError.disconnected
+        }
+        bulkTriageInProgress = true
+        defer { bulkTriageInProgress = false }
+        try await ensureConnected()
+        guard let source = client, expectedHost == pairedHostKey, activeHostKey == expectedHost else {
+            throw T3CodeError.disconnected
+        }
+        var result = CodeBulkTriageResult()
+        for (index, id) in selected.enumerated() {
+            // A connection change does not move remaining actions to another device.
+            guard !Task.isCancelled, source === client, expectedHost == pairedHostKey,
+                  activeHostKey == expectedHost else {
+                result.unattempted += selected.count - index
+                break
+            }
+            guard let row = rows[id], action.payload(for: row, id: id, now: .now) != nil else {
+                result.skipped += 1
+                continue
+            }
+            if action.needsIdleProjection {
+                do {
+                    let projection = try await call("orchestration.getThreadProjection", payload: .object([
+                        "threadId": .string(id), "fields": .array([.string("runs"), .string("runtimeRequests")])
+                    ]), timeoutSeconds: 8)
+                    guard CodeBulkTriage.safeIdleProjection(projection) else {
+                        result.skipped += 1
+                        continue
+                    }
+                } catch {
+                    if Self.bulkTransportIsUnconfirmed(error) || source !== client || expectedHost != pairedHostKey {
+                        result.unattempted += selected.count - index
+                        break
+                    }
+                    result.rejected += 1
+                    continue
+                }
+            }
+            guard !Task.isCancelled, source === client, expectedHost == pairedHostKey,
+                  activeHostKey == expectedHost else {
+                result.unattempted += selected.count - index
+                break
+            }
+            guard let latest = rows[id], let payload = action.payload(for: latest, id: id, now: .now) else {
+                result.skipped += 1
+                continue
+            }
+            do {
+                _ = try await call("orchestration.dispatchCommand", payload: payload, timeoutSeconds: 8)
+                result.confirmed += 1
+            } catch {
+                if Self.bulkTransportIsUnconfirmed(error) || source !== client || expectedHost != pairedHostKey {
+                    // The command may already have reached T3. Do not replay an ambiguous mutation.
+                    result.unconfirmed += 1
+                    result.unattempted += selected.count - index - 1
+                    break
+                }
+                result.rejected += 1
+            }
+        }
+        return result
+    }
+
+    private static func bulkTransportIsUnconfirmed(_ error: Error) -> Bool {
+        if error is CancellationError || error is URLError { return true }
+        if let error = error as? T3CodeError {
+            switch error {
+            case .disconnected, .timeout: return true
+            default: break
+            }
+        }
+        return false
     }
 
     // MARK: - 消息队列

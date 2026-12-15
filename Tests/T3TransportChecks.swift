@@ -108,6 +108,7 @@ struct T3TransportChecks {
         queueMovesAndVisibility()
         try sparseShell()
         try fileQuoteContext()
+        bulkTriagePolicy()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -561,6 +562,31 @@ struct T3TransportChecks {
         precondition(T3MessageSubmission.payload(for: restored) == sent, "retry changes neither the quote nor its message ID")
         restored.fileQuotes?.append(quote)
         precondition(T3MessageSubmission.payload(for: restored) == nil, "duplicate context IDs cannot be submitted")
+    }
+
+    private static func bulkTriagePolicy() {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let row: [String: CodeJSONValue] = [
+            "id": .string("safe"), "status": .string("idle"), "latestRunCompletedAt": .string("2026-12-01T00:00:00Z")
+        ]
+        func payload(_ action: CodeBulkTriage, _ extra: [String: CodeJSONValue] = [:]) -> CodeJSONValue? {
+            action.payload(for: .object(row.merging(extra) { _, newer in newer }), id: "safe", now: now)
+        }
+        precondition(payload(.settle)?.t3String("type") == "thread.settle")
+        precondition(payload(.settle, ["activeRunId": .string("busy")]) == nil)
+        precondition(payload(.settle, ["pendingBackgroundTasks": .array([.object(["id": .string("busy")])])]) == nil)
+        precondition(payload(.snooze(now.addingTimeInterval(3600)), ["group": .object(["id": .string("other")])]) == nil)
+        precondition(payload(.snooze(now)) == nil)
+        precondition(payload(.markUnread)?.t3String("type") == "thread.mark-unread")
+        precondition(payload(.markUnread, ["latestRunCompletedAt": .null]) == nil)
+        precondition(payload(.markUnread, ["latestRunQuiet": .bool(true)]) == nil)
+        precondition(payload(.markUnread, ["archivedAt": .string("archived")]) == nil)
+        precondition(CodeBulkTriage.safeIdleProjection(.object(["runs": .array([])])))
+        precondition(!CodeBulkTriage.safeIdleProjection(.object(["runs": .array([.object(["status": .string("queued")])])])))
+        precondition(!CodeBulkTriage.safeIdleProjection(.object([
+            "runs": .array([]), "runtimeRequests": .array([.object(["status": .string("pending")])])
+        ])))
+        precondition(!CodeBulkTriage.safeIdleProjection(.object([:])))
     }
 
     private static func cancellationAndOversize() async throws {

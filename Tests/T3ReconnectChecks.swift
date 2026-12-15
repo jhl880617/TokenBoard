@@ -88,6 +88,21 @@ struct T3ReconnectChecks {
             print("切网保留在途请求通过")
             return
         }
+        if mode == "bulk" {
+            let initial = await backend.reconnect()
+            precondition(initial.isConnected)
+            do {
+                _ = try await backend.organizeThreads(ids: ["ready"], action: .settle, expectedHost: "other-host")
+                preconditionFailure("do not organize an earlier host's selection")
+            } catch T3CodeError.disconnected {}
+            let result = try await backend.organizeThreads(
+                ids: ["ready", "busy", "ready", "held", "removed"], action: .settle, expectedHost: "fixture"
+            )
+            precondition(result.confirmed == 1 && result.skipped == 3 && result.rejected == 0)
+            precondition(result.unconfirmed == 0 && result.unattempted == 0)
+            print("bulk triage: explicit eligibility, queued protection, deduplication and pair isolation passed")
+            return
+        }
         if mode == "shellDeltas" {
             let result = await backend.reconnect()
             precondition(result.isConnected)

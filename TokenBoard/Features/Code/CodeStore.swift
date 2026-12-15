@@ -1189,6 +1189,15 @@ final class CodeStore {
         await refreshAll()
     }
 
+    func organizeSessions(ids: [String], action: CodeBulkTriage) async throws -> CodeBulkTriageResult {
+        let version = configurationVersion
+        let host = Self.currentHost
+        let result = try await T3CodeBackend.shared.organizeThreads(ids: ids, action: action, expectedHost: host)
+        guard version == configurationVersion, host == Self.currentHost else { throw CancellationError() }
+        if result.confirmed > 0 { await syncFromShellCache() }
+        return result
+    }
+
     /// 让 T3 搜对话内容；至少两个字才搜。
     func searchSessions(_ query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
