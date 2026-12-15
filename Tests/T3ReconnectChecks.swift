@@ -92,6 +92,12 @@ struct T3ReconnectChecks {
             await backend.focusThread("focused")
             let connection = await backend.reconnect()
             precondition(connection.isConnected)
+            do {
+                _ = try await backend.workingTreeStats(cwd: "/workspace/app", expectedHost: "old-pair")
+                preconditionFailure("must not query the new host for an old worktree")
+            } catch T3CodeError.disconnected {}
+            let stats = try await backend.workingTreeStats(cwd: "/workspace/app", expectedHost: "fixture")
+            precondition(stats?.added == 5 && stats?.removed == 2)
             let (detail, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
             let changed = try await backend.updateConfig(sessionId: "focused", thinkingLevel: "low")
             precondition(changed.instanceID == "gateway" && changed.model == "gateway/openai/gpt-fixture")
@@ -149,7 +155,7 @@ struct T3ReconnectChecks {
             precondition(result.isConnected)
             try await Task.sleep(for: .milliseconds(180))
             let snapshot = await backend.currentCachedShellSnapshot()
-            precondition(snapshot?.list.sessions.first?.title == "updated")
+            precondition(snapshot?.presentation.list.sessions.first?.title == "updated")
             let stream = backend.streamEvents(sessionId: "focused", afterSeq: 42)
             var events = stream.makeAsyncIterator()
             let first = try await events.next()
@@ -164,7 +170,7 @@ struct T3ReconnectChecks {
             await backend.handleNetworkPathChange(signature: "模拟无线", satisfied: true, cellularOnly: false)
             try await Task.sleep(for: .milliseconds(350))
             let snapshot = await backend.currentCachedShellSnapshot()
-            precondition(snapshot?.list.sessions.first?.title == "original")
+            precondition(snapshot?.presentation.list.sessions.first?.title == "original")
             print("旧连接健康，撤销切网候选通过")
             return
         }

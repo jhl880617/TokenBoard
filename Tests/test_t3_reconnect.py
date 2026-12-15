@@ -117,6 +117,10 @@ class Host(BaseHTTPRequestHandler):
                             "runtimeMode": "approval-required", "interactionMode": "default",
                             "threadId": "desktop-binding", "threadMode": "continue", "gateScript": "untouched"
                         }]})
+                    elif tag == "vcs.refreshStatus":
+                        assert msg["payload"]["localOnly"] is True
+                        self.server.worktree_reads.append(msg["payload"]["cwd"])
+                        ok({"workingTree": {"insertions": 5, "deletions": 2}})
                     elif tag in ("orchestration.dispatchCommand", "scheduledTasks.upsert"):
                         payload = msg["payload"]
                         self.server.mutations.append(payload)
@@ -242,12 +246,14 @@ class ReconnectChecks(unittest.TestCase):
                 host.mode = role
                 host.attempts = 0
                 host.mutations = []
+                host.worktree_reads = []
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
             subprocess.run([binary, mode, *(str(s.server_port) for s in servers)],
                            check=True, timeout=35)
             if mode == "controls":
+                self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 3)
                 self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
             if mode == "race":

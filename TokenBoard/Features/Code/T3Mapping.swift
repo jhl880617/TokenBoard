@@ -1,6 +1,27 @@
 import Foundation
 import CryptoKit
 
+/// An index is built once for each shell/config revision and reused by both shell reads.
+struct T3ShellPresentation {
+    let status: CodeHostStatus
+    let list: CodeSessionsListResponse
+    let byID: [String: CodeSessionSummary]
+    let activeIDs: Set<String>
+}
+
+struct T3ShellPresentationCache {
+    private var entry: (label: String, value: T3ShellPresentation)?
+
+    mutating func invalidate() { entry = nil }
+
+    mutating func read(label: String, make: () -> T3ShellPresentation) -> T3ShellPresentation {
+        if let entry, entry.label == label { return entry.value }
+        let value = make()
+        entry = (label, value)
+        return value
+    }
+}
+
 /// 把 T3 的线程 / 条目 / 请求 / 配置翻译成现有界面结构，纯函数，不持有状态。
 enum T3Mapping {
     struct TimelineEntry {
@@ -706,10 +727,9 @@ enum T3Mapping {
         var counts: [String: Int] = [:]
         var latest: [String: String] = [:]
         for session in sessions where session.archived != true {
-            if let id = session.projectId {
-                latest[id] = max(latest[id] ?? "", session.updatedAt)
-            }
-            if let id = session.projectId { counts[id, default: 0] += 1 }
+            guard let id = session.projectId else { continue }
+            latest[id] = max(latest[id] ?? "", session.updatedAt)
+            counts[id, default: 0] += 1
         }
         return shell.t3Array("projects").compactMap { row in
             guard let id = row.t3String("id") else { return nil }
@@ -742,7 +762,8 @@ enum T3Mapping {
             let left = latest[lhs.id] ?? ""
             let right = latest[rhs.id] ?? ""
             if left != right { return left > right }
-            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            let titles = lhs.title.localizedStandardCompare(rhs.title)
+            return titles == .orderedSame ? lhs.id < rhs.id : titles == .orderedAscending
         }
     }
 
@@ -767,89 +788,92 @@ enum T3Mapping {
         return false
     }
 
-    /// 按父会话 ID 分组收集所有子代理线程，按运行中优先、最近更新降序排列。
-    static func subagentsByParent(shell: CodeJSONValue?, config: CodeJSONValue?) -> [String: [CodeSessionSummary]] {
-        guard let shell else { return [:] }
+    private static func activeSubagent(_ summary: CodeSessionSummary) -> Bool {
+        summary.running || summary.listStatus == "working" || summary.listStatus == "preparing"
+    }
+
+    private static func shellThreads(
+        shell: CodeJSONValue?,
+        config: CodeJSONValue?
+    ) -> (sessions: [CodeSessionSummary], subagents: [String: [CodeSessionSummary]]) {
+        guard let shell else { return ([], [:]) }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
         let drivers = providerDrivers(config: config)
-        var grouped: [String: [CodeSessionSummary]] = [:]
+        var primary: [CodeSessionSummary] = []
+        var children: [String: [CodeSessionSummary]] = [:]
 
         func collect(_ rows: [CodeJSONValue], archived: Bool) {
             for row in rows {
                 let lineage = row.t3Object("lineage")
-                guard lineage["relationshipToParent"]?.stringValue == "subagent",
-                      let parentId = lineage["parentThreadId"]?.stringValue,
-                      !parentId.isEmpty else { continue }
+                let subagent = lineage["relationshipToParent"]?.stringValue == "subagent"
+                let parentId = lineage["parentThreadId"]?.stringValue ?? ""
+                if subagent ? parentId.isEmpty : isHiddenLineage(row) { continue }
                 let instanceId = row.t3String("providerInstanceId") ?? ""
                 guard let summary = session(
-                    row: row,
-                    project: projects[row.t3String("projectId") ?? ""],
-                    providerLabel: labels[instanceId],
-                    providerDriver: drivers[instanceId],
-                    archived: archived
+                    row: row, project: projects[row.t3String("projectId") ?? ""],
+                    providerLabel: labels[instanceId], providerDriver: drivers[instanceId], archived: archived
                 ) else { continue }
-                grouped[parentId, default: []].append(summary)
+                if subagent { children[parentId, default: []].append(summary) }
+                else { primary.append(summary) }
             }
         }
-
         collect(shell.t3Array("threads"), archived: false)
         collect(shell.t3Array("archivedThreads"), archived: true)
 
-        for (parentId, list) in grouped {
-            grouped[parentId] = list.sorted { lhs, rhs in
-                let lhsActive = lhs.running || lhs.listStatus == "working" || lhs.listStatus == "preparing"
-                let rhsActive = rhs.running || rhs.listStatus == "working" || rhs.listStatus == "preparing"
-                if lhsActive != rhsActive { return lhsActive }
-                return lhs.updatedAt > rhs.updatedAt
+        var activeCounts: [String: Int] = [:]
+        for (parentId, list) in children {
+            activeCounts[parentId] = list.reduce(0) { $0 + (activeSubagent($1) ? 1 : 0) }
+            children[parentId] = list.sorted { lhs, rhs in
+                if activeSubagent(lhs) != activeSubagent(rhs) { return activeSubagent(lhs) }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id < rhs.id
             }
         }
-        return grouped
+        for index in primary.indices {
+            let id = primary[index].id
+            guard let list = children[id], !list.isEmpty else { continue }
+            primary[index].subagentCount = list.count
+            primary[index].runningSubagentCount = max(primary[index].runningSubagentCount ?? 0, activeCounts[id] ?? 0)
+        }
+        return (primary, children)
+    }
+
+    static func subagentsByParent(shell: CodeJSONValue?, config: CodeJSONValue?) -> [String: [CodeSessionSummary]] {
+        shellThreads(shell: shell, config: config).subagents
     }
 
     static func sessions(shell: CodeJSONValue?, config: CodeJSONValue?) -> [CodeSessionSummary] {
-        guard let shell else { return [] }
-        let projects = projectMap(shell: shell)
-        let labels = providerLabels(config: config)
-        let drivers = providerDrivers(config: config)
-        let subagents = subagentsByParent(shell: shell, config: config)
-        var result: [CodeSessionSummary] = []
-        for row in shell.t3Array("threads") {
-            // 子代理线程挂在父线程下，T3 的主列表不单独列它们（本机 133 条里有 96 条是这种）。
-            guard !isHiddenLineage(row) else { continue }
-            let instanceId = row.t3String("providerInstanceId") ?? ""
-            guard var summary = session(
-                row: row,
-                project: projects[row.t3String("projectId") ?? ""],
-                providerLabel: labels[instanceId],
-                providerDriver: drivers[instanceId],
-                archived: false
-            ) else { continue }
-            if let children = subagents[summary.id], !children.isEmpty {
-                let activeChildren = children.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
-                summary.subagentCount = children.count
-                summary.runningSubagentCount = max(summary.runningSubagentCount ?? 0, activeChildren)
-            }
-            result.append(summary)
+        shellThreads(shell: shell, config: config).sessions
+    }
+
+    static func shellPresentation(
+        shell: CodeJSONValue,
+        config: CodeJSONValue?,
+        label: String
+    ) -> T3ShellPresentation {
+        let threads = shellThreads(shell: shell, config: config)
+        // Same chronological order as the mounted Code store. Pins are rendered by the existing sidebar.
+        let visible = threads.sessions.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
         }
-        for row in shell.t3Array("archivedThreads") {
-            guard !isHiddenLineage(row) else { continue }
-            let instanceId = row.t3String("providerInstanceId") ?? ""
-            guard var summary = session(
-                row: row,
-                project: projects[row.t3String("projectId") ?? ""],
-                providerLabel: labels[instanceId],
-                providerDriver: drivers[instanceId],
-                archived: true
-            ) else { continue }
-            if let children = subagents[summary.id], !children.isEmpty {
-                let activeChildren = children.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
-                summary.subagentCount = children.count
-                summary.runningSubagentCount = max(summary.runningSubagentCount ?? 0, activeChildren)
-            }
-            result.append(summary)
+        var byID: [String: CodeSessionSummary] = [:]
+        var activeIDs: Set<String> = []
+        for child in threads.subagents.values.joined() { byID[child.id] = child }
+        for session in visible {
+            byID[session.id] = session
+            if session.archived != true { activeIDs.insert(session.id) }
         }
-        return result
+        return T3ShellPresentation(
+            status: hostStatus(config: config, label: label.isEmpty ? nil : label,
+                               threads: shell.t3Array("threads") + shell.t3Array("archivedThreads"), ok: true),
+            list: CodeSessionsListResponse(sessions: visible, unavailableEngines: nil,
+                                          projects: projects(shell: shell, sessions: visible),
+                                          subagentsByParent: threads.subagents),
+            byID: byID,
+            activeIDs: activeIDs
+        )
     }
 
     // MARK: - 审批 / 提问
@@ -1314,8 +1338,12 @@ enum T3Mapping {
             .compactMap { $0.t3String("httpBaseUrl") }
             .compactMap { URL(string: $0)?.host }
             .first
-        let running = threads.filter { isRunning(row: $0) }.count
-        let pending = threads.filter { $0.field("pendingRuntimeRequest") != nil }.count
+        var running = 0
+        var pending = 0
+        for row in threads {
+            if isRunning(row: row) { running += 1 }
+            if row.field("pendingRuntimeRequest") != nil { pending += 1 }
+        }
         return CodeHostStatus(
             ok: ok,
             deviceName: label ?? config?.t3String("hostname") ?? "T3",

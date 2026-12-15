@@ -171,7 +171,60 @@ struct T3ModelPreferencesChecks {
         """#)
         precondition(T3Mapping.usageLimitAccounts(config: ghostOpenCodeConfig).map(\.id) == ["codex"])
 
+        shellCacheFixture(config)
         print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批、任务定义、子代理与限额自动继续检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
     }
+    /// Unchanged passive/forced reads see the same projection until a shell/config revision.
+    static func shellCacheFixture(_ config: CodeJSONValue) {
+        let project: CodeJSONValue = .object([
+            "id": .string("root"), "title": .string("Repo"), "workspaceRoot": .string("/fixture")
+        ])
+        func row(_ id: String, parent: String? = nil) -> CodeJSONValue {
+            var row: [String: CodeJSONValue] = [
+                "id": .string(id), "title": .string("Fixture"), "projectId": .string("root"),
+                "createdAt": .string("2026-12-12T10:00:00Z"), "updatedAt": .string("2026-12-12T10:00:00Z"),
+                "providerInstanceId": .string("codex"),
+            ]
+            if let parent {
+                row["lineage"] = .object([
+                    "parentThreadId": .string(parent), "relationshipToParent": .string("subagent"),
+                ])
+            }
+            return .object(row)
+        }
+        var active = (0..<900).flatMap { id in [row("parent-\(id)"), row("agent-\(id)", parent: "parent-\(id)")] }
+        var archived = [row("archived")]
+        var shell: CodeJSONValue {
+            .object(["threads": .array(active), "archivedThreads": .array(archived), "projects": .array([project])])
+        }
+        var cache = T3ShellPresentationCache()
+        var builds = 0
+        func get(_ label: String = "") -> T3ShellPresentation {
+            cache.read(label: label) {
+                builds += 1
+                return T3Mapping.shellPresentation(shell: shell, config: config, label: label)
+            }
+        }
+
+        let first = get()
+        precondition(first.list.sessions.count == 901 && first.activeIDs.count == 900)
+        precondition(first.byID["agent-1"]?.isSubagent == true && first.byID["archived"]?.archived == true)
+        precondition(first.byID["parent-1"]?.totalSubagentCount == 1)
+        precondition(first.list.projects?.first?.sessionCount == 900)
+        for _ in 0..<30 {
+            let repeated = get()
+            precondition(repeated.byID["parent-0"]?.archived == false)
+        }
+        precondition(builds == 1, "passive and forced reads of an unchanged index do not rebuild")
+        archived.append(active.removeFirst())
+        cache.invalidate()
+        let next = get()
+        precondition(!next.activeIDs.contains("parent-0") && next.byID["parent-0"]?.archived == true)
+        precondition(next.list.projects?.first?.sessionCount == 899)
+        precondition(get("new host label").status.deviceName == "new host label")
+        precondition(builds == 3)
+        print("shell index: 31 initial reads across 1,801 rows, one rebuild; archive update and host label are reflected")
+    }
+
 }

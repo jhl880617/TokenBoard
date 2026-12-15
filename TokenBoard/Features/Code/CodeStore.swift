@@ -94,7 +94,7 @@ final class CodeStore {
     /// 列表行里的 +N −M：按 cwd（worktree）缓存，多个会话共用同一个工作区。
     private(set) var workingTreeStats: [String: CodeTreeStats] = [:]
     @ObservationIgnored private var workingTreeStatsTask: Task<Void, Never>?
-    @ObservationIgnored private var workingTreeStatsRefreshAt: [String: Date] = [:]
+    @ObservationIgnored private var workingTreeRefresh = T3WorkingTreeRefreshPlan()
 
     var latestSeq: Int = 0
     var hasMoreHistory = false
@@ -284,6 +284,9 @@ final class CodeStore {
         isDebugEmptyDemo = false
         #endif
         cancelPreload()
+        workingTreeStatsTask?.cancel()
+        workingTreeStatsTask = nil
+        workingTreeRefresh = T3WorkingTreeRefreshPlan()
         let next = CodeDiskCache(host: Self.currentHost)
         if next.scope != diskCache.scope {
             shellSyncTask?.cancel()
@@ -304,9 +307,7 @@ final class CodeStore {
             scheduledTaskError = nil
             hostStatus = nil
             attachmentCache.removeAll()
-            workingTreeStatsTask?.cancel()
             workingTreeStats = [:]
-            workingTreeStatsRefreshAt = [:]
             availableCommands = []
             gitSummary = nil
             lastSuccessfulRefreshAt = nil
@@ -587,41 +588,37 @@ final class CodeStore {
               version == configurationVersion else { return }
         if let catalog = snapshot.catalog { applyCatalog(catalog) }
         let previousCount = sessions.count
-        let nextSessions = snapshot.list.sessions.sorted {
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            return $0.id < $1.id
-        }
-        let nextSubagents = snapshot.list.subagentsByParent ?? [:]
+        let presentation = snapshot.presentation
+        let nextSessions = presentation.list.sessions
+        let nextSubagents = presentation.list.subagentsByParent ?? [:]
         let sessionsChanged = sessions != nextSessions
-        let projectsChanged = snapshot.list.projects.map { $0 != projects } ?? false
+        let projectsChanged = presentation.list.projects.map { $0 != projects } ?? false
 
-        if hostStatus != snapshot.status { hostStatus = snapshot.status }
+        if hostStatus != presentation.status { hostStatus = presentation.status }
         if activeRouteLabel != snapshot.route { activeRouteLabel = snapshot.route }
         if sessionsChanged { sessions = nextSessions }
         if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
         if autoResumeLimitedThreads != snapshot.autoResumeLimitedThreads {
             autoResumeLimitedThreads = snapshot.autoResumeLimitedThreads
         }
-        if let nextProjects = snapshot.list.projects, nextProjects != projects {
+        if let nextProjects = presentation.list.projects, nextProjects != projects {
             projects = nextProjects
         }
-        if let currentID = activeSession?.id,
-           let latest = nextSessions.first(where: { $0.id == currentID })
-               ?? nextSubagents.values.lazy.flatMap({ $0 }).first(where: { $0.id == currentID }) {
-            activeSession?.subagentCount = latest.subagentCount
-            activeSession?.runningSubagentCount = latest.runningSubagentCount
-            activeSession?.listStatus = latest.listStatus
-            activeSession?.lastErrorClass = latest.lastErrorClass
-            activeSession?.usageLimitResetAt = latest.usageLimitResetAt
-            activeSession?.limitRecovery = latest.limitRecovery
-            activeSession?.snoozedUntil = latest.snoozedUntil
-            activeSession?.latestRunId = latest.latestRunId
+        if var active = activeSession, let latest = presentation.byID[active.id] {
+            active.subagentCount = latest.subagentCount
+            active.runningSubagentCount = latest.runningSubagentCount
+            active.listStatus = latest.listStatus
+            active.lastErrorClass = latest.lastErrorClass
+            active.usageLimitResetAt = latest.usageLimitResetAt
+            active.limitRecovery = latest.limitRecovery
+            active.snoozedUntil = latest.snoozedUntil
+            active.latestRunId = latest.latestRunId
+            if active != activeSession { activeSession = active }
         }
         if statusError != nil { statusError = nil }
 
-        let activeIDs = Set(nextSessions.map(\.id))
-        if archivedSessions.contains(where: { activeIDs.contains($0.id) }) {
-            archivedSessions.removeAll { activeIDs.contains($0.id) }
+        if archivedSessions.contains(where: { presentation.activeIDs.contains($0.id) }) {
+            archivedSessions.removeAll { presentation.activeIDs.contains($0.id) }
         }
         if nextSessions.count < previousCount {
             await loadArchivedSessions()
@@ -682,7 +679,7 @@ final class CodeStore {
             let receivedIDs = Set(list.sessions.map(\.id))
             restoreLegacyDrafts(knownIDs: receivedIDs)
             let retained = sessions.filter { unavailable.contains($0.engine) && !receivedIDs.contains($0.id) }
-            let next = (list.sessions + retained).sorted {
+            let next = retained.isEmpty ? list.sessions : (list.sessions + retained).sorted {
                 if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
                 return $0.id < $1.id
             }
@@ -690,6 +687,7 @@ final class CodeStore {
             let nextSubagents = list.subagentsByParent ?? [:]
             if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
             let autoResume = await T3CodeBackend.shared.currentAutoResumeLimitedThreads()
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
             if autoResumeLimitedThreads != autoResume { autoResumeLimitedThreads = autoResume }
             lastSuccessfulRefreshAt = Date()
             if let projects = list.projects, projects != self.projects { self.projects = projects }
@@ -1806,49 +1804,43 @@ final class CodeStore {
 
     // MARK: - 定时任务
 
-    /// 列表行的 +N −M：按会话列表顺序优先刷新最近可见工作区，6 秒内不重复请求。
+    /// Repeated shell updates reprioritize pending work without interrupting in-flight Git reads.
     func refreshWorkingTreeStats(for sessions: [CodeSessionSummary]) {
         guard T3Settings.isConfigured else { return }
-        let now = Date()
-        var orderedCwds: [String] = []
-        var seenCwds = Set<String>()
-        for session in sessions where !session.cwd.isEmpty {
-            if seenCwds.insert(session.cwd).inserted {
-                orderedCwds.append(session.cwd)
-            }
-        }
-        let stale = orderedCwds.filter { cwd in
-            guard let at = workingTreeStatsRefreshAt[cwd] else { return true }
-            return now.timeIntervalSince(at) > 6
-        }
-        guard !stale.isEmpty else { return }
-        workingTreeStatsTask?.cancel()
-        let batch = Array(stale.prefix(16))
+        workingTreeRefresh.offer(sessions.map(\.cwd))
+        startWorkingTreeRefreshIfNeeded()
+    }
+
+    private func startWorkingTreeRefreshIfNeeded() {
+        guard workingTreeStatsTask == nil, workingTreeRefresh.hasPending else { return }
+        let version = configurationVersion
+        let host = Self.currentHost
         workingTreeStatsTask = Task { [weak self] in
-            var fetched: [String: CodeTreeStats] = [:]
+            guard let self else { return }
+            defer {
+                if self.configurationVersion == version { self.workingTreeStatsTask = nil }
+            }
+            guard !Task.isCancelled, self.configurationVersion == version, Self.currentHost == host else { return }
             await withTaskGroup(of: (String, CodeTreeStats?).self) { group in
-                for cwd in batch {
-                    group.addTask {
-                        let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd)
-                        return (cwd, stats.map { CodeTreeStats(added: $0.added, removed: $0.removed) })
+                func enqueue(_ paths: [String]) {
+                    for cwd in paths {
+                        group.addTask {
+                            let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd, expectedHost: host)
+                            return (cwd, stats.map { CodeTreeStats(added: $0.added, removed: $0.removed) })
+                        }
                     }
                 }
-                for await (cwd, stats) in group {
-                    if let stats { fetched[cwd] = stats }
+                enqueue(self.workingTreeRefresh.takeAvailable())
+                while let (cwd, stats) = await group.next() {
+                    guard !Task.isCancelled, self.configurationVersion == version, Self.currentHost == host else {
+                        group.cancelAll()
+                        return
+                    }
+                    self.workingTreeRefresh.finish(cwd, successful: stats != nil)
+                    if let stats, self.workingTreeStats[cwd] != stats { self.workingTreeStats[cwd] = stats }
+                    enqueue(self.workingTreeRefresh.takeAvailable())
                 }
             }
-            guard let self, !Task.isCancelled, !fetched.isEmpty else { return }
-            let now = Date()
-            var next = self.workingTreeStats
-            var changed = false
-            for (cwd, stats) in fetched {
-                self.workingTreeStatsRefreshAt[cwd] = now
-                if next[cwd] != stats {
-                    next[cwd] = stats
-                    changed = true
-                }
-            }
-            if changed { self.workingTreeStats = next }
         }
     }
 
@@ -2634,22 +2626,20 @@ final class CodeStore {
                 }
             }
             if finishedTurn, let sid = activeSession?.id {
-                let cwd = activeSession?.cwd ?? ""
+                let host = Self.currentHost
+                let version = configurationVersion
+                let sessionGeneration = sessionLoadGeneration
+                if let cwd = activeSession?.cwd, !cwd.isEmpty {
+                    workingTreeRefresh.prioritize(cwd)
+                    startWorkingTreeRefreshIfNeeded()
+                }
                 Task { [weak self] in
-                    if let updatedDiff = try? await T3CodeBackend.shared.fetchDiff(sessionId: sid),
-                       self?.activeSession?.id == sid {
-                        self?.currentDiff = updatedDiff
-                        self?.activeSession?.gitAdded = updatedDiff.totalAdded
-                        self?.activeSession?.gitRemoved = updatedDiff.totalRemoved
-                    }
-                    if !cwd.isEmpty,
-                       let stats = try? await T3CodeBackend.shared.workingTreeStats(cwd: cwd),
-                       let self {
-                        let nextStats = CodeTreeStats(added: stats.added, removed: stats.removed)
-                        self.workingTreeStatsRefreshAt[cwd] = Date()
-                        if self.workingTreeStats[cwd] != nextStats {
-                            self.workingTreeStats[cwd] = nextStats
-                        }
+                    if let updatedDiff = try? await T3CodeBackend.shared.fetchDiff(sessionId: sid, expectedHost: host),
+                       let self, self.configurationVersion == version, Self.currentHost == host,
+                       self.sessionLoadGeneration == sessionGeneration, self.activeSession?.id == sid {
+                        self.currentDiff = updatedDiff
+                        self.activeSession?.gitAdded = updatedDiff.totalAdded
+                        self.activeSession?.gitRemoved = updatedDiff.totalRemoved
                     }
                 }
             }

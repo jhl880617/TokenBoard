@@ -103,6 +103,7 @@ struct T3TransportChecks {
         try await retryAfterLostAck()
         try await cancellationAndOversize()
         textDeltaAndHistory()
+        workingTreeRefresh()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -374,6 +375,51 @@ struct T3TransportChecks {
         precondition(T3ScheduledTaskEdit.schedule(once) == once)
         let webhook = try json(#"{"type":"webhook"}"#)
         precondition(T3ScheduledTaskEdit.schedule(webhook) == nil)
+    }
+
+    private static func workingTreeRefresh() {
+        var plan = T3WorkingTreeRefreshPlan()
+        let now = ContinuousClock.now
+        let paths = (0..<16).map { "/fixture/tree-\($0)" }
+        plan.offer(paths + paths, now: now)
+        var active = plan.takeAvailable()
+        precondition(active == Array(paths.prefix(4)))
+        // Burst reflects shell notifications arriving while the server is still computing.
+        for _ in 0..<32 {
+            plan.offer(paths, now: now)
+            precondition(plan.takeAvailable().isEmpty)
+        }
+        var started = active
+        while let path = active.first {
+            active.removeFirst()
+            plan.finish(path, successful: true, now: now)
+            let next = plan.takeAvailable()
+            started += next
+            active += next
+            precondition(active.count <= 4)
+        }
+        precondition(started == paths && !plan.hasPending)
+        plan.offer(paths, now: now + .seconds(5))
+        precondition(!plan.hasPending)
+        plan.offer(paths, now: now + .seconds(6))
+        let current = plan.takeAvailable()
+        precondition(current == Array(paths.prefix(4)))
+        plan.prioritize(current[0])
+        plan.prioritize(current[0])
+        precondition(plan.takeAvailable().isEmpty)
+        plan.finish(current[0], successful: true, now: now + .seconds(6))
+        precondition(plan.takeAvailable() == [current[0]], "settled turn abandons neither a refresh nor reserved slots")
+
+        var failed = T3WorkingTreeRefreshPlan()
+        failed.offer([paths[0]], now: now)
+        precondition(failed.takeAvailable() == [paths[0]])
+        failed.finish(paths[0], successful: false, now: now)
+        failed.offer([paths[0]], now: now + .seconds(1))
+        precondition(!failed.hasPending)
+        failed.offer([paths[0]], now: now + .seconds(2))
+        precondition(failed.takeAvailable() == [paths[0]])
+        let oldAttempts = (32 + 1) * paths.count
+        print("working-tree burst: \(oldAttempts) legacy scheduled reads vs \(started.count) bounded reads; peak \(current.count)")
     }
 
     private static func cancellationAndOversize() async throws {

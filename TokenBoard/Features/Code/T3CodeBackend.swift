@@ -164,13 +164,23 @@ actor T3CodeBackend {
     private var shellTask: Task<Void, Never>?
     private var configTask: Task<Void, Never>?
     private var connecting: Task<Void, Error>?
-    private var rows: [String: CodeJSONValue] = [:]
-    private var archivedRows: [String: CodeJSONValue] = [:]
-    private var projectsById: [String: CodeJSONValue] = [:]
+    private var shellPresentationCache = T3ShellPresentationCache()
+    private var rows: [String: CodeJSONValue] = [:] {
+        didSet { shellPresentationCache.invalidate() }
+    }
+    private var archivedRows: [String: CodeJSONValue] = [:] {
+        didSet { shellPresentationCache.invalidate() }
+    }
+    private var projectsById: [String: CodeJSONValue] = [:] {
+        didSet { shellPresentationCache.invalidate() }
+    }
     private var hasShellSnapshot = false
     private var configDeadline = ContinuousClock.now
     private var config: CodeJSONValue? {
-        didSet { cachedCatalog = nil }
+        didSet {
+            cachedCatalog = nil
+            shellPresentationCache.invalidate()
+        }
     }
     private var cachedCatalog: CodeModelCatalog?
     private var catalog: CodeModelCatalog? {
@@ -321,44 +331,27 @@ actor T3CodeBackend {
         }
     }
 
-    /// 直接读取当前内存中的最新宿主状态、会话、项目与收藏模型快照（无需额外网络往返）。
+    /// Reads the same indexed snapshot used by manual refresh, bound to the current pairing.
     func currentCachedShellSnapshot() -> (
-        status: CodeHostStatus,
+        presentation: T3ShellPresentation,
         route: String,
-        list: CodeSessionsListResponse,
         catalog: CodeModelCatalog?,
         autoResumeLimitedThreads: Bool
     )? {
-        guard client != nil, hasShellSnapshot else { return nil }
-        let shell = shellValue()
-        let threads = Array(rows.values) + Array(archivedRows.values)
-        let status = T3Mapping.hostStatus(
-            config: config,
-            label: T3Settings.label.isEmpty ? nil : T3Settings.label,
-            threads: threads,
-            ok: true
-        )
-        let sessions = T3Mapping.sessions(shell: shell, config: config)
-            .sorted { lhs, rhs in
-                let left = lhs.pinnedAt != nil
-                let right = rhs.pinnedAt != nil
-                if left != right { return left }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-        let projects = T3Mapping.projects(shell: shell, sessions: sessions)
-        let subagents = T3Mapping.subagentsByParent(shell: shell, config: config)
+        guard client != nil, activeHostKey == pairedHostKey, hasShellSnapshot else { return nil }
         return (
-            status,
+            indexedShell(),
             routeLabel,
-            CodeSessionsListResponse(
-                sessions: sessions,
-                unavailableEngines: nil,
-                projects: projects,
-                subagentsByParent: subagents
-            ),
             catalog,
             T3Mapping.autoResumeLimitedThreads(config: config)
         )
+    }
+
+    private func indexedShell() -> T3ShellPresentation {
+        let label = T3Settings.label
+        return shellPresentationCache.read(label: label) {
+            T3Mapping.shellPresentation(shell: shellValue(), config: config, label: label)
+        }
     }
 
     // MARK: - 连接相位
@@ -931,12 +924,16 @@ actor T3CodeBackend {
         }
     }
 
-    private func call(_ method: String, payload: CodeJSONValue = .object([:])) async throws -> CodeJSONValue {
+    private func call(
+        _ method: String,
+        payload: CodeJSONValue = .object([:]),
+        timeoutSeconds: TimeInterval = 25
+    ) async throws -> CodeJSONValue {
         guard let client, activeHostKey == pairedHostKey else { throw T3CodeError.disconnected }
         callsInFlight += 1
         defer { callsInFlight -= 1 }
         do {
-            let response = try await client.call(method, payload: payload)
+            let response = try await client.call(method, payload: payload, timeoutSeconds: timeoutSeconds)
             guard client === self.client, activeHostKey == pairedHostKey else { throw T3CodeError.disconnected }
             return response
         }
@@ -1019,26 +1016,30 @@ actor T3CodeBackend {
             notifyShellObservers()
         case "thread.updated":
             guard let row = value.field("thread"), let id = row.t3String("id") else { return }
-            if value.t3String("location") == "archive" {
-                rows.removeValue(forKey: id)
+            let archived = value.t3String("location") == "archive"
+            if archived {
+                guard rows[id] != nil || archivedRows[id] != row else { return }
+                if rows[id] != nil { rows.removeValue(forKey: id) }
                 archivedRows[id] = row
             } else {
-                archivedRows.removeValue(forKey: id)
+                guard archivedRows[id] != nil || rows[id] != row else { return }
+                if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
                 rows[id] = row
             }
             emitRowUpdate(row)
             notifyShellObservers()
         case "thread.removed":
-            guard let id = value.t3String("threadId") else { return }
-            rows.removeValue(forKey: id)
-            archivedRows.removeValue(forKey: id)
+            guard let id = value.t3String("threadId"), rows[id] != nil || archivedRows[id] != nil else { return }
+            if rows[id] != nil { rows.removeValue(forKey: id) }
+            if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
             notifyShellObservers()
         case "project.updated":
-            guard let project = value.field("project"), let id = project.t3String("id") else { return }
+            guard let project = value.field("project"), let id = project.t3String("id"),
+                  projectsById[id] != project else { return }
             projectsById[id] = project
             notifyShellObservers()
         case "project.removed":
-            guard let id = value.t3String("projectId") else { return }
+            guard let id = value.t3String("projectId"), projectsById[id] != nil else { return }
             projectsById.removeValue(forKey: id)
             notifyShellObservers()
         case "snapshot-required":
@@ -1893,32 +1894,19 @@ actor T3CodeBackend {
 
     func fetchStatus() async throws -> (CodeHostStatus, String) {
         try await ensureConnected()
-        let threads = Array(rows.values) + Array(archivedRows.values)
-        let status = T3Mapping.hostStatus(
-            config: config,
-            label: T3Settings.label.isEmpty ? nil : T3Settings.label,
-            threads: threads,
-            ok: true
-        )
-        return (status, routeLabel)
+        return (indexedShell().status, routeLabel)
     }
 
     func listSessions(engine: String, force: Bool) async throws -> CodeSessionsListResponse {
         try await ensureConnected()
-        let shell = shellValue()
-        let sessions = T3Mapping.sessions(shell: shell, config: config)
-            .filter { engine == "all" || $0.engine == engine }
-            .sorted { lhs, rhs in
-                let left = lhs.pinnedAt != nil
-                let right = rhs.pinnedAt != nil
-                if left != right { return left }
-                return lhs.updatedAt > rhs.updatedAt
-            }
+        let indexed = indexedShell().list
+        guard engine != "all" else { return indexed }
+        let sessions = indexed.sessions.filter { $0.engine == engine }
         return CodeSessionsListResponse(
             sessions: sessions,
             unavailableEngines: nil,
-            projects: T3Mapping.projects(shell: shell, sessions: sessions),
-            subagentsByParent: T3Mapping.subagentsByParent(shell: shell, config: config)
+            projects: T3Mapping.projects(shell: shellValue(), sessions: sessions),
+            subagentsByParent: indexed.subagentsByParent
         )
     }
 
@@ -2510,15 +2498,28 @@ actor T3CodeBackend {
     }
 
     /// 工作区改动量：列表行里的 +N −M 用它，按 cwd 取一次就够（多个会话共用同一 worktree）。
-    func workingTreeStats(cwd: String) async throws -> (added: Int, removed: Int)? {
+    func workingTreeStats(cwd: String, expectedHost: String) async throws -> (added: Int, removed: Int)? {
+        try Task.checkCancellation()
+        guard expectedHost == pairedHostKey else { throw T3CodeError.disconnected }
         try await ensureConnected()
-        let result = try await call("vcs.refreshStatus", payload: .object(["cwd": .string(cwd)]))
+        try Task.checkCancellation()
+        guard expectedHost == pairedHostKey, activeHostKey == expectedHost else { throw T3CodeError.disconnected }
+        let result = try await call(
+            "vcs.refreshStatus",
+            payload: .object(["cwd": .string(cwd), "localOnly": .bool(true)]),
+            timeoutSeconds: 8
+        )
         guard let tree = result.field("workingTree") else { return nil }
         return (tree.t3Int("insertions") ?? 0, tree.t3Int("deletions") ?? 0)
     }
 
-    func fetchDiff(sessionId: String, path: String? = nil) async throws -> CodeDiffResponse {
+    func fetchDiff(sessionId: String, path: String? = nil, expectedHost: String? = nil) async throws -> CodeDiffResponse {
+        let host = expectedHost ?? pairedHostKey
+        try Task.checkCancellation()
+        guard host == pairedHostKey else { throw T3CodeError.disconnected }
         try await ensureConnected()
+        try Task.checkCancellation()
+        guard host == pairedHostKey, activeHostKey == host else { throw T3CodeError.disconnected }
         let row = threadRow(sessionId)
         let branch = row?.t3String("branch")
         let projectId = row?.t3String("projectId") ?? ""
