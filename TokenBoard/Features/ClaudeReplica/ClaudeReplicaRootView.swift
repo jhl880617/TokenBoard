@@ -179,13 +179,21 @@ struct ClaudeReplicaRootView: View {
     private var rootWithAlerts: some View {
         @Bindable var store = store
         return rootWithSheets
-        .alert("重命名", item: $store.sessionToRename) { session in
+        .alert(
+            "重命名",
+            isPresented: alertPresentation(for: $store.sessionToRename),
+            presenting: store.sessionToRename
+        ) { session in
             TextField("会话名称", text: $store.renameDraft)
             Button("取消", role: .cancel) {}
             Button("保存") { store.renameSession(session) }
                 .disabled(store.renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .alert("删除会话？", item: $store.sessionToDelete) { session in
+        .alert(
+            "删除会话？",
+            isPresented: alertPresentation(for: $store.sessionToDelete),
+            presenting: store.sessionToDelete
+        ) { session in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { store.deleteSession(session) }
         } message: { session in
@@ -199,7 +207,11 @@ struct ClaudeReplicaRootView: View {
         } message: {
             Text(store.sessionActionError ?? "")
         }
-        .alert("删除项目？", item: $store.projectToDelete) { project in
+        .alert(
+            "删除项目？",
+            isPresented: alertPresentation(for: $store.projectToDelete),
+            presenting: store.projectToDelete
+        ) { project in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
                 store.deleteProject(project.id)
@@ -212,6 +224,16 @@ struct ClaudeReplicaRootView: View {
         } message: { _ in
             Text("项目中的会话将返回最近列表。")
         }
+    }
+
+    // Preserve item-backed dismissal while using SwiftUI's data-presenting alert.
+    private func alertPresentation<Item>(for item: Binding<Item?>) -> Binding<Bool> {
+        Binding(
+            get: { item.wrappedValue != nil },
+            set: { presented in
+                if !presented { item.wrappedValue = nil }
+            }
+        )
     }
 
     var body: some View {
