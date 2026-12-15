@@ -271,8 +271,8 @@ struct CodeSessionComposerHost: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
-                Image(systemName: isScheduled ? "clock.badge.checkmark.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                (isScheduled ? ClaudeGlyph.history : ClaudeGlyph.warning)
+                    .sized(14)
                     .foregroundStyle(accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isScheduled ? "已开启限额重置后自动继续" : "当前会话已达限额")

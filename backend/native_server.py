@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 import base64
 import binascii
+import gzip
 import hmac
 import json
 import math
@@ -959,7 +960,7 @@ class SnapshotSource:
             self._publish_partial(result)
 
 
-_FS_MAX_READ = 24 * 1024 * 1024
+_FS_MAX_READ = 48 * 1024 * 1024
 _FS_MAX_TEXT = 2 * 1024 * 1024
 _FS_MAX_ENTRIES = 500
 _FS_BLOCKED = (".ssh", ".aws", ".gnupg", ".netrc", ".config/tokenboard", "Library/Keychains", "Library/Cookies")
@@ -1030,30 +1031,96 @@ def fs_read_payload(raw_path):
     if path.is_dir():
         return fs_list_payload(str(path))
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        size = st.st_size
     except OSError as exc:
         return None, "无法读取文件：" + str(exc)
     if size > _FS_MAX_READ:
-        return None, "文件太大（%.1f MB），上限 24 MB" % (size / 1048576.0)
+        return None, "文件太大（%.1f MB），上限 48 MB" % (size / 1048576.0)
     try:
         data = path.read_bytes()
     except OSError as exc:
         return None, "无法读取文件：" + str(exc)
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    payload = {"path": str(path), "name": path.name, "size": size, "mime": mime}
-    if mime.startswith("image/") or mime == "application/pdf":
+    suffix = path.suffix.lower()
+    etag = 'W/"%d-%d"' % (size, st.st_mtime_ns)
+    payload = {"path": str(path), "name": path.name, "size": size, "mime": mime, "etag": etag}
+    if mime == "image/svg+xml" or suffix == ".svg":
+        payload["kind"] = "svg"
+        payload["mime"] = "image/svg+xml"
+        payload["text"] = data[:_FS_MAX_TEXT].decode("utf-8", "replace")
+        return payload, None
+    if mime == "application/pdf" or suffix == ".pdf":
+        payload["kind"] = "pdf"
+        payload["mime"] = "application/pdf"
+        payload["base64"] = base64.b64encode(data).decode("ascii")
+        return payload, None
+    if mime.startswith("image/"):
         payload["kind"] = "image"
         payload["base64"] = base64.b64encode(data).decode("ascii")
         return payload, None
-    if mime.startswith("text/") or mime in ("application/json", "application/xml") or path.suffix.lower() in (
-        ".swift", ".py", ".md", ".txt", ".log", ".json", ".yml", ".yaml", ".toml", ".sh", ".ts", ".js",
-        ".tsx", ".jsx", ".html", ".css", ".sql", ".plist", ".entitlements", ".csv", ".ini", ".conf",
+    if mime.startswith("text/") or mime in ("application/json", "application/xml") or suffix in (
+        ".swift", ".py", ".md", ".markdown", ".mdx", ".txt", ".log", ".json", ".yml", ".yaml", ".toml", ".sh",
+        ".ts", ".js", ".tsx", ".jsx", ".html", ".css", ".sql", ".plist", ".entitlements", ".csv", ".ini", ".conf",
+        ".xml",
     ):
         payload["kind"] = "text"
         payload["text"] = data[:_FS_MAX_TEXT].decode("utf-8", "replace")
         return payload, None
     payload["kind"] = "binary"
     return payload, None
+
+
+def fs_file_etag(raw_path):
+    path, error = _fs_resolve(raw_path)
+    if path is None or not path.exists() or path.is_dir():
+        return None
+    try:
+        st = path.stat()
+        return 'W/"%d-%d"' % (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def fs_raw_file(raw_path):
+    path, error = _fs_resolve(raw_path)
+    if path is None:
+        return None, error
+    if not path.exists():
+        return None, "路径不存在：" + str(path)
+    if path.is_dir():
+        return {"isDir": True, "path": str(path)}, None
+    try:
+        st = path.stat()
+        size = st.st_size
+    except OSError as exc:
+        return None, "无法读取文件：" + str(exc)
+    if size > _FS_MAX_READ:
+        return None, "文件太大（%.1f MB），上限 48 MB" % (size / 1048576.0)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, "无法读取文件：" + str(exc)
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    suffix = path.suffix.lower()
+    if suffix == ".svg":
+        mime = "image/svg+xml"
+    elif suffix == ".pdf":
+        mime = "application/pdf"
+    elif suffix in (".md", ".markdown", ".mdx"):
+        mime = "text/markdown; charset=utf-8"
+    elif mime.startswith("text/") and "charset=" not in mime:
+        mime = mime + "; charset=utf-8"
+    etag = 'W/"%d-%d"' % (size, st.st_mtime_ns)
+    return {
+        "isDir": False,
+        "path": str(path),
+        "name": path.name,
+        "size": size,
+        "mime": mime,
+        "etag": etag,
+        "data": data,
+    }, None
 
 
 def make_handler(source, secret, chat_store=None):
@@ -1107,9 +1174,9 @@ def make_handler(source, secret, chat_store=None):
             sid, sub = Handler._chat_session_route(path)
             return sid if sub is None else None
 
-        def _send_json(self, status, payload):
+        def _send_json(self, status, payload, extra_headers=None):
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            self._send(status, body)
+            self._send(status, body, extra_headers=extra_headers)
 
         def _content_length(self):
             try:
@@ -1161,6 +1228,7 @@ def make_handler(source, secret, chat_store=None):
                 "/api/v1/chat/sessions",
                 "/api/v1/fs/list",
                 "/api/v1/fs/read",
+                "/api/v1/fs/raw",
             ) and session_id is None and not is_chat_events:
                 return self._send(404, b"{}")
             if not self._authorized():
@@ -1176,10 +1244,42 @@ def make_handler(source, secret, chat_store=None):
             if path in ("/api/v1/fs/list", "/api/v1/fs/read"):
                 qs = parse_qs(parts.query)
                 target = (qs.get("path") or [""])[0]
+                if path.endswith("/read"):
+                    etag = fs_file_etag(target)
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if etag and inm and inm == etag:
+                        return self._send(304, b"", extra_headers={"ETag": etag})
                 payload, error = fs_list_payload(target) if path.endswith("/list") else fs_read_payload(target)
                 if payload is None:
                     return self._send_json(404, {"error": error or "路径不可用"})
-                return self._send_json(200, payload)
+                extra = {"ETag": payload["etag"]} if isinstance(payload, dict) and payload.get("etag") else None
+                return self._send_json(200, payload, extra_headers=extra)
+            if path == "/api/v1/fs/raw":
+                qs = parse_qs(parts.query)
+                target = (qs.get("path") or [""])[0]
+                etag = fs_file_etag(target)
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if etag and inm and inm == etag:
+                    return self._send(304, b"", extra_headers={"ETag": etag})
+                info, error = fs_raw_file(target)
+                if info is None:
+                    return self._send_json(404, {"error": error or "路径不可用"})
+                if info.get("isDir"):
+                    listing, lerr = fs_list_payload(info["path"])
+                    if listing is None:
+                        return self._send_json(404, {"error": lerr or "无法读取目录"})
+                    return self._send_json(200, listing, extra_headers={"X-TB-File-Kind": "dir"})
+                return self._send(
+                    200,
+                    info["data"],
+                    content_type=info["mime"],
+                    extra_headers={
+                        "ETag": info["etag"],
+                        "X-TB-File-Path": base64.b64encode(info["path"].encode("utf-8")).decode("ascii"),
+                        "X-TB-File-Name": base64.b64encode(info["name"].encode("utf-8")).decode("ascii"),
+                        "X-TB-File-Size": str(info["size"]),
+                    },
+                )
             if path == "/api/v1/t3/pairing":
                 return self._send_json(200, t3_pairing.pairing_payload())
             if path == "/api/v1/chat/health":
@@ -1647,12 +1747,38 @@ def make_handler(source, secret, chat_store=None):
             finally:
                 run.unsubscribe(sub_id)
 
-        def _send(self, status, body):
+        def _send(self, status, body, content_type="application/json; charset=utf-8", extra_headers=None):
+            if status == 304:
+                self.send_response(304)
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.send_header("Cache-Control", "no-store, private")
+                self.end_headers()
+                return
+            compressed = False
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            ct_lower = content_type.lower()
+            compressible = (
+                "json" in ct_lower
+                or ct_lower.startswith("text/")
+                or "svg" in ct_lower
+                or "xml" in ct_lower
+                or "javascript" in ct_lower
+            )
+            if "gzip" in accept_enc and compressible and len(body) > 1024:
+                body = gzip.compress(body, compresslevel=5)
+                compressed = True
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, private")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             try:
                 self.wfile.write(body)

@@ -49,12 +49,14 @@ struct CodeSessionTranscriptContent: View {
     @Binding var expandedAutomationIDs: Set<String>
     @Binding var copiedItemID: String?
     @Binding var activityID: String?
-    @Binding var previewImage: UIImage?
+    @Binding var previewImage: IdentifiablePreviewImage?
     @Binding var previewFileURL: URL?
     @Binding var selectingText: IdentifiableCodeText?
     @Binding var sharingText: IdentifiableCodeText?
     @Binding var showsScheduledTasks: Bool
     let visibleGroupLimit: Int
+    var activeSearchGroupID: String? = nil
+    var matchedSearchGroupIDs: Set<String> = []
     let onLoadOlderHistory: (_ anchorGroupID: String?, _ hasHiddenLocalGroups: Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -207,9 +209,9 @@ struct CodeSessionTranscriptContent: View {
     private func userAttachments(_ item: CodeTimelineItem) -> some View {
         if let attachments = item.attachments {
             ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
-                if attachment.kind == "image", attachment.id != nil {
+                if (attachment.kind == "image" || attachment.mimeType.hasPrefix("image/")), attachment.id != nil {
                     CodeAttachmentThumbnail(store: store, attachment: attachment) { image in
-                        previewImage = image
+                        previewImage = IdentifiablePreviewImage(image: image, title: attachment.name)
                     }
                 } else {
                     Button {
@@ -270,6 +272,23 @@ struct CodeSessionTranscriptContent: View {
                     timelineRow(item)
                 }
             }
+            .padding(.horizontal, matchedSearchGroupIDs.contains(group.id) ? 6 : 0)
+            .padding(.vertical, matchedSearchGroupIDs.contains(group.id) ? 6 : 0)
+            .background {
+                if activeSearchGroupID == group.id {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(BoardTheme.accent.opacity(0.08))
+                }
+            }
+            .overlay {
+                if activeSearchGroupID == group.id {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(BoardTheme.accent.opacity(0.55), lineWidth: 1.2)
+                } else if matchedSearchGroupIDs.contains(group.id) {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(BoardTheme.accent.opacity(0.24), lineWidth: 0.75)
+                }
+            }
             .id(group.id)
         }
         if isRunning, groups.last?.isResponse != true {
@@ -299,9 +318,29 @@ struct CodeSessionTranscriptContent: View {
                             Spacer(minLength: 42)
                             ClaudeUserBubble(
                                 text: item.text,
-                                fontSize: 16,
-                                textSelectionEnabled: true
+                                fontSize: 16
                             )
+                            .contentShape(.contextMenuPreview, ClaudeUserBubble.shape)
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = item.text
+                                    ClaudeHaptics.impact()
+                                } label: {
+                                    Label("复制", image: "ClaudeIconCopy")
+                                }
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    sharingText = IdentifiableCodeText(text: item.text)
+                                } label: {
+                                    Label("发送到", image: "ClaudeIconMessageForward")
+                                }
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    selectingText = IdentifiableCodeText(text: item.text)
+                                } label: {
+                                    Label("选择文本", image: "ClaudeIconMessageSelection")
+                                }
+                            }
                         }
                     }
                 }

@@ -1,14 +1,36 @@
+import ImageIO
+import PDFKit
+import QuickLook
 import SwiftUI
+import UIKit
+import WebKit
 
-/// 对话里点开 Mac 上的文件路径时弹出：目录可继续点进去，图片直接看，文本直接读。
+struct IdentifiableMacFilePath: Identifiable, Hashable {
+    let path: String
+    var id: String { path }
+}
+
+/// 对话里点开 Mac 上的文件路径时弹出：
+/// - 目录可继续点进去
+/// - PNG/JPG/WebP/HEIC 支持缩放预览 + 官方 QuickLook（原生下拉手势、标记、保存/分享）
+/// - SVG 用 WKWebView 矢量渲染（支持棋盘格底纹、双指缩放、源码切换）
+/// - PDF 用 PDFKit 原生渲染 + QuickLook
+/// - Markdown 默认渲染富文本（可切换源码，文中相对路径链接可直接点击跳转）
 struct MacFilePreviewSheet: View {
     let path: String
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentPath: String
+    @State private var history: [String] = []
     @State private var listing: MacFileListing?
     @State private var content: MacFileContent?
     @State private var image: UIImage?
+    @State private var svgSource: String?
+    @State private var pdfData: Data?
+    @State private var rawBinaryData: Data?
+    @State private var showsRawSource = false
+    @State private var findTrigger = 0
+    @State private var quickLookURL: URL?
     @State private var errorText: String?
     @State private var isLoading = false
 
@@ -22,6 +44,34 @@ struct MacFilePreviewSheet: View {
         return name.isEmpty ? "文件" : name
     }
 
+    private var fileExtension: String {
+        (currentPath as NSString).pathExtension.lowercased()
+    }
+
+    private var parentDirectory: String {
+        (currentPath as NSString).deletingLastPathComponent
+    }
+
+    private var isMarkdownFile: Bool {
+        ["md", "markdown", "mdx"].contains(fileExtension)
+    }
+
+    private var canToggleSource: Bool {
+        (isMarkdownFile && content?.text != nil) || svgSource != nil
+    }
+
+    private var canQuickLook: Bool {
+        rawBinaryData != nil || svgSource != nil || content?.text != nil
+    }
+
+    private var isShowingFindableText: Bool {
+        if listing != nil || errorText != nil || isLoading { return false }
+        if svgSource != nil { return showsRawSource }
+        if pdfData != nil || image != nil { return false }
+        if content?.text != nil { return !isMarkdownFile || showsRawSource }
+        return false
+    }
+
     var body: some View {
         ZStack {
             ClaudePalette.canvas.ignoresSafeArea()
@@ -30,11 +80,57 @@ struct MacFilePreviewSheet: View {
         }
         .appTitledHeader(
             title,
-            onLeading: { dismiss() },
-            leadingLabel: "关闭",
-            leadingGlyph: .close
+            onLeading: {
+                if let previous = history.popLast() {
+                    currentPath = previous
+                } else {
+                    dismiss()
+                }
+            },
+            leadingLabel: history.isEmpty ? "关闭" : "返回",
+            leadingGlyph: history.isEmpty ? .close : .back,
+            trailing: {
+                headerTrailingControls
+            }
         )
+        .background {
+            Color.clear
+                .quickLookPreview($quickLookURL)
+        }
         .task(id: currentPath) { await load() }
+    }
+
+    @ViewBuilder
+    private var headerTrailingControls: some View {
+        HStack(spacing: 8) {
+            if isShowingFindableText {
+                AppHeaderCircleButton(glyph: .search, label: "页内查找") {
+                    findTrigger += 1
+                }
+            }
+            if canToggleSource {
+                Button {
+                    ClaudeHaptics.selection()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showsRawSource.toggle()
+                    }
+                } label: {
+                    Text(showsRawSource ? "渲染" : "源码")
+                        .font(BoardFont.sans(13, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(ClaudePalette.warmSand, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if canQuickLook {
+                AppHeaderCircleButton(glyph: .share, label: "系统预览与分享") {
+                    openInQuickLook()
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -42,34 +138,61 @@ struct MacFilePreviewSheet: View {
         if isLoading {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let errorText {
-            VStack(spacing: 12) {
-                ClaudeGlyph.warning.sized(26)
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+            ContentUnavailableView {
+                Label {
+                    Text("无法打开文件")
+                        .font(BoardFont.sans(16, weight: .semibold))
+                } icon: {
+                    ClaudeGlyph.warning.sized(28)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
+            } description: {
                 Text(errorText)
                     .font(BoardFont.sans(14))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .multilineTextAlignment(.center)
+            } actions: {
                 Button("重试") { Task { await load() } }
-                    .font(BoardFont.sans(14, weight: .medium))
+                    .buttonStyle(.borderedProminent)
+                    .tint(BoardTheme.accent)
             }
-            .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let listing {
             directoryList(listing)
+        } else if let svgSource {
+            if showsRawSource {
+                textView(svgSource)
+            } else {
+                SVGWebPreviewView(svg: svgSource)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+        } else if let pdfData {
+            PDFKitPreviewView(data: pdfData)
+                .ignoresSafeArea(edges: .bottom)
         } else if let image {
             imageView(image)
         } else if let content, let text = content.text {
-            textView(text)
+            if isMarkdownFile && !showsRawSource {
+                markdownView(text)
+            } else {
+                textView(text)
+            }
         } else if let content {
-            VStack(spacing: 8) {
-                ClaudeGlyph.file.sized(25).foregroundStyle(ClaudePalette.secondaryInk)
-                Text("这个文件无法在手机上预览")
-                    .font(BoardFont.sans(14))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+            ContentUnavailableView {
+                Label {
+                    Text("暂不支持直接预览")
+                        .font(BoardFont.sans(16, weight: .semibold))
+                } icon: {
+                    ClaudeGlyph.file.sized(28)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
+            } description: {
                 if let size = content.size {
                     Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .font(BoardFont.sans(13))
+                }
+            } actions: {
+                if canQuickLook {
+                    Button("用系统预览打开") { openInQuickLook() }
+                        .buttonStyle(.bordered)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -78,12 +201,18 @@ struct MacFilePreviewSheet: View {
         }
     }
 
+    private func navigate(to nextPath: String) {
+        guard nextPath != currentPath else { return }
+        history.append(currentPath)
+        currentPath = nextPath
+    }
+
     private func directoryList(_ listing: MacFileListing) -> some View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 if let parent = listing.parent {
                     row(name: "上一级", icon: .back, subtitle: parent) {
-                        currentPath = parent
+                        navigate(to: parent)
                     }
                     Divider().opacity(0.4)
                 }
@@ -93,7 +222,7 @@ struct MacFilePreviewSheet: View {
                         icon: entry.isDir ? .folder : .file,
                         subtitle: entry.isDir ? "文件夹" : ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file)
                     ) {
-                        currentPath = entry.path
+                        navigate(to: entry.path)
                     }
                     if entry.id != listing.entries.last?.id {
                         Divider().opacity(0.4).padding(.leading, 46)
@@ -101,6 +230,9 @@ struct MacFilePreviewSheet: View {
                 }
             }
             .padding(.vertical, 6)
+        }
+        .refreshable {
+            await load(forceRefresh: true)
         }
     }
 
@@ -131,50 +263,284 @@ struct MacFilePreviewSheet: View {
     }
 
     private func imageView(_ image: UIImage) -> some View {
-        // ScrollView 会给子视图无限宽度提议，必须用容器宽度显式定尺，否则 scaledToFit 会缩成 0。
-        GeometryReader { geometry in
-            ScrollView([.vertical, .horizontal]) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: geometry.size.width)
+        ZoomableImageCanvas(image: image)
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.image = image
+                    ClaudeHaptics.success()
+                } label: {
+                    Label("复制图片", image: "ClaudeIconCopy")
+                }
+                Button {
+                    openInQuickLook()
+                } label: {
+                    Label("系统预览与保存", image: "ClaudeIconShare")
+                }
             }
+    }
+
+    private func markdownView(_ text: String) -> some View {
+        ScrollView {
+            ClaudeMarkdownView(text: text, fileRoot: parentDirectory)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .environment(\.openURL, OpenURLAction { url in
+                    if let target = ClaudePathLinker.path(from: url, root: parentDirectory) {
+                        navigate(to: target)
+                        return .handled
+                    }
+                    return .systemAction
+                })
         }
     }
 
     private func textView(_ text: String) -> some View {
-        ScrollView {
-            Text(text)
-                .font(BoardFont.mono(12.5))
-                .foregroundStyle(ClaudePalette.ink)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
+        FindableSourceTextView(text: text, findTrigger: findTrigger)
+            .ignoresSafeArea(edges: .bottom)
+    }
+
+    private func openInQuickLook() {
+        let name = title
+        if let rawBinaryData {
+            quickLookURL = QuickLookPreviewCache.write(data: rawBinaryData, name: name, defaultExtension: fileExtension.isEmpty ? "bin" : fileExtension)
+        } else if let svgSource, let data = svgSource.data(using: .utf8) {
+            quickLookURL = QuickLookPreviewCache.write(data: data, name: name, defaultExtension: "svg")
+        } else if let text = content?.text, let data = text.data(using: .utf8) {
+            quickLookURL = QuickLookPreviewCache.write(data: data, name: name, defaultExtension: fileExtension.isEmpty ? "txt" : fileExtension)
         }
     }
 
-    private func load() async {
-        isLoading = true
+    private func load(forceRefresh: Bool = false) async {
         errorText = nil
-        listing = nil
-        content = nil
-        image = nil
+        if !forceRefresh {
+            listing = nil
+            content = nil
+            image = nil
+            svgSource = nil
+            pdfData = nil
+            rawBinaryData = nil
+            showsRawSource = false
+        }
+
+        // 先查内存缓存：命中直接 0ms 首帧显示，后台静默按 ETag 校验更新，避免反复转圈。
+        let targetPath = currentPath
+        var hadCache = false
+        if !forceRefresh, let cached = await MacFileClient.shared.cached(path: targetPath) {
+            hadCache = true
+            await apply(payload: cached)
+        } else if !forceRefresh {
+            isLoading = true
+        }
         defer { isLoading = false }
         do {
-            let payload = try await MacFileClient.shared.read(path: currentPath)
-            if let entries = payload.entries {
-                listing = MacFileListing(path: payload.path, parent: payload.parent, entries: entries)
-            } else if let data = payload.imageData, let decoded = UIImage(data: data) {
-                content = payload
-                image = decoded
-            } else if payload.kind == "image" {
-                content = payload
-                errorText = "图片解码失败"
-            } else {
-                content = payload
+            let payload = try await MacFileClient.shared.read(path: targetPath)
+            guard currentPath == targetPath else { return }
+            if hadCache, let oldEtag = content?.etag, let newEtag = payload.etag, oldEtag == newEtag {
+                return
             }
+            await apply(payload: payload)
         } catch {
-            errorText = error.localizedDescription
+            if !hadCache && !forceRefresh {
+                errorText = error.localizedDescription
+            }
+        }
+    }
+
+    private func apply(payload: MacFileContent) async {
+        let ext = ((payload.name ?? currentPath) as NSString).pathExtension.lowercased()
+        let mime = (payload.mime ?? "").lowercased()
+        if let entries = payload.entries {
+            listing = MacFileListing(path: payload.path, parent: payload.parent, entries: entries)
+        } else if ext == "svg" || mime.contains("svg") || payload.kind == "svg" {
+            content = payload
+            if let text = payload.text {
+                svgSource = text
+                rawBinaryData = payload.rawData ?? text.data(using: .utf8)
+            } else if let data = payload.rawData, let decoded = String(data: data, encoding: .utf8) {
+                svgSource = decoded
+                rawBinaryData = data
+            } else {
+                errorText = "SVG 读取失败"
+            }
+        } else if ext == "pdf" || mime == "application/pdf" || payload.kind == "pdf" {
+            content = payload
+            if let data = payload.rawData {
+                pdfData = data
+                rawBinaryData = data
+            } else {
+                errorText = "PDF 解码失败"
+            }
+        } else if let data = payload.rawData, let decoded = await Task.detached(priority: .userInitiated, operation: {
+            Self.decodeImage(from: data)
+        }).value {
+            content = payload
+            image = decoded
+            rawBinaryData = data
+        } else if payload.kind == "image" {
+            content = payload
+            errorText = "图片解码失败"
+        } else {
+            if ["md", "markdown", "mdx"].contains(ext), let text = payload.text {
+                let root = parentDirectory
+                await Task.detached(priority: .userInitiated) {
+                    ClaudeMarkdownView.prewarm(texts: [text], fileRoot: root)
+                }.value
+            }
+            content = payload
+        }
+    }
+
+    /// 优先直接解码；若为超大尺寸 PNG（例如 300 DPI 印刷大图）导致整图解码失败，自动按 4096px 上限生成高清缩略图。
+    private static func decodeImage(from data: Data) -> UIImage? {
+        if let direct = UIImage(data: data) {
+            return direct
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+/// SVG 矢量预览：使用 WKWebView 居中自适应渲染，带轻柔透明棋盘格底纹并支持双指缩放。
+private struct SVGWebPreviewView: UIViewRepresentable {
+    let svg: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var lastSVG: String?
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.suppressesIncrementalRendering = false
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.minimumZoomScale = 0.5
+        webView.scrollView.maximumZoomScale = 8.0
+        webView.scrollView.bouncesZoom = true
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.lastSVG != svg else { return }
+        context.coordinator.lastSVG = svg
+        let html = """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=8.0, user-scalable=yes">
+        <style>
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+          html, body {
+            width: 100%;
+            height: 100%;
+            background-color: transparent;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+          }
+          .stage {
+            max-width: 100%;
+            max-height: 100%;
+            padding: 16px;
+            border-radius: 14px;
+            background-color: #f6f6f4;
+            background-image:
+              linear-gradient(45deg, rgba(0,0,0,0.045) 25%, transparent 25%),
+              linear-gradient(-45deg, rgba(0,0,0,0.045) 25%, transparent 25%),
+              linear-gradient(45deg, transparent 75%, rgba(0,0,0,0.045) 75%),
+              linear-gradient(-45deg, transparent 75%, rgba(0,0,0,0.045) 75%);
+            background-size: 16px 16px;
+            background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.06);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+          }
+          .stage svg {
+            display: block;
+            max-width: 100%;
+            max-height: calc(100vh - 96px);
+            width: auto;
+            height: auto;
+          }
+        </style>
+        </head>
+        <body>
+          <div class="stage">\(svg)</div>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+}
+
+/// PDF 原生预览。
+private struct PDFKitPreviewView: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document == nil {
+            uiView.document = PDFDocument(data: data)
+        }
+    }
+}
+
+/// 复用 iOS 16+ 原生 UITextView + UIFindInteraction（支持系统级页内查找、高亮与上下跳转）。
+private struct FindableSourceTextView: UIViewRepresentable {
+    let text: String
+    let findTrigger: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var lastText: String?
+        var lastTrigger = 0
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isFindInteractionEnabled = true
+        tv.backgroundColor = .clear
+        tv.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        tv.textColor = UIColor(ClaudePalette.ink)
+        tv.textContainerInset = UIEdgeInsets(top: 16, left: 14, bottom: 24, right: 14)
+        tv.alwaysBounceVertical = true
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if context.coordinator.lastText != text {
+            context.coordinator.lastText = text
+            uiView.text = text
+        }
+        if context.coordinator.lastTrigger != findTrigger {
+            context.coordinator.lastTrigger = findTrigger
+            uiView.findInteraction?.presentFindNavigator(showingReplace: false)
         }
     }
 }

@@ -101,14 +101,28 @@ enum ClaudeProjectColor: String, CaseIterable, Identifiable, Codable, Sendable {
 enum ClaudeHaptics {
     static let preferenceKey = "chatHapticsEnabled"
 
+    private static var enabled: Bool {
+        UserDefaults.standard.object(forKey: preferenceKey) as? Bool ?? true
+    }
+
     static func impact() {
-        guard UserDefaults.standard.object(forKey: preferenceKey) as? Bool ?? true else { return }
+        guard enabled else { return }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--claude-haptic-proof") {
             print("tokenboard.haptic.impact")
         }
         #endif
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    static func selection() {
+        guard enabled else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    static func success() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 }
 

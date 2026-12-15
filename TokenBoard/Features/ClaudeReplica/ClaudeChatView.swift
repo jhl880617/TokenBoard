@@ -1,5 +1,6 @@
 import AVFoundation
 import PhotosUI
+import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -23,7 +24,9 @@ struct ClaudeChatView: View {
     var usesSharedConversationControls = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @Environment(\.scenePhase) private var scenePhase
-    @State private var previewPath: String?
+    @State private var previewPath: IdentifiableMacFilePath?
+    @State private var previewImage: IdentifiablePreviewImage?
+    @State private var previewFileURL: URL?
     @State private var transcriptPosition = ScrollPosition()
     @State private var followsLatest = true
     @State private var isReadingWithGesture = false
@@ -81,7 +84,8 @@ struct ClaudeChatView: View {
         chatContent
             .environment(\.openURL, OpenURLAction { url in
                 if let path = ClaudePathLinker.path(from: url) {
-                    previewPath = path
+                    isComposerFocused = false
+                    previewPath = IdentifiableMacFilePath(path: path)
                     return .handled
                 }
                 if linkOpenModeRaw == ClaudeLinkOpenMode.inAppBrowser.rawValue,
@@ -91,11 +95,25 @@ struct ClaudeChatView: View {
                 }
                 return .systemAction
             })
-            .sheet(isPresented: Binding(
-                get: { previewPath != nil },
-                set: { if !$0 { previewPath = nil } }
-            )) {
-                MacFilePreviewSheet(path: previewPath ?? NSHomeDirectory())
+            .background {
+                Color.clear
+                    .sheet(item: $previewPath) { target in
+                        MacFilePreviewSheet(path: target.path)
+                            .presentationDragIndicator(.visible)
+                            .presentationCornerRadius(32)
+                    }
+            }
+            .background {
+                Color.clear
+                    .fullScreenCover(item: $previewImage) { item in
+                        FullscreenImageViewer(image: item.image, title: item.title) {
+                            previewImage = nil
+                        }
+                    }
+            }
+            .background {
+                Color.clear
+                    .quickLookPreview($previewFileURL)
             }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 footer
@@ -807,6 +825,10 @@ struct ClaudeChatView: View {
                 onShare: { messageSheet = .share(message) },
                 onSelectText: { messageSheet = .selection(message) },
                 onEdit: store.canEdit(message) ? { edit(message) } : nil,
+                onPreviewImage: { image, title in
+                    isComposerFocused = false
+                    previewImage = IdentifiablePreviewImage(image: image, title: title)
+                },
                 outgoingFrame: outgoing?.id == message.id ? { frame in
                     outgoingTarget = frame
                 } : nil
@@ -908,9 +930,11 @@ struct ClaudeChatView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
-        .onTapGesture {
-            isComposerFocused = false
-        }
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if isComposerFocused { isComposerFocused = false }
+            }
+        )
         .onChange(of: store.messages.count) { _, _ in
             guard autoScrollEnabled, store.isStreaming, editingMessage == nil, followsLatest, !isReadingWithGesture else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
@@ -1234,6 +1258,7 @@ struct ClaudeMessageRow: View {
     var onShare: () -> Void = {}
     var onSelectText: () -> Void = {}
     var onEdit: (() -> Void)?
+    var onPreviewImage: ((UIImage, String) -> Void)? = nil
     var outgoingFrame: ((CGRect) -> Void)?
 
     @State private var copied = false
@@ -1293,7 +1318,10 @@ struct ClaudeMessageRow: View {
         let hasText = !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let bubble = VStack(alignment: .trailing, spacing: 6) {
             if !attachments.isEmpty {
-                ClaudeMessageAttachmentsView(attachments: attachments)
+                ClaudeMessageAttachmentsView(
+                    attachments: attachments,
+                    onOpenImage: onPreviewImage
+                )
             }
             if hasText {
                 ClaudeUserBubble(text: message.content)
@@ -1885,6 +1913,7 @@ private enum ClaudeAttachmentImageCache {
 
 private struct ClaudeMessageAttachmentsView: View {
     let attachments: [ClaudeChatAttachment]
+    var onOpenImage: ((UIImage, String) -> Void)? = nil
 
     var body: some View {
         let images = attachments.filter(\.isImage)
@@ -1927,15 +1956,41 @@ private struct ClaudeMessageAttachmentsView: View {
     @ViewBuilder
     private func imageCard(_ item: ClaudeChatAttachment, size: CGFloat) -> some View {
         if let uiImage = ClaudeAttachmentImageCache.image(for: item) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            Button {
+                ClaudeHaptics.impact()
+                onOpenImage?(uiImage, item.name)
+            } label: {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(ClaudePalette.border, lineWidth: 0.5)
+                    }
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看大图 \(item.name)")
+            .contextMenu {
+                Button {
+                    onOpenImage?(uiImage, item.name)
+                } label: {
+                    Label("查看大图", image: "ClaudeIconPhoto")
                 }
+                Button {
+                    UIPasteboard.general.image = uiImage
+                    ClaudeHaptics.success()
+                } label: {
+                    Label("复制图片", image: "ClaudeIconCopy")
+                }
+            } preview: {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 340, maxHeight: 440)
+            }
         } else {
             HStack(spacing: 6) {
                 ClaudeGlyph.photo.sized(13)

@@ -197,16 +197,75 @@ private struct ClaudeCodeBlockCard: View {
     let language: String
     let code: String
     @State private var copied = false
+    @State private var isExpanded = false
+    @State private var wrapLines = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let headerInk = ClaudePalette.adaptive(0x625F58, 0xB8B5AD)
+    private static let collapseLineThreshold = 24
+    private static let collapsedMaxHeight: CGFloat = 380
+
+    private var lineCount: Int {
+        guard !code.isEmpty else { return 0 }
+        var count = 1
+        let trimmedEnd = code.hasSuffix("\n") ? code.dropLast() : Substring(code)
+        for ch in trimmedEnd where ch == "\n" {
+            count += 1
+        }
+        return count
+    }
+
+    private var isCollapsible: Bool {
+        lineCount > Self.collapseLineThreshold
+    }
+
+    private var isCollapsed: Bool {
+        isCollapsible && !isExpanded
+    }
+
+    private var highlightedCodeText: some View {
+        Text(ClaudeCodeHighlighter.highlightCached(code, language: language))
+            .font(BoardFont.mono(13.5))
+            .lineSpacing(3.5)
+            .textSelection(.enabled)
+            .padding(12)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.isEmpty ? "code" : language.lowercased())
-                    .font(BoardFont.mono(12, weight: .medium))
-                    .foregroundStyle(Self.headerInk)
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Text(language.isEmpty ? "code" : language.lowercased())
+                        .font(BoardFont.mono(12, weight: .medium))
+                        .foregroundStyle(Self.headerInk)
+                    if lineCount > 1 {
+                        Text("· \(lineCount) 行")
+                            .font(BoardFont.mono(11))
+                            .foregroundStyle(Self.headerInk.opacity(0.72))
+                    }
+                }
+                .lineLimit(1)
                 Spacer()
+                Button {
+                    ClaudeHaptics.impact()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                        wrapLines.toggle()
+                    }
+                } label: {
+                    Text(wrapLines ? "已换行" : "换行")
+                        .font(BoardFont.sans(11.5, weight: .medium))
+                        .foregroundStyle(wrapLines ? ClaudePalette.ink : Self.headerInk)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            wrapLines ? ClaudePalette.surface.opacity(0.85) : Color.clear,
+                            in: Capsule()
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(wrapLines ? "切换为横向滚动" : "切换为自动换行")
+
                 Button {
                     UIPasteboard.general.string = code
                     ClaudeHaptics.impact()
@@ -233,13 +292,54 @@ private struct ClaudeCodeBlockCard: View {
             .padding(.vertical, 6)
             .background(ClaudePalette.codeHeader)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(ClaudeCodeHighlighter.highlightCached(code, language: language))
-                    .font(BoardFont.mono(13.5))
-                    .lineSpacing(3.5)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .textSelection(.enabled)
-                    .padding(12)
+            Group {
+                if wrapLines {
+                    highlightedCodeText
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        highlightedCodeText
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .frame(maxHeight: isCollapsed ? Self.collapsedMaxHeight : nil, alignment: .topLeading)
+            .clipped()
+            .overlay(alignment: .bottom) {
+                if isCollapsed {
+                    LinearGradient(
+                        colors: [
+                            ClaudePalette.codeBackground.opacity(0),
+                            ClaudePalette.codeBackground
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 44)
+                    .allowsHitTesting(false)
+                }
+            }
+
+            if isCollapsible {
+                Rectangle()
+                    .fill(ClaudePalette.border.opacity(0.35))
+                    .frame(height: 0.5)
+                Button {
+                    ClaudeHaptics.impact()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    Text(isExpanded ? "收起代码" : "展开全部 \(lineCount) 行")
+                        .font(BoardFont.sans(12, weight: .medium))
+                        .foregroundStyle(Self.headerInk)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(ClaudePalette.codeHeader)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .background(ClaudePalette.codeBackground)

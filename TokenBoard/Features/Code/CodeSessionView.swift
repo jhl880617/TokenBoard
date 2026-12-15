@@ -37,9 +37,13 @@ struct CodeSessionView: View {
     @State private var selectingText: IdentifiableCodeText?
     @State private var sharingText: IdentifiableCodeText?
     @State private var isUpdatingConfig = false
-    @State private var previewImage: UIImage?
+    @State private var previewImage: IdentifiablePreviewImage?
     @State private var previewFileURL: URL?
-    @State private var previewPath: String?
+    @State private var previewPath: IdentifiableMacFilePath?
+    @State private var showsSearchBar = false
+    @State private var searchQuery = ""
+    @State private var searchMatchIndex = 0
+    @FocusState private var isSearchFocused: Bool
 
     private final class ScrollRuntimeState {
         var hasMeasuredGeometry = false
@@ -92,6 +96,34 @@ struct CodeSessionView: View {
         !debugScrollToTop && followsLatest && !isReadingWithGesture && !store.isLoadingOlderHistory
     }
 
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var matchedSearchGroupIDs: [String] {
+        guard showsSearchBar, !trimmedSearchQuery.isEmpty else { return [] }
+        let needle = trimmedSearchQuery
+        return store.timelineGroups.compactMap { group in
+            let hit = group.items.contains { item in
+                if item.text.localizedCaseInsensitiveContains(needle) { return true }
+                if let tool = item.toolCall {
+                    if tool.name.localizedCaseInsensitiveContains(needle) { return true }
+                    if tool.summary.localizedCaseInsensitiveContains(needle) { return true }
+                    if tool.output.localizedCaseInsensitiveContains(needle) { return true }
+                }
+                return false
+            }
+            return hit ? group.id : nil
+        }
+    }
+
+    private var activeSearchGroupID: String? {
+        let matches = matchedSearchGroupIDs
+        guard !matches.isEmpty else { return nil }
+        let clamped = min(max(0, searchMatchIndex), matches.count - 1)
+        return matches[clamped]
+    }
+
     @ViewBuilder
     private var chatCanvas: some View {
         ScrollViewReader { proxy in
@@ -111,6 +143,8 @@ struct CodeSessionView: View {
                 sharingText: $sharingText,
                 showsScheduledTasks: $showsScheduledTasks,
                 visibleGroupLimit: visibleGroupLimit,
+                activeSearchGroupID: activeSearchGroupID,
+                matchedSearchGroupIDs: Set(matchedSearchGroupIDs),
                 onLoadOlderHistory: { anchorGroupID, hasHiddenLocalGroups in
                     hasUserExpandedHistory = true
                     isReadingWithGesture = false
@@ -153,11 +187,13 @@ struct CodeSessionView: View {
                 visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             }
         }
-        .contentMargins(.top, topInset + 48, for: .scrollContent)
+        .contentMargins(.top, topInset + 48 + (showsSearchBar ? 54 : 0), for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
-        .onTapGesture {
-            isComposerFocused = false
-        }
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if isComposerFocused { isComposerFocused = false }
+            }
+        )
         .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geometry in
             let contentBottom = geometry.contentSize.height + geometry.contentInsets.bottom
             let distanceToBottom = contentBottom - geometry.visibleRect.maxY
@@ -249,6 +285,20 @@ struct CodeSessionView: View {
             followsLatest = !debugScrollToTop
             awayFromBottom = false
             isReadingWithGesture = false
+            showsSearchBar = false
+            searchQuery = ""
+            searchMatchIndex = 0
+            isSearchFocused = false
+        }
+        .onChange(of: searchQuery) { _, _ in
+            let matches = matchedSearchGroupIDs
+            guard !matches.isEmpty else {
+                searchMatchIndex = 0
+                return
+            }
+            // 默认命中最新一条匹配项，方便从当前位置往上追溯。
+            searchMatchIndex = matches.count - 1
+            jumpToSearchMatch(at: searchMatchIndex, matches: matches, proxy: proxy)
         }
         .padding(.top, -topInset)
         // 顺序很重要：先上移，再挂背景，否则背景会被一起推出屏幕。
@@ -257,6 +307,14 @@ struct CodeSessionView: View {
         }
         .overlay(alignment: .top) {
             topHeaderBar
+        }
+        .overlay(alignment: .top) {
+            if showsSearchBar {
+                transcriptSearchBar(proxy: proxy)
+                    .padding(.top, topInset + 54)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -362,6 +420,127 @@ struct CodeSessionView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             transcriptLanded = true
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptSearchBar(proxy: ScrollViewProxy) -> some View {
+        let matches = matchedSearchGroupIDs
+        let hasMatches = !matches.isEmpty
+        let displayIndex = hasMatches ? (min(max(0, searchMatchIndex), matches.count - 1) + 1) : 0
+
+        HStack(spacing: 8) {
+            Image("ClaudeIconSearch")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 15, height: 15)
+                .foregroundStyle(ClaudePalette.secondaryInk)
+
+            TextField("查找会话内容…", text: $searchQuery)
+                .font(BoardFont.sans(14))
+                .foregroundStyle(ClaudePalette.ink)
+                .focused($isSearchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onSubmit {
+                    guard hasMatches else { return }
+                    let next = (searchMatchIndex - 1 + matches.count) % matches.count
+                    searchMatchIndex = next
+                    jumpToSearchMatch(at: next, matches: matches, proxy: proxy)
+                }
+
+            if !trimmedSearchQuery.isEmpty {
+                Text("\(displayIndex)/\(matches.count)")
+                    .font(BoardFont.mono(11.5))
+                    .foregroundStyle(hasMatches ? ClaudePalette.secondaryInk : ClaudePalette.tertiaryInk)
+                    .monospacedDigit()
+            }
+
+            HStack(spacing: 2) {
+                Button {
+                    guard hasMatches else { return }
+                    ClaudeHaptics.impact()
+                    let prev = (searchMatchIndex - 1 + matches.count) % matches.count
+                    searchMatchIndex = prev
+                    jumpToSearchMatch(at: prev, matches: matches, proxy: proxy)
+                } label: {
+                    ClaudeGlyph.up.sized(13)
+                        .foregroundStyle(hasMatches ? ClaudePalette.ink : ClaudePalette.tertiaryInk)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasMatches)
+                .accessibilityLabel("上一条匹配")
+
+                Button {
+                    guard hasMatches else { return }
+                    ClaudeHaptics.impact()
+                    let next = (searchMatchIndex + 1) % matches.count
+                    searchMatchIndex = next
+                    jumpToSearchMatch(at: next, matches: matches, proxy: proxy)
+                } label: {
+                    ClaudeGlyph.down.sized(13)
+                        .foregroundStyle(hasMatches ? ClaudePalette.ink : ClaudePalette.tertiaryInk)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasMatches)
+                .accessibilityLabel("下一条匹配")
+            }
+
+            Button {
+                ClaudeHaptics.impact()
+                isSearchFocused = false
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                    showsSearchBar = false
+                    searchQuery = ""
+                    searchMatchIndex = 0
+                }
+            } label: {
+                Image("ClaudeIconClose")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 14, height: 14)
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭查找")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+    }
+
+    private func jumpToSearchMatch(at index: Int, matches: [String], proxy: ScrollViewProxy) {
+        guard matches.indices.contains(index) else { return }
+        let targetID = matches[index]
+        followsLatest = false
+        isReadingWithGesture = false
+        if let groupIdx = store.timelineGroups.firstIndex(where: { $0.id == targetID }) {
+            let requiredLimit = store.timelineGroups.count - groupIdx
+            if requiredLimit > visibleGroupLimit {
+                hasUserExpandedHistory = true
+                visibleGroupLimit = requiredLimit
+            }
+        }
+        Task {
+            await Task.yield()
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
         }
     }
 
@@ -527,7 +706,6 @@ struct CodeSessionView: View {
                 updateSessionConfig(title: clean)
             }
         }
-        .quickLookPreview($previewFileURL)
         .sheet(item: $sharingText) { target in
             ClaudeMessageShare(text: target.text)
         }
@@ -545,30 +723,42 @@ struct CodeSessionView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            if let path = ClaudePathLinker.path(from: url) {
-                previewPath = path
+            if let path = ClaudePathLinker.path(from: url, root: session?.cwd) {
+                isComposerFocused = false
+                previewPath = IdentifiableMacFilePath(path: path)
                 return .handled
             }
             return .systemAction
         })
-        .sheet(isPresented: Binding(
-            get: { previewPath != nil },
-            set: { if !$0 { previewPath = nil } }
-        )) {
-            MacFilePreviewSheet(path: previewPath ?? NSHomeDirectory())
-        }
-        .fullScreenCover(isPresented: Binding(
-            get: { previewImage != nil },
-            set: { if !$0 { previewImage = nil } }
-        )) {
-            if let image = previewImage {
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .onTapGesture { previewImage = nil }
+        // 独立挂载到背景层，避免与同层级多组 .sheet 互相吞掉弹窗。
+        .background {
+            Color.clear
+                .sheet(item: $previewPath) { target in
+                    MacFilePreviewSheet(path: target.path)
+                        .presentationDragIndicator(.visible)
+                        .presentationCornerRadius(32)
                 }
+        }
+        .background {
+            Color.clear
+                .fullScreenCover(item: $previewImage) { item in
+                    FullscreenImageViewer(image: item.image, title: item.title) {
+                        previewImage = nil
+                    }
+                }
+        }
+        .background {
+            Color.clear
+                .quickLookPreview($previewFileURL)
+        }
+        .onChange(of: previewFileURL) { _, newURL in
+            if newURL != nil {
+                isComposerFocused = false
+            }
+        }
+        .onChange(of: previewImage?.id) { _, newID in
+            if newID != nil {
+                isComposerFocused = false
             }
         }
     }
@@ -687,6 +877,20 @@ struct CodeSessionView: View {
     @ViewBuilder
     private var sessionMenu: some View {
         Button {
+            ClaudeHaptics.impact()
+            isComposerFocused = false
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                showsSearchBar = true
+            }
+            Task {
+                await Task.yield()
+                isSearchFocused = true
+            }
+        } label: {
+            Label("查找消息", image: "ClaudeIconSearch")
+        }
+
+        Button {
             renameDraft = session?.title ?? ""
             showsRenameAlert = true
         } label: {
@@ -762,7 +966,7 @@ struct CodeSessionView: View {
                 isComposerFocused = false
                 showsSubagents = true
             } label: {
-                Label("子代理（\(subagents.count)）", systemImage: "point.3.connected.trianglepath.dotted")
+                Label("子代理（\(subagents.count)）", image: "ClaudeIconBranch")
             }
         }
 
@@ -779,7 +983,7 @@ struct CodeSessionView: View {
             } label: {
                 Label(
                     store.autoResumeLimitedThreads ? "限额重置后自动继续：已开" : "限额重置后自动继续",
-                    systemImage: store.autoResumeLimitedThreads ? "checkmark.circle.fill" : "clock.arrow.circlepath"
+                    image: store.autoResumeLimitedThreads ? "ClaudeIconSelectedCircle" : "ClaudeIconHistory"
                 )
             }
         }

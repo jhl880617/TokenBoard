@@ -12,6 +12,7 @@ enum ClaudePathLinker {
         options: [.useUnicodeWordBoundaries]
     )
     private static let inlineCodePattern = try! NSRegularExpression(pattern: #"`([^`\n]*)`"#)
+    private static let markdownLinkPattern = try! NSRegularExpression(pattern: #"(!?)\[([^\]\n]+)\]\(([^)\n]+)\)"#)
     private static let existingLinkPattern = try! NSRegularExpression(pattern: #"\]\([^)\n]*\)"#)
     private static let positionSuffixPattern = try! NSRegularExpression(
         pattern: #"(?::\d+(?::\d+|-\d+)?|#L\d+(?:C\d+|-L?\d+)?)$"#,
@@ -59,17 +60,27 @@ enum ClaudePathLinker {
         return output
     }
 
-    /// 从 `tbpath:` 链接取出可访问的绝对路径。
-    static func path(from url: URL) -> String? {
-        guard url.scheme == scheme else { return nil }
-        var encoded = url.absoluteString
-        if let range = encoded.range(of: "\(scheme):") {
-            encoded = String(encoded[range.upperBound...])
+    /// 从 `tbpath:`、`file:` 或无 scheme 本地路径链接取出可访问的路径。
+    static func path(from url: URL, root: String? = nil) -> String? {
+        if url.scheme == scheme {
+            var encoded = url.absoluteString
+            if let range = encoded.range(of: "\(scheme):") {
+                encoded = String(encoded[range.upperBound...])
+            }
+            if let cut = encoded.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+                encoded = String(encoded[..<cut])
+            }
+            return decode(encoded)
         }
-        if let cut = encoded.firstIndex(where: { $0 == "?" || $0 == "#" }) {
-            encoded = String(encoded[..<cut])
+        if url.scheme?.lowercased() == "file" {
+            let decoded = url.path.removingPercentEncoding ?? url.path
+            return decoded.isEmpty ? nil : decoded
         }
-        return decode(encoded)
+        if url.scheme == nil {
+            let raw = url.path.removingPercentEncoding ?? url.path
+            return resolve(raw, root: root, allowRelativeSingleFile: true)
+        }
+        return nil
     }
 
     // MARK: - 分段：跳过 ``` 代码块（块内路径不转链接）
@@ -124,17 +135,48 @@ enum ClaudePathLinker {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
 
-        // 先处理行内代码：内容像路径就整段变成链接（T3 同样把 `src/a.ts:12` 当链接）。
-        let inlineCodeMatches = inlineCodePattern.matches(in: text, range: full)
         var edits: [(NSRange, String)] = []
+        var reserved: [NSRange] = []
+
+        // 1. 先处理既有 Markdown 链接/图片 `[label](path)`、`![alt](path)`：
+        // 如果是本地路径（含 `file://`、绝对路径、`~/` 或相对路径），统一改写成 `tbpath:`，
+        // 避免 iOS Text 点开 `file://` 或带空格/中文路径时无响应。
+        for match in markdownLinkPattern.matches(in: text, range: full) {
+            reserved.append(match.range)
+            let label = ns.substring(with: match.range(at: 2))
+            var rawTarget = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawTarget.hasPrefix("<"), rawTarget.hasSuffix(">"), rawTarget.count >= 2 {
+                rawTarget = String(rawTarget.dropFirst().dropLast())
+            }
+            let lower = rawTarget.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:")
+                || lower.hasPrefix("\(scheme):") || lower.hasPrefix("#") {
+                continue
+            }
+            let candidate: String
+            if lower.hasPrefix("file://") {
+                let parsedPath = URL(string: rawTarget)?.path
+                    ?? String(rawTarget.dropFirst("file://".count))
+                candidate = parsedPath.removingPercentEncoding ?? parsedPath
+            } else {
+                candidate = rawTarget.removingPercentEncoding ?? rawTarget
+            }
+            guard let target = resolve(candidate, root: root, allowRelativeSingleFile: true, allowSpacesInRelative: true),
+                  let encoded = encode(target) else { continue }
+            edits.append((match.range, "[\(label)](\(scheme):\(encoded))"))
+        }
+
+        // 2. 处理行内代码：内容像路径就整段变成链接（T3 同样把 `src/a.ts:12` 当链接）。
+        let inlineCodeMatches = inlineCodePattern.matches(in: text, range: full)
         for match in inlineCodeMatches {
+            if reserved.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) { continue }
             let inner = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
             guard let target = resolve(inner, root: root), let encoded = encode(target) else { continue }
             edits.append((match.range, "[\(inner)](\(scheme):\(encoded))"))
         }
 
-        // 再处理裸路径：跳过已生成的链接、行内代码与既有 markdown 链接。
-        let reserved = edits.map(\.0)
+        // 3. 再处理裸路径：跳过已生成的链接、行内代码与既有 markdown 链接。
+        reserved += edits.map(\.0)
             + inlineCodeMatches.map(\.range)
             + existingLinkPattern.matches(in: text, range: full).map(\.range)
         for match in barePathPattern.matches(in: text, range: full) {
@@ -169,8 +211,13 @@ enum ClaudePathLinker {
 
     // MARK: - 判定与解析
 
-    /// 把候选文本解析成可访问的绝对路径；不像路径就返回 nil。
-    static func resolve(_ raw: String, root: String?) -> String? {
+    /// 把候选文本解析成可访问的路径；不像路径就返回 nil。
+    static func resolve(
+        _ raw: String,
+        root: String?,
+        allowRelativeSingleFile: Bool = false,
+        allowSpacesInRelative: Bool = false
+    ) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if let range = positionSuffixPattern.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length))?.range {
@@ -184,14 +231,16 @@ enum ClaudePathLinker {
             return nil
         }
         if text.contains("://") || text.hasPrefix("//") { return nil }
-        // 行内代码里的 `curl /tmp/x.png` 是命令不是路径：带空格时只认用户根下的真实目录名。
-        if text.contains(" ") {
+        // 行内代码里的 `curl /tmp/x.png` 是命令不是路径：带空格时默认只认用户根下的真实目录名；
+        // Markdown 显式链接 `[图](output/最终版 01.png)` 允许相对路径含空格。
+        if text.contains(" ") && !allowSpacesInRelative {
             let allowed = ["/Users/", "/Volumes/", "/private/var/", "~/"].contains { text.hasPrefix($0) }
             guard allowed else { return nil }
         }
 
+        // 保留 `~/` 原样交给 Mac 侧 `os.path.expanduser` 展开（iOS 的 NSHomeDirectory 是手机沙盒路径）。
         if text.hasPrefix("~/") {
-            return NSHomeDirectory() + text.dropFirst(1)
+            return looksLikePath(String(text.dropFirst(1)), absolute: true) ? text : nil
         }
         if text.hasPrefix("/") {
             return looksLikePath(text, absolute: true) ? text : nil
@@ -200,8 +249,14 @@ enum ClaudePathLinker {
             guard let root else { return nil }
             return normalized(root + "/" + text)
         }
-        guard let root, text.contains("/"), looksLikePath(text, absolute: false) else { return nil }
-        return normalized(root + "/" + text)
+        guard let root else { return nil }
+        if text.contains("/"), looksLikePath(text, absolute: false) {
+            return normalized(root + "/" + text)
+        }
+        if allowRelativeSingleFile, !text.contains("/"), text.contains("."), !text.hasPrefix(".") {
+            return normalized(root + "/" + text)
+        }
+        return nil
     }
 
     private static func looksLikePath(_ text: String, absolute: Bool) -> Bool {

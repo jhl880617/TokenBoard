@@ -197,7 +197,7 @@ private struct ScheduleEditor: View {
                                 HStack {
                                     Text(["周日","周一","周二","周三","周四","周五","周六"][day])
                                     Spacer()
-                                    if weekdays.contains(day) { Image(systemName: "checkmark") }
+                                    if weekdays.contains(day) { ClaudeGlyph.check.sized(14) }
                                 }
                             }
                         }
