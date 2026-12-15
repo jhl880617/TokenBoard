@@ -140,14 +140,14 @@ struct T3ReconnectChecks {
                 if sawRestoredOrder && event.queuedRuns?.map(\.id) == ["a", "b"] { break }
             }
             precondition(sawRestoredOrder)
-            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            try await backend.changeQueue(sessionId: "focused", expectedHost: "fixture", change: .start(id: "b"))
             var restoredInput = false
             while let event = try await iterator.next() {
                 if event.timelineItem?.originMessageID == "message-b" { restoredInput = true }
                 if restoredInput && event.queuedRuns?.map(\.id) == ["a"] { break }
             }
             precondition(restoredInput)
-            print("T3 2.6 queue: new runs, attachment patch, two ordered gestures, and delivered input passed")
+            print("T3 2.6 queue: new runs, attachment patch, two ordered gestures, selected start, and delivered input passed")
             return
         }
         if mode == "controls" {

@@ -916,12 +916,13 @@ enum T3QueueChange: Sendable {
     case edit(id: String, text: String)
     case cancel(id: String)
     case promote(id: String)
+    case start(id: String)
     case move(id: String, up: Bool)
     case resume
 
     var runID: String? {
         switch self {
-        case .edit(let id, _), .cancel(let id), .promote(let id), .move(let id, _): id
+        case .edit(let id, _), .cancel(let id), .promote(let id), .start(let id), .move(let id, _): id
         case .resume: nil
         }
     }

@@ -2240,6 +2240,9 @@ actor T3CodeBackend {
         var fields: [String: CodeJSONValue] = [
             "commandId": .string(pending.uuidString), "threadId": .string(sessionId)
         ]
+        let activeRun = state.runs.values
+            .filter { ["preparing", "starting", "running", "waiting"].contains($0.t3String("status") ?? "") }
+            .max { ($0.t3Int("ordinal") ?? 0) < ($1.t3Int("ordinal") ?? 0) }
         switch change {
         case .edit(let id, let text):
             guard !state.approvals.values.contains(where: { $0.request.questions?.isEmpty == false }) else {
@@ -2256,11 +2259,12 @@ actor T3CodeBackend {
             fields["type"] = .string("queued-run.reorder")
             fields["runId"] = .string(id)
             fields["beforeRunId"] = destination
+        case .start(let id):
+            guard activeRun == nil, !state.status.running else { throw T3CodeError.queueChanged }
+            fields["type"] = .string("queued-run.start")
+            fields["runId"] = .string(id)
         case .promote(let id):
-            let candidate = state.runs.values
-                .filter { ["preparing", "starting", "running", "waiting"].contains($0.t3String("status") ?? "") }
-                .max { ($0.t3Int("ordinal") ?? 0) < ($1.t3Int("ordinal") ?? 0) }
-            guard let target = candidate?.t3String("id") ?? thread?.t3String("activeRunId"), target != id else {
+            guard let target = activeRun?.t3String("id") ?? thread?.t3String("activeRunId"), target != id else {
                 throw T3CodeError.queueChanged
             }
             fields["type"] = .string("queued-message.promote-to-steer")

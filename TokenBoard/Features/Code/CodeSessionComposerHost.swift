@@ -519,12 +519,19 @@ struct CodeSessionComposerHost: View {
 
     private func queueMenu(for run: CodeQueuedRun) -> some View {
         Menu {
-            Button {
-                Task { await store.promoteQueuedRun(run) }
-            } label: {
-                Label("立即插话", image: "ClaudeIconSteer")
+            if isRunning {
+                Button {
+                    Task { await store.promoteQueuedRun(run) }
+                } label: {
+                    Label("立即插话", image: "ClaudeIconSteer")
+                }
+            } else {
+                Button {
+                    Task { await store.startQueuedRun(run) }
+                } label: {
+                    Label("优先发送这条", systemImage: "arrow.up.circle")
+                }
             }
-            .disabled(!isRunning)
             Button {
                 queuedEditRun = run
                 queuedEditDraft = run.text

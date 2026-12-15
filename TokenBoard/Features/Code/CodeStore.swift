@@ -2000,6 +2000,7 @@ final class CodeStore {
 
     func cancelQueuedRun(_ run: CodeQueuedRun) async { await performQueueChange(.cancel(id: run.id)) }
     func promoteQueuedRun(_ run: CodeQueuedRun) async { await performQueueChange(.promote(id: run.id)) }
+    func startQueuedRun(_ run: CodeQueuedRun) async { await performQueueChange(.start(id: run.id)) }
     func moveQueuedRun(_ run: CodeQueuedRun, up: Bool) async { await performQueueChange(.move(id: run.id, up: up)) }
     func resumeQueue() async { await performQueueChange(.resume) }
 

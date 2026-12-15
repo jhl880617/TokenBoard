@@ -165,15 +165,21 @@ class Host(BaseHTTPRequestHandler):
                         ok({"result": "ok"})
                     elif tag == "orchestration.dispatchCommand":
                         fields = msg["payload"]
-                        assert fields["type"] == "queued-run.reorder" and fields["runId"] == "b"
+                        assert fields["runId"] == "b"
                         self.server.mutations.append(fields)
-                        expected = "a" if len(self.server.mutations) == 1 else None
-                        assert fields["beforeRunId"] == expected
-                        ok({"sequence": self.server.queue_seq + 2})
-                        time.sleep(0.12)
-                        positions = (2, 1) if expected == "a" else (1, 2)
-                        event("run.updated", run("a", positions[0]))
-                        event("run.updated", run("b", positions[1]))
+                        if fields["type"] == "queued-run.start":
+                            assert len(self.server.mutations) == 3 and "beforeRunId" not in fields
+                            ok({"sequence": self.server.queue_seq + 1})
+                            event("run.updated", run("b", 1, "running"))
+                        else:
+                            assert fields["type"] == "queued-run.reorder"
+                            expected = "a" if len(self.server.mutations) == 1 else None
+                            assert fields["beforeRunId"] == expected
+                            ok({"sequence": self.server.queue_seq + 2})
+                            time.sleep(0.12)
+                            positions = (2, 1) if expected == "a" else (1, 2)
+                            event("run.updated", run("a", positions[0]))
+                            event("run.updated", run("b", positions[1]))
                     continue
                 if mode == "controls" and msg.get("_tag") == "Request":
                     tag = msg["tag"]
@@ -362,7 +368,8 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "protocol":
                 self.assertEqual(servers[0].history_reads, 1)
             if mode == "queue":
-                self.assertEqual([p.get("beforeRunId") for p in servers[0].mutations], ["a", None])
+                self.assertEqual([p.get("beforeRunId") for p in servers[0].mutations[:2]], ["a", None])
+                self.assertEqual(servers[0].mutations[-1].get("type"), "queued-run.start")
             if mode == "shellDeltas":
                 self.assertEqual(servers[0].shell_count, 2)
             if mode == "controls":
