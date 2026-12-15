@@ -2250,7 +2250,10 @@ actor T3CodeBackend {
             }
             fields["type"] = .string("queued-run.edit")
             fields["runId"] = .string(id)
-            fields["text"] = .string(text)
+            let message = state.runs[id]?.t3String("userMessageId").flatMap { state.messages[$0] }
+            let references = CodeFileQuote.references(in: message?.t3String("text") ?? "", context: message?.field("context"))
+                .map(\.reference).filter { !text.contains($0) }
+            fields["text"] = .string(([text] + references).joined(separator: "\n\n"))
         case .cancel(let id):
             fields["type"] = .string("queued-run.cancel")
             fields["runId"] = .string(id)

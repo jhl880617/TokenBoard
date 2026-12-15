@@ -107,6 +107,9 @@ final class CodeStore {
     var sessionError: String?
 
     private(set) var draftPreviews: [String: String] = [:]
+    private var draftQuotesBySession: [String: [CodeFileQuote]] = [:]
+    @ObservationIgnored private var quoteJournalTask: Task<Bool, Never>?
+    @ObservationIgnored private var quoteJournalRevision = 0
     private var draftsKey: String { "code.sessionDrafts.v1" + "." + diskCache.scope }
 
     var workspaces: CodeWorkspacesResponse?
@@ -203,6 +206,7 @@ final class CodeStore {
         pendingSubmissions = []
         stashedPrompts = []
         liveDrafts = UserDefaults.standard.dictionary(forKey: draftsKey) as? [String: String] ?? [:]
+        draftQuotesBySession = T3FileQuoteDraftJournal.load(scope: diskCache.scope)
         draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
         do {
             let file = T3OutboxJournal.fileURL(scope: diskCache.scope)
@@ -363,6 +367,66 @@ final class CodeStore {
 
     func draftPreview(for sessionID: String) -> String? {
         draftPreviews[sessionID]
+    }
+
+    func fileQuotes(for sessionID: String) -> [CodeFileQuote] { draftQuotesBySession[sessionID] ?? [] }
+
+    func addFileQuote(_ quote: CodeFileQuote, sessionID: String, version: Int) -> Bool {
+        restoreFileQuotes([quote], for: sessionID, version: version)
+    }
+
+    /// Returning a queued message to the composer must restore every selected
+    /// excerpt or leave the original outbox item untouched.
+    func restoreFileQuotes(_ quotes: [CodeFileQuote], for sessionID: String, version: Int) -> Bool {
+        if quotes.isEmpty { return true }
+        guard configurationVersion == version, activeSession?.id == sessionID, activeSession?.readOnly != true,
+              quotes.allSatisfy(\.isValid) else { return false }
+        let previous = fileQuotes(for: sessionID)
+        var current = previous
+        for quote in quotes {
+            if current.contains(where: {
+                $0.filePath == quote.filePath && $0.firstLine == quote.firstLine &&
+                $0.lastLine == quote.lastLine && $0.excerpt == quote.excerpt
+            }) { continue }
+            current.append(quote)
+        }
+        guard current != previous else { return true }
+        let oldTotal = draftQuotesBySession.values.reduce(0) { $0 + $1.count }
+        guard current.count <= CodeFileQuote.limitPerMessage, oldTotal + current.count - previous.count <= 24 else {
+            return false
+        }
+        draftQuotesBySession[sessionID] = current
+        persistFileQuoteDrafts()
+        return true
+    }
+
+    func removeFileQuotes(_ ids: Set<UUID>, for sessionID: String) {
+        guard !ids.isEmpty, let old = draftQuotesBySession[sessionID] else { return }
+        let next = old.filter { !ids.contains($0.id) }
+        guard next != old else { return }
+        draftQuotesBySession[sessionID] = next.isEmpty ? nil : next
+        persistFileQuoteDrafts()
+    }
+
+    private func persistFileQuoteDrafts() {
+        let snapshot = draftQuotesBySession
+        let scope = diskCache.scope
+        let previous = quoteJournalTask
+        quoteJournalRevision &+= 1
+        let revision = quoteJournalRevision
+        let writer = Task.detached(priority: .utility) { () -> Bool in
+            _ = await previous?.value
+            do {
+                try T3FileQuoteDraftJournal.save(snapshot, scope: scope)
+                return true
+            } catch { return false }
+        }
+        quoteJournalTask = writer
+        Task { [weak self] in
+            let saved = await writer.value
+            guard !saved, let self, self.diskCache.scope == scope, self.quoteJournalRevision == revision else { return }
+            self.sessionError = "无法保存引用草稿，引用仍在当前输入框。"
+        }
     }
 
     /// 输入过程中只更新非观测内存并防抖落盘，绝不触发 SwiftUI 列表或时间线整页重绘。
@@ -1551,14 +1615,16 @@ final class CodeStore {
     func sendMessage(
         _ rawText: String,
         mode: String? = nil,
-        attachments: [CodeAttachmentUpload] = []
+        attachments: [CodeAttachmentUpload] = [],
+        fileQuotes: [CodeFileQuote] = []
     ) async -> Bool {
         guard let session = activeSession else { return false }
         return await sendMessage(
             rawText,
             sessionID: session.id,
             mode: mode ?? (session.running ? "steer" : "prompt"),
-            attachments: attachments
+            attachments: attachments,
+            fileQuotes: fileQuotes
         )
     }
 
@@ -1568,10 +1634,11 @@ final class CodeStore {
         sessionID sid: String,
         mode: String,
         attachments: [CodeAttachmentUpload] = [],
+        fileQuotes: [CodeFileQuote] = [],
         errorPrefix: String = ""
     ) async -> Bool {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !attachments.isEmpty else { return false }
+        guard !text.isEmpty || !attachments.isEmpty || !fileQuotes.isEmpty else { return false }
         if activeSession?.id == sid { sessionError = nil }
 
         #if DEBUG
@@ -1582,7 +1649,7 @@ final class CodeStore {
                 CodeTimelineItem(
                     id: "local-demo-\(UUID().uuidString)",
                     role: "user",
-                    text: text,
+                    text: ([text].filter { !$0.isEmpty } + fileQuotes.map { "文件摘录：" + $0.label }).joined(separator: "\n\n"),
                     thinking: "",
                     model: nil,
                     durationMs: nil,
@@ -1598,7 +1665,7 @@ final class CodeStore {
         #endif
 
         let source = diskCache
-        let entry = CodePendingSubmission(sessionID: sid, text: text, mode: mode, attachments: attachments)
+        let entry = CodePendingSubmission(sessionID: sid, text: text, mode: mode, attachments: attachments, fileQuotes: fileQuotes)
         let mustWait = pendingSubmissions.contains { pending in
             pending.sessionID == sid && (pending.status == .waitingForConnection || pending.status.isBusy)
         }
@@ -2050,15 +2117,17 @@ final class CodeStore {
         text: String,
         mode: String,
         attachments: [CodeAttachmentUpload],
+        fileQuotes: [CodeFileQuote] = [],
         status: CodePendingSubmissionStatus = .waitingForConnection
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty || !fileQuotes.isEmpty else { return }
         let entry = CodePendingSubmission(
             sessionID: sessionID,
             text: trimmed,
             mode: mode,
             attachments: attachments,
+            fileQuotes: fileQuotes,
             status: status
         )
         pendingSubmissions.append(entry)

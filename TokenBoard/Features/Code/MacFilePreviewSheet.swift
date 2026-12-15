@@ -18,6 +18,8 @@ struct IdentifiableMacFilePath: Identifiable, Hashable {
 /// - Markdown 默认渲染富文本（可切换源码，文中相对路径链接可直接点击跳转）
 struct MacFilePreviewSheet: View {
     let path: String
+    let quoteRoot: String?
+    let onQuote: ((CodeFileQuote) -> Bool)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentPath: String
@@ -33,9 +35,12 @@ struct MacFilePreviewSheet: View {
     @State private var quickLookURL: URL?
     @State private var errorText: String?
     @State private var isLoading = false
+    @State private var showsQuoteError = false
 
-    init(path: String) {
+    init(path: String, quoteRoot: String? = nil, onQuote: ((CodeFileQuote) -> Bool)? = nil) {
         self.path = path
+        self.quoteRoot = quoteRoot
+        self.onQuote = onQuote
         _currentPath = State(initialValue: path)
     }
 
@@ -98,6 +103,11 @@ struct MacFilePreviewSheet: View {
                 .quickLookPreview($quickLookURL)
         }
         .task(id: currentPath) { await load() }
+        .alert("没有加到草稿", isPresented: $showsQuoteError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请确认仍在原会话，或移除一些已有引用后再试。")
+        }
     }
 
     @ViewBuilder
@@ -295,8 +305,24 @@ struct MacFilePreviewSheet: View {
     }
 
     private func textView(_ text: String) -> some View {
-        FindableSourceTextView(text: text, findTrigger: findTrigger)
-            .ignoresSafeArea(edges: .bottom)
+        let relative = quoteRelativePath
+        return FindableSourceTextView(text: text, findTrigger: findTrigger, quoteAction: { range in
+            guard let relative, let onQuote,
+                  let quote = CodeFileQuote.select(relativePath: relative, source: text, range: range) else { return nil }
+            return {
+                if onQuote(quote) { dismiss() }
+                else { showsQuoteError = true }
+            }
+        })
+        .ignoresSafeArea(edges: .bottom)
+    }
+
+    private var quoteRelativePath: String? {
+        guard let quoteRoot, let loaded = content?.path, !isLoading,
+              let visible = T3WorkspacePath.resolve(currentPath, roots: [quoteRoot]),
+              T3WorkspacePath.resolve(loaded, roots: [quoteRoot]) == visible,
+              !visible.relativePath.isEmpty else { return nil }
+        return visible.relativePath
     }
 
     private func openInQuickLook() {
@@ -512,12 +538,35 @@ private struct PDFKitPreviewView: UIViewRepresentable {
 private struct FindableSourceTextView: UIViewRepresentable {
     let text: String
     let findTrigger: Int
+    let quoteAction: (NSRange) -> (() -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, UITextViewDelegate {
         var lastText: String?
         var lastTrigger = 0
+        var quoteAction: ((NSRange) -> (() -> Void)?)?
+
+        func textView(
+            _ textView: UITextView, editMenuForTextInRanges ranges: [NSValue],
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            // No union of disjoint selections: the lines in between were never selected.
+            guard ranges.count == 1, let range = ranges.first?.rangeValue else { return nil }
+            return menu(range: range, suggested: suggestedActions)
+        }
+
+        func textView(
+            _ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            menu(range: range, suggested: suggestedActions)
+        }
+
+        private func menu(range: NSRange, suggested: [UIMenuElement]) -> UIMenu? {
+            guard let action = quoteAction?(range) else { return nil }
+            let quote = UIAction(title: "引用所选行", image: UIImage(systemName: "text.quote")) { _ in action() }
+            return UIMenu(children: suggested + [quote])
+        }
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -525,6 +574,7 @@ private struct FindableSourceTextView: UIViewRepresentable {
         tv.isEditable = false
         tv.isSelectable = true
         tv.isFindInteractionEnabled = true
+        tv.delegate = context.coordinator
         tv.backgroundColor = .clear
         tv.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         tv.textColor = UIColor(ClaudePalette.ink)
@@ -534,6 +584,7 @@ private struct FindableSourceTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.quoteAction = quoteAction
         if context.coordinator.lastText != text {
             context.coordinator.lastText = text
             uiView.text = text

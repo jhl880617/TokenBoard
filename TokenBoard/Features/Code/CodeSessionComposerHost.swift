@@ -393,7 +393,7 @@ struct CodeSessionComposerHost: View {
             ForEach(sessionPendingSubmissions) { entry in
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.text.isEmpty ? "（附件消息）" : entry.text)
+                        Text(entry.text.isEmpty ? (entry.fileQuotes?.first?.label ?? "（附件消息）") : entry.text)
                             .font(BoardFont.sans(13))
                             .foregroundStyle(ClaudePalette.ink)
                             .lineLimit(1)
@@ -442,6 +442,10 @@ struct CodeSessionComposerHost: View {
 
             Button {
                 ClaudeHaptics.impact()
+                guard store.restoreFileQuotes(entry.fileQuotes ?? [], for: sessionID, version: store.configurationVersion) else {
+                    store.sessionError = "无法回填全部引用。请先移除输入框中已有的引用，再试一次。"
+                    return
+                }
                 draft = entry.text
                 pendingAttachments = entry.attachments
                 store.removePendingSubmission(entry.id)
@@ -534,7 +538,7 @@ struct CodeSessionComposerHost: View {
             }
             Button {
                 queuedEditRun = run
-                queuedEditDraft = run.text
+                queuedEditDraft = run.editableText ?? run.text
                 showsQueuedEditAlert = true
             } label: {
                 Label("编辑", image: "ClaudeIconRename")
@@ -602,20 +606,23 @@ struct CodeSessionComposerHost: View {
     private var composerBar: some View {
         let supportsSteering = !readOnly
         let clean = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canSubmit && !isImportingPhotos && (!clean.isEmpty || !pendingAttachments.isEmpty)
+        let fileQuotes = store.fileQuotes(for: sessionID)
+        let hasContent = !pendingAttachments.isEmpty || !fileQuotes.isEmpty
+        let canSend = canSubmit && !isImportingPhotos && (!clean.isEmpty || hasContent)
             && (!isRunning || supportsSteering)
 
         return VStack(spacing: 0) {
+            if !fileQuotes.isEmpty { fileQuoteStrip(fileQuotes) }
             if !pendingAttachments.isEmpty { attachmentStrip }
             ClaudeComposerView(
                 draft: $draft,
                 isStreaming: isRunning,
                 allowsSending: canSend,
-                hasAttachments: !pendingAttachments.isEmpty,
+                hasAttachments: hasContent,
                 allowsSteering: supportsSteering,
                 inputDisabled: isSending,
                 additionalInputActions: AnyView(attachmentActions),
-                forceExpanded: !pendingAttachments.isEmpty,
+                forceExpanded: hasContent,
                 modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "默认模型",
                 thinkingLabel: thinkingLabel,
                 contextTokens: session?.contextTokens,
@@ -629,7 +636,7 @@ struct CodeSessionComposerHost: View {
                 onSend: {
                     guard canSend else { return }
                     ClaudeHaptics.impact()
-                    submit(draft, attachments: pendingAttachments, mode: isRunning ? "steer" : "prompt")
+                    submit(draft, attachments: pendingAttachments, fileQuotes: fileQuotes, mode: isRunning ? "steer" : "prompt")
                 },
                 onStop: {
                     ClaudeHaptics.impact()
@@ -638,15 +645,17 @@ struct CodeSessionComposerHost: View {
                 onQueueSend: {
                     guard canSend else { return }
                     ClaudeHaptics.impact()
-                    submit(draft, attachments: pendingAttachments, mode: "queue")
+                    submit(draft, attachments: pendingAttachments, fileQuotes: fileQuotes, mode: "queue")
                 },
                 prefersPendingQueueIcon: isPendingDeliveryMode
             )
         }
     }
 
-    private func submit(_ text: String, attachments: [CodeAttachmentUpload], mode: String) {
+    private func submit(_ text: String, attachments: [CodeAttachmentUpload], fileQuotes: [CodeFileQuote], mode: String) {
         guard canSubmit else { return }
+        let version = store.configurationVersion
+        let sentQuoteIDs = Set(fileQuotes.map(\.id))
         onSubmitted()
 
         // 未连接 / 断网 / 附件尚未上传完成时，直接写入本地待发件箱，连上或补传完自动发送。
@@ -661,8 +670,10 @@ struct CodeSessionComposerHost: View {
                 text: text,
                 mode: mode,
                 attachments: attachments,
+                fileQuotes: fileQuotes,
                 status: .waitingForConnection
             )
+            store.removeFileQuotes(sentQuoteIDs, for: sessionID)
             return
         }
 
@@ -679,7 +690,10 @@ struct CodeSessionComposerHost: View {
         }
         Task {
             defer { isSending = false }
-            if await store.sendMessage(text, mode: mode, attachments: attachments) {
+            let accepted = await store.sendMessage(text, mode: mode, attachments: attachments, fileQuotes: fileQuotes)
+            guard store.configurationVersion == version, store.activeSession?.id == sessionID else { return }
+            if accepted {
+                store.removeFileQuotes(sentQuoteIDs, for: sessionID)
                 if keepsComposer {
                     cancelAllAttachmentUploads()
                     draft = ""
@@ -702,8 +716,10 @@ struct CodeSessionComposerHost: View {
                     text: text,
                     mode: mode,
                     attachments: attachments,
+                    fileQuotes: fileQuotes,
                     status: .waitingForConnection
                 )
+                store.removeFileQuotes(sentQuoteIDs, for: sessionID)
                 return
             }
             // 其他业务错误把内容还回输入框，不用用户重打。
@@ -761,6 +777,41 @@ struct CodeSessionComposerHost: View {
                 Label("暂存箱（\(store.stashedPrompts.count)）", image: "ClaudeIconNote")
             }
         }
+    }
+
+    private func fileQuoteStrip(_ quotes: [CodeFileQuote]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(quotes) { quote in
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.quote")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                        Text(quote.label)
+                            .font(BoardFont.sans(12))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                        Button {
+                            store.removeFileQuotes([quote.id], for: sessionID)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(5)
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除引用 \(quote.label)")
+                        .disabled(isSending)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(ClaudePalette.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(ClaudePalette.border, lineWidth: 0.5))
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.vertical, 4)
     }
 
     private var attachmentStrip: some View {

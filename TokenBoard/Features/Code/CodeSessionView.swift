@@ -734,11 +734,17 @@ struct CodeSessionView: View {
         .background {
             Color.clear
                 .sheet(item: $previewPath) { target in
-                    MacFilePreviewSheet(path: target.path)
-                        .presentationDragIndicator(.visible)
-                        .presentationCornerRadius(32)
+                    let version = store.configurationVersion
+                    let root = session?.readOnly == true ? nil : session?.cwd
+                    MacFilePreviewSheet(path: target.path, quoteRoot: root) { quote in
+                        guard let root, store.activeSession?.cwd == root else { return false }
+                        return store.addFileQuote(quote, sessionID: sessionID, version: version)
+                    }
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(32)
                 }
         }
+        .onChange(of: store.configurationVersion) { _, _ in previewPath = nil }
         .background {
             Color.clear
                 .fullScreenCover(item: $previewImage) { item in

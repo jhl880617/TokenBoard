@@ -176,7 +176,16 @@ struct T3ReconnectChecks {
                     "schedule": .object(["type": .string("fixed_time"), "timeOfDay": .string("09:00")])]))
             try await backend.saveScheduledTask(original: original, title: "After", prompt: "Neutral fixture",
                 projectID: "project", schedule: .object(["type": .string("fixed_time"), "timeOfDay": .string("09:30")]))
-            print("模型、拒绝反馈幂等回执和定时编辑保留服务端参数通过")
+            let source = "not included\nneutral line\nnot included"
+            let range = (source as NSString).range(of: "neutral")
+            guard let quote = CodeFileQuote.select(relativePath: "src/fixture.txt", source: source, range: range) else {
+                preconditionFailure("test source range was resolvable")
+            }
+            try await backend.sendMessage(
+                CodePendingSubmission(sessionID: "focused", text: "Explain", mode: "queue", fileQuotes: [quote]),
+                expectedHost: "fixture"
+            )
+            print("模型、拒绝反馈、定时编辑和文件引用的真实传输格式通过")
             return
         }
         if mode == "protocol" {

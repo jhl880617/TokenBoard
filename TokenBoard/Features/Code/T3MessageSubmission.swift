@@ -3,8 +3,12 @@ import Foundation
 /// The same user action must have the same IDs and wire intent after reconnect or app restart.
 enum T3MessageSubmission {
     static func payload(for entry: CodePendingSubmission) -> CodeJSONValue? {
+        let quotes = entry.fileQuotes ?? []
         guard entry.deliveryProtocol == 1, !entry.sessionID.isEmpty,
-              !entry.text.isEmpty || !entry.attachments.isEmpty else { return nil }
+              quotes.count <= CodeFileQuote.limitPerMessage, quotes.allSatisfy(\.isValid),
+              Set(quotes.map(\.id)).count == quotes.count,
+              !entry.text.isEmpty || !entry.attachments.isEmpty || !quotes.isEmpty else { return nil }
+        let text = ([entry.text].filter { !$0.isEmpty } + quotes.map(\.reference)).joined(separator: "\n\n")
         let id = entry.id.uuidString.lowercased()
         var attachments: [CodeJSONValue] = []
         for attachment in entry.attachments {
@@ -26,10 +30,13 @@ enum T3MessageSubmission {
             "creationSource": .string("mobile"),
             "threadId": .string(entry.sessionID),
             "messageId": .string(id),
-            "text": .string(entry.text),
+            "text": .string(text),
             "attachments": .array(attachments),
             "dispatchMode": .object(["type": .string(entry.mode == "queue" ? "queue_after_active" : "start_immediately")]),
         ]
+        if !quotes.isEmpty {
+            payload["context"] = .object(["version": .int(1), "records": .array(quotes.map(\.record))])
+        }
         switch entry.mode {
         case "queue", "start":
             break
@@ -41,7 +48,7 @@ enum T3MessageSubmission {
         }
         let firstLine = entry.text.split(whereSeparator: \.isNewline).first
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        let seed = firstLine.isEmpty ? (entry.attachments.first?.name ?? "") : firstLine
+        let seed = firstLine.isEmpty ? (entry.attachments.first?.name ?? quotes.first?.label ?? "") : firstLine
         if !seed.isEmpty {
             // The server only uses the seed for a first message in an unnamed thread.
             payload["titleSeed"] = .string(seed.count > 80 ? String(seed.prefix(79)) + "…" : seed)
@@ -77,6 +84,39 @@ enum T3OutboxJournal {
         try JSONEncoder().encode(entries).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
         try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        #endif
+    }
+}
+
+enum T3FileQuoteDraftJournal {
+    static func fileURL(scope: String) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TokenBoardQuoteDrafts", isDirectory: true)
+            .appendingPathComponent(scope + ".json")
+    }
+
+    static func load(scope: String) -> [String: [CodeFileQuote]] {
+        let url = fileURL(scope: scope)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 3_000_000,
+              let data = try? Data(contentsOf: url), data.count <= 3_000_000,
+              let drafts = try? JSONDecoder().decode([String: [CodeFileQuote]].self, from: data) else { return [:] }
+        return drafts.mapValues { Array($0.filter(\.isValid).prefix(CodeFileQuote.limitPerMessage)) }
+    }
+
+    static func save(_ drafts: [String: [CodeFileQuote]], scope: String) throws {
+        let url = fileURL(scope: scope)
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(drafts)
+        guard data.count <= 3_000_000 else { throw CocoaError(.fileWriteOutOfSpace) }
+        #if os(iOS)
+        var location = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? location.setResourceValues(values)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: .atomic)
         #endif
     }
 }

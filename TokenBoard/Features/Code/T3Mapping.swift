@@ -170,7 +170,7 @@ enum T3Mapping {
         let parsed = role == "user"
             ? parseAutomationUserMessage(
                 id: id,
-                text: rawText,
+                text: CodeFileQuote.displayText(rawText, context: message.field("context")),
                 scheduledTaskId: message.t3String("scheduledTaskId"),
                 createdBy: message.t3String("createdBy")
             )
@@ -354,7 +354,7 @@ enum T3Mapping {
             let attachments = item.t3Array("attachments").compactMap(attachment)
             let parsed = parseAutomationUserMessage(
                 id: id,
-                text: item.t3String("text") ?? "",
+                text: CodeFileQuote.displayText(item.t3String("text") ?? "", context: item.field("context")),
                 scheduledTaskId: item.t3String("scheduledTaskId"),
                 createdBy: item.t3String("createdBy")
             )
@@ -1707,13 +1707,18 @@ enum T3Mapping {
                 let text = message.field("context")?.field("guest")?.t3String("text")
                     ?? message.t3String("text")
                     ?? ""
+                let context = message.field("context")
+                let references = CodeFileQuote.references(in: text, context: context)
+                let plain = references.reduce(text) { $0.replacingOccurrences(of: $1.reference, with: "") }
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 return CodeQueuedRun(
                     id: id,
-                    text: text,
+                    text: CodeFileQuote.displayText(text, context: context),
                     requestedAt: run.t3String("requestedAt") ?? message.t3String("createdAt") ?? "",
                     queuePosition: run.t3Int("queuePosition"),
                     isHeld: run.t3Bool("queueHeld") == true,
-                    attachmentCount: message.t3Array("attachments").count
+                    attachmentCount: message.t3Array("attachments").count,
+                    editableText: references.isEmpty ? nil : plain
                 )
             }
     }

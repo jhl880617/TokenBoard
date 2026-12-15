@@ -910,6 +910,7 @@ struct CodeQueuedRun: Codable, Identifiable, Hashable, Sendable {
     let queuePosition: Int?
     let isHeld: Bool
     let attachmentCount: Int
+    var editableText: String? = nil
 }
 
 enum T3QueueChange: Sendable {
@@ -970,6 +971,88 @@ enum CodePendingSubmissionStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// An immutable, user-selected workspace excerpt. The source is never read
+/// again, and the wire payload never contains the absolute workspace path.
+struct CodeFileQuote: Codable, Identifiable, Hashable, Sendable {
+    let id: UUID
+    let filePath: String
+    let firstLine: Int
+    let lastLine: Int
+    let excerpt: String
+
+    static let limitPerMessage = 5
+    static let sourceByteLimit = 1_048_576
+    static let excerptUTF16Limit = 32_000
+
+    static func select(relativePath: String, source: String, range: NSRange) -> Self? {
+        guard source.utf8.count <= sourceByteLimit else { return nil }
+        let original = source as NSString
+        guard range.location != NSNotFound, range.location >= 0, range.length > 0,
+              range.location < original.length, range.length <= original.length - range.location else { return nil }
+        let first = original.lineRange(for: NSRange(location: range.location, length: 0))
+        let last = original.lineRange(for: NSRange(location: range.location + range.length - 1, length: 0))
+        let length = NSMaxRange(last) - first.location
+        guard length > 0, length <= excerptUTF16Limit + 2 else { return nil }
+        var excerpt = original.substring(with: NSRange(location: first.location, length: length))
+        if excerpt.last?.isNewline == true { excerpt.removeLast() }
+        let firstLine = original.substring(to: first.location).reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+        let lastLine = excerpt.reduce(firstLine) { $0 + ($1.isNewline ? 1 : 0) }
+        let quote = Self(id: UUID(), filePath: relativePath, firstLine: firstLine, lastLine: lastLine, excerpt: excerpt)
+        return quote.isValid ? quote : nil
+    }
+
+    var isValid: Bool {
+        guard !filePath.isEmpty, !filePath.hasPrefix("/"), filePath.utf16.count <= 2_048,
+              !filePath.utf8.contains(0), !filePath.contains(where: \.isNewline),
+              !filePath.split(separator: "/").contains(".."), !filePath.split(separator: "/").contains("."),
+              firstLine > 0, lastLine >= firstLine, lastLine < Int.max, lastLine - firstLine < 500,
+              !excerpt.isEmpty, excerpt.utf16.count <= Self.excerptUTF16Limit else { return false }
+        return excerpt.filter(\.isNewline).count == lastLine - firstLine
+    }
+
+    var lineLabel: String { firstLine == lastLine ? "L\(firstLine)" : "L\(firstLine) to L\(lastLine)" }
+
+    var label: String {
+        let name = filePath.split(separator: "/").last.map(String.init) ?? "File"
+        let cleaned = String(name.prefix(64).map { ["[", "]", "<", ">", "\\"].contains($0) || $0.isNewline ? " " : $0 })
+        let safeName = cleaned.utf16.count > 150 ? "File" : cleaned
+        return "\(safeName) \(lineLabel)"
+    }
+
+    var contextID: String { id.uuidString.lowercased() }
+    var reference: String { "[\(label)](t3-context://v1/review-comment/\(contextID))" }
+
+    var record: CodeJSONValue {
+        let ext = (filePath as NSString).pathExtension.lowercased().prefix(24)
+        let language = !ext.isEmpty && ext.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+            ? String(ext) : "text"
+        return .object([
+            "version": .int(1), "contextId": .string(contextID), "kind": .string("review-comment"),
+            "label": .string(label), "sectionId": .string("file:" + filePath), "sectionTitle": .string("File excerpt"),
+            "filePath": .string(filePath), "startIndex": .int(firstLine - 1), "endIndex": .int(lastLine - 1),
+            "rangeLabel": .string(lineLabel), "text": .string(""), "diff": .string(excerpt),
+            "fenceLanguage": .string(language),
+        ])
+    }
+
+    static func references(in text: String, context: CodeJSONValue?) -> [(reference: String, label: String)] {
+        (context?.t3Array("records") ?? []).prefix(200).compactMap { record in
+            guard record.t3String("kind") == "review-comment",
+                  record.t3String("sectionId")?.hasPrefix("file:") == true,
+                  let id = record.t3String("contextId"), id.count <= 128,
+                  let label = record.t3String("label"), label.count <= 200 else { return nil }
+            let reference = "[\(label)](t3-context://v1/review-comment/\(id))"
+            return text.contains(reference) ? (reference, label) : nil
+        }
+    }
+
+    static func displayText(_ text: String, context: CodeJSONValue?) -> String {
+        references(in: text, context: context).reduce(text) {
+            $0.replacingOccurrences(of: $1.reference, with: "文件摘录：\($1.label)")
+        }
+    }
+}
+
 /// 离线 / 未连接 / 附件尚未上传完成时的本地待发件箱条目，连上 T3 后自动补发。
 struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
@@ -977,6 +1060,7 @@ struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
     var text: String
     var mode: String
     var attachments: [CodeAttachmentUpload]
+    var fileQuotes: [CodeFileQuote]? = nil
     var status: CodePendingSubmissionStatus
     let createdAt: Date
     // Optional for decoding pre-idempotency queues. Never replay those automatically.
@@ -988,6 +1072,7 @@ struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
         text: String,
         mode: String,
         attachments: [CodeAttachmentUpload] = [],
+        fileQuotes: [CodeFileQuote] = [],
         status: CodePendingSubmissionStatus = .waitingForConnection,
         createdAt: Date = Date()
     ) {
@@ -996,6 +1081,7 @@ struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
         self.text = text
         self.mode = mode
         self.attachments = attachments
+        self.fileQuotes = fileQuotes.isEmpty ? nil : fileQuotes
         self.status = status
         self.createdAt = createdAt
         self.deliveryProtocol = 1

@@ -238,6 +238,14 @@ class Host(BaseHTTPRequestHandler):
                                 "reasoningEffort": "low", "speed": "fast"}
                         elif payload.get("type") == "runtime-request.respond":
                             assert payload["decision"] == "decline" and payload["feedback"] == "fixture only"
+                        elif payload.get("type") == "message.dispatch":
+                            context = payload["context"]
+                            assert context["version"] == 1 and len(context["records"]) == 1
+                            record = context["records"][0]
+                            assert record["kind"] == "review-comment" and record["filePath"] == "src/fixture.txt"
+                            assert record["diff"] == "neutral line" and record["startIndex"] == record["endIndex"] == 1
+                            assert f"t3-context://v1/review-comment/{record['contextId']}" in payload["text"]
+                            assert payload["attachments"] == []
                         elif tag == "scheduledTasks.upsert":
                             assert payload["requireExisting"] and not payload["enabled"] and payload["creationSource"] == "web"
                             assert payload["modelSelection"]["instanceId"] == "gateway"
@@ -374,7 +382,7 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].shell_count, 2)
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
-                self.assertEqual(len(servers[0].mutations), 3)
+                self.assertEqual(len(servers[0].mutations), 4)
                 self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])

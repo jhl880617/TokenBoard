@@ -107,6 +107,7 @@ struct T3TransportChecks {
         orderedHistoryPages()
         queueMovesAndVisibility()
         try sparseShell()
+        try fileQuoteContext()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -523,6 +524,43 @@ struct T3TransportChecks {
         }
         precondition(patchBytes < fullBytes && T3ShellWire.applyPatch(.object(["id": .string("other")]), base: full, id: "thread") == nil)
         print("sparse shell replay: 120 matched rows, full \(fullBytes) bytes, sparse \(patchBytes) bytes")
+    }
+
+    private static func fileQuoteContext() throws {
+        let file = "outside\r\nvar emoji = \"🧪\"\r\nprint(emoji)\r\nnot quoted"
+        let input = file as NSString
+        let begin = input.range(of: "🧪").location
+        let end = NSMaxRange(input.range(of: "print"))
+        let range = NSRange(location: begin, length: end - begin)
+        guard let quote = CodeFileQuote.select(relativePath: "src/test[fixture].swift", source: file, range: range) else {
+            preconditionFailure("expected one source excerpt")
+        }
+        precondition(quote.firstLine == 2 && quote.lastLine == 3)
+        precondition(quote.excerpt == "var emoji = \"🧪\"\r\nprint(emoji)")
+        precondition(!quote.label.contains("[") && !quote.label.contains("]"))
+        precondition(CodeFileQuote.select(relativePath: "../test.swift", source: file, range: range) == nil)
+        precondition(CodeFileQuote.select(relativePath: "/Users/fixture/test.swift", source: file, range: range) == nil)
+        precondition(CodeFileQuote.select(relativePath: "src/test.swift", source: file,
+                                          range: NSRange(location: begin, length: 0)) == nil)
+        let long = String(repeating: "x", count: CodeFileQuote.excerptUTF16Limit + 3)
+        precondition(CodeFileQuote.select(relativePath: "src/large", source: long, range: NSRange(location: 0, length: 1)) == nil)
+
+        let entry = CodePendingSubmission(sessionID: "thread", text: "", mode: "queue", fileQuotes: [quote])
+        let sent = T3MessageSubmission.payload(for: entry)!
+        let context = sent.field("context")
+        let record = context?.t3Array("records").first
+        precondition(sent.t3String("text") == quote.reference && sent.t3Array("attachments").isEmpty)
+        precondition(context?.t3Int("version") == 1 && record?.t3String("kind") == "review-comment")
+        precondition(record?.t3String("filePath") == "src/test[fixture].swift")
+        precondition(record?.t3Int("startIndex") == 1 && record?.t3Int("endIndex") == 2)
+        precondition(record?.t3String("diff") == quote.excerpt)
+        let line = CodeFileQuote.displayText(sent.t3String("text") ?? "", context: context)
+        precondition(line.hasPrefix("文件摘录：") && !line.contains("t3-context:"))
+        var restored = try JSONDecoder().decode(CodePendingSubmission.self, from: JSONEncoder().encode(entry))
+        restored.restoreForDelivery()
+        precondition(T3MessageSubmission.payload(for: restored) == sent, "retry changes neither the quote nor its message ID")
+        restored.fileQuotes?.append(quote)
+        precondition(T3MessageSubmission.payload(for: restored) == nil, "duplicate context IDs cannot be submitted")
     }
 
     private static func cancellationAndOversize() async throws {
