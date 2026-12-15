@@ -1437,31 +1437,49 @@ final class CodeStore {
             if sessionLoadGeneration == generation { isLoadingOlderHistory = false }
         }
         do {
-            let page = try await T3CodeBackend.shared.loadOlderHistory(sessionId: sid)
-            guard source === diskCache, activeSession?.id == sid,
-                  sessionLoadGeneration == generation, !Task.isCancelled else { return }
-            flushPendingDeltas()
-            let merged = T3HistoryMerge.prepend(page.items, to: timeline)
-            let revision = timelineRevision
-            let fileRoot = activeSession?.cwd
-            let groups = await Task.detached(priority: .userInitiated) {
-                Self.buildAndPrewarmGroups(items: merged, fileRoot: fileRoot, prewarmTailGroups: 0)
-            }.value
-            guard source === diskCache, activeSession?.id == sid,
-                  sessionLoadGeneration == generation, !Task.isCancelled else { return }
-            flushPendingDeltas()
-            // A new stream frame may have arrived while layout data was built.
-            if revision == timelineRevision {
-                setTimeline(merged, prebuiltGroups: groups)
-            } else {
-                let latest = T3HistoryMerge.prepend(page.items, to: timeline)
-                if latest != timeline { setTimeline(latest, prebuiltGroups: nil) }
+            let host = Self.currentHost
+            let page = try await T3CodeBackend.shared.loadOlderHistory(
+                sessionId: sid, oldestVisibleID: timeline.first?.id, expectedHost: host
+            )
+            var attempts = 0
+            while true {
+                guard source === diskCache, activeSession?.id == sid, Self.currentHost == host,
+                      sessionLoadGeneration == generation, !Task.isCancelled else { return }
+                flushPendingDeltas()
+                let revision = timelineRevision
+                let snapshot = timeline
+                let head = timelineGroups.first
+                let work = Task.detached(priority: .userInitiated) {
+                    T3PreparedHistory(page: page.items, current: snapshot, head: head)
+                }
+                let prepared = await withTaskCancellationHandler(operation: {
+                    await work.value
+                }, onCancel: { work.cancel() })
+                guard source === diskCache, activeSession?.id == sid, Self.currentHost == host,
+                      sessionLoadGeneration == generation, !Task.isCancelled else { return }
+                flushPendingDeltas()
+                switch prepared.apply(current: timeline, groups: timelineGroups,
+                                      index: timelineGroupIndex, revisionUnchanged: revision == timelineRevision) {
+                case .ready(let items, let groups):
+                    setTimeline(items, prebuiltGroups: groups)
+                case .unchanged:
+                    break
+                case .needsPreparation:
+                    // A very unusual overlap may keep moving during a live turn. Wait
+                    // briefly and retry against the actual head, without blocking rendering.
+                    attempts += 1
+                    try await Task.sleep(for: .milliseconds(min(400, attempts * 80)))
+                    continue
+                }
+                break
             }
             hasMoreHistory = page.hasMore
             storeInRAMCache(id: sid, items: timeline, groups: timelineGroups, hasMore: page.hasMore)
             persistSessionRecord(id: sid, session: activeSession, timeline: timeline, hasMore: page.hasMore)
         } catch T3CodeError.disconnected {
             // An in-flight history request can become stale during a route handover.
+        } catch is CancellationError {
+            // Leaving a Code conversation isn't a load error.
         } catch {
             if activeSession?.id == sid, sessionLoadGeneration == generation {
                 sessionError = error.localizedDescription

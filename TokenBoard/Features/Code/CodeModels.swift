@@ -827,7 +827,7 @@ struct CodeTimelineGroupIndex: Sendable {
             if offsetsByID[old.id] == offset { offsetsByID[old.id] = nil }
             offsetsByID[item.id] = offset
         }
-        if sameSummaryInputs(old, item) {
+        if Self.sameSummaryInputs(old, item) {
             groups[group].items[index] = item
         } else {
             var rows = groups[group].items
@@ -837,14 +837,14 @@ struct CodeTimelineGroupIndex: Sendable {
         return true
     }
 
-    private func sameSummaryInputs(_ a: CodeTimelineItem, _ b: CodeTimelineItem) -> Bool {
+    static func sameSummaryInputs(_ a: CodeTimelineItem, _ b: CodeTimelineItem) -> Bool {
         a.id == b.id && a.role == b.role && a.itemKind == b.itemKind &&
         a.phase == b.phase && a.delivery == b.delivery && a.runId == b.runId &&
         a.timestamp == b.timestamp && a.durationMs == b.durationMs && a.toolCall == b.toolCall &&
         a.thinking.isEmpty == b.thinking.isEmpty && hasText(a.text) == hasText(b.text)
     }
 
-    private func hasText(_ text: String) -> Bool {
+    private static func hasText(_ text: String) -> Bool {
         text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
     }
 }

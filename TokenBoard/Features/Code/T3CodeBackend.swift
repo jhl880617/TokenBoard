@@ -131,6 +131,19 @@ actor T3CodeBackend {
         var queuedRuns: [CodeQueuedRun] = []
     }
 
+    private struct HistoryDownloadKey: Hashable {
+        let subscription: UUID
+        let snapshotRevision: UUID
+        let cursor: String
+    }
+
+    private struct HistoryDownload {
+        let id: UUID
+        let task: Task<CodeJSONValue, Error>
+    }
+
+    private var historyDownloads: [HistoryDownloadKey: HistoryDownload] = [:]
+
     /// 短连接 HTTP 会话：用于票据竞速、附件上传下载与历史分页，避免死连接长时间阻塞。
     private static func makeHTTPSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
@@ -907,6 +920,8 @@ actor T3CodeBackend {
         hasShellSnapshot = false
         config = nil
         failWaiters(with: T3CodeError.disconnected)
+        for download in historyDownloads.values { download.task.cancel() }
+        historyDownloads.removeAll()
         for (_, state) in threadStreams {
             state.task?.cancel()
             for consumer in state.consumers.values { consumer.finish(throwing: T3CodeError.disconnected) }
@@ -1155,6 +1170,7 @@ actor T3CodeBackend {
 
     private func startThreadSubscription(_ threadId: String, existing: Feed? = nil) {
         guard let client else { return }
+        if let previous = threadStreams[threadId]?.subscription { cancelHistoryDownloads(subscription: previous) }
         let subscription = UUID()
         let acceptsTextDeltas = threadStreams[threadId]?.acceptsTextDeltas ?? true
         let task = Task { [weak self] in
@@ -1176,23 +1192,13 @@ actor T3CodeBackend {
     private func threadStreamEnded(_ threadId: String, subscription: UUID) {
         guard let state = threadStreams[threadId], state.subscription == subscription else { return }
         threadStreams.removeValue(forKey: threadId)
+        cancelHistoryDownloads(subscription: subscription)
         failThreadWaiters(for: threadId, with: T3CodeError.disconnected)
         for consumer in state.consumers.values { consumer.finish(throwing: T3CodeError.disconnected) }
     }
 
     private func insert(_ item: CodeJSONValue, into state: inout ThreadStream) {
-        guard let id = item.t3String("id") else { return }
-        let isNew = state.items[id] == nil
-        state.items[id] = item
-        guard isNew else { return }
-        let ordinal = item.t3Int("ordinal") ?? Int.max
-        // 常规增量按序到达，只有补历史或乱序事件才需要查找插入点。
-        if let last = state.order.last, (state.items[last]?.t3Int("ordinal") ?? Int.max) > ordinal {
-            let index = state.order.firstIndex { (state.items[$0]?.t3Int("ordinal") ?? Int.max) > ordinal }
-            state.order.insert(id, at: index ?? state.order.endIndex)
-        } else {
-            state.order.append(id)
-        }
+        T3TurnItemOrder.upsert(item, items: &state.items, order: &state.order)
     }
 
     private func handleThreadValue(threadId: String, subscription: UUID, value: CodeJSONValue) {
@@ -1211,6 +1217,7 @@ actor T3CodeBackend {
 
         switch kind {
         case "snapshot":
+            cancelHistoryDownloads(subscription: subscription)
             let snapshotWrapper = value.field("snapshot")
             let projection = value.field("projection")
                 ?? snapshotWrapper?.field("projection")
@@ -1225,16 +1232,14 @@ actor T3CodeBackend {
                 ?? (cursor != nil)
             state.historyCursor = cursor
             state.hasMoreHistory = hasMore
-            state.items.removeAll()
-            state.order.removeAll()
+            T3TurnItemOrder.snapshot(
+                projection.t3Array("turnItems") + projection.t3Array("visibleTurnItems").compactMap { $0.field("item") },
+                items: &state.items, order: &state.order
+            )
             state.messages.removeAll()
             state.plans.removeAll()
             state.runs.removeAll()
             state.runtimeRequests.removeAll()
-            for item in projection.t3Array("turnItems") { insert(item, into: &state) }
-            for wrapper in projection.t3Array("visibleTurnItems") {
-                if let item = wrapper.field("item") { insert(item, into: &state) }
-            }
             for message in projection.t3Array("messages") {
                 if let id = message.t3String("id") { state.messages[id] = message }
             }
@@ -1611,17 +1616,23 @@ actor T3CodeBackend {
         )
     }
 
-    private func timelineItems(threadId: String, state: ThreadStream) -> [CodeTimelineItem] {
+    private func timelineItems(
+        threadId: String, state: ThreadStream, ids: ArraySlice<String>? = nil
+    ) -> [CodeTimelineItem] {
         let engine = engineName(threadId: threadId, state: state)
-        let ordered = state.order.compactMap { state.items[$0] }
-        // T3 自己只用 turn item 构建对话流（见 t3code packages/client-runtime/src/work-log/threadFeed.ts）；
-        // 再叠加 messages 会让同一条用户消息出现两个气泡。只有完全没有 item 时才回退到 messages。
-        guard !ordered.isEmpty else {
+        // T3 renders turn items, not a second overlapping stream of messages.
+        // The message projection is only a compatibility fallback.
+        guard !state.order.isEmpty else {
             return state.messages.values
                 .compactMap { T3Mapping.messageEntry($0, engine: engine)?.item }
                 .sorted { $0.timestamp < $1.timestamp }
         }
-        return ordered.compactMap { timelineEntry($0, threadId: threadId, state: state)?.item }
+        let selection = threadRow(threadId)?.field("modelSelection")
+            ?? state.projection?.field("thread")?.field("modelSelection")
+        let model = T3Mapping.modelFullId(selection: selection)
+        return (ids ?? state.order[...]).compactMap { id in
+            state.items[id].flatMap { T3Mapping.timelineEntry($0, model: model, engine: engine)?.item }
+        }
     }
 
     private func sessionSummary(threadId: String, state: ThreadStream?) -> CodeSessionSummary? {
@@ -2263,8 +2274,9 @@ actor T3CodeBackend {
                 $0.role == "user" || $0.isPrimaryAssistantText || $0.itemKind == "proposed_plan"
             }.count
             if visibleCount < 8 {
+                let host = pairedHostKey
                 Task { [weak self] in
-                    await self?.backfillThinInitialTimelineAndSync(threadId: id, maxPages: 2)
+                    await self?.backfillThinInitialTimelineAndSync(threadId: id, expectedHost: host, maxPages: 2)
                 }
             }
         }
@@ -2272,35 +2284,47 @@ actor T3CodeBackend {
     }
 
     /// 当有界快照里的近期工作步数很多、挤得主对话只有 1~2 条可见气泡时，在后台静默向前补拉历史并推送同步，不再阻塞首屏打开。
-    private func backfillThinInitialTimelineAndSync(threadId: String, maxPages: Int = 2) async {
+    private func backfillThinInitialTimelineAndSync(threadId: String, expectedHost: String, maxPages: Int = 2) async {
         var didLoadAny = false
         for _ in 0..<maxPages {
-            guard let state = threadStreams[threadId], state.hasMoreHistory else { break }
+            guard expectedHost == pairedHostKey, activeHostKey == expectedHost,
+                  let state = threadStreams[threadId], state.hasMoreHistory else { break }
             let visibleCount = timelineItems(threadId: threadId, state: state).filter {
                 $0.role == "user" || $0.isPrimaryAssistantText || $0.itemKind == "proposed_plan"
             }.count
             if visibleCount >= 8 { break }
             let beforeCount = state.items.count
-            guard let (_, hasMore) = try? await loadOlderHistory(sessionId: threadId) else { break }
+            guard let (_, hasMore) = try? await loadOlderHistory(sessionId: threadId, expectedHost: expectedHost) else { break }
             if (threadStreams[threadId]?.items.count ?? 0) > beforeCount {
                 didLoadAny = true
             }
             if !hasMore { break }
         }
-        if didLoadAny, let state = threadStreams[threadId], !state.consumers.isEmpty {
+        if didLoadAny, expectedHost == pairedHostKey, activeHostKey == expectedHost,
+           let state = threadStreams[threadId], !state.consumers.isEmpty {
             emitTimelineSync(threadId: threadId, state: state)
         }
     }
 
-    func loadOlderHistory(sessionId: String) async throws -> (items: [CodeTimelineItem], hasMore: Bool) {
+    func loadOlderHistory(
+        sessionId: String, oldestVisibleID: String? = nil, expectedHost: String? = nil
+    ) async throws -> (items: [CodeTimelineItem], hasMore: Bool) {
+        let host = expectedHost ?? pairedHostKey
+        try Task.checkCancellation()
+        guard host == pairedHostKey else { throw T3CodeError.disconnected }
         try await ensureConnected()
+        guard host == pairedHostKey, activeHostKey == host else { throw T3CodeError.disconnected }
         try await ensureThread(sessionId)
-        guard let source = client, let baseURL = activeBaseURL,
-              let initialState = threadStreams[sessionId] else {
+        try Task.checkCancellation()
+        guard host == pairedHostKey, activeHostKey == host, let source = client, let baseURL = activeBaseURL,
+              let initial = threadStreams[sessionId].map({
+                  (cursor: $0.historyCursor, more: $0.hasMoreHistory, subscription: $0.subscription, revision: $0.snapshotRevision)
+              }) else {
             throw T3CodeError.disconnected
         }
-        guard initialState.hasMoreHistory, let cursor = initialState.historyCursor, !cursor.isEmpty else {
-            return (timelineItems(threadId: sessionId, state: initialState), false)
+        guard initial.more, let cursor = initial.cursor, !cursor.isEmpty else {
+            guard let state = threadStreams[sessionId] else { throw T3CodeError.disconnected }
+            return (historyRows(threadId: sessionId, state: state, oldestVisibleID: oldestVisibleID), false)
         }
         let segmentCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
         let threadPrefix = baseURL.appendingPathComponent("api/orchestration/threads")
@@ -2321,39 +2345,86 @@ actor T3CodeBackend {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let detail = String(data: data, encoding: .utf8) ?? ""
-            throw T3CodeError.httpStatus(code, detail)
+        let key = HistoryDownloadKey(subscription: initial.subscription, snapshotRevision: initial.revision, cursor: cursor)
+        let page: CodeJSONValue
+        do {
+            page = try await downloadHistory(request, key: key)
+        } catch {
+            try Task.checkCancellation()
+            guard client === source, pairedHostKey == host,
+                  threadStreams[sessionId]?.subscription == initial.subscription,
+                  threadStreams[sessionId]?.snapshotRevision == initial.revision else {
+                throw T3CodeError.disconnected
+            }
+            throw error
         }
-        let page = try JSONDecoder().decode(CodeJSONValue.self, from: data)
         try Task.checkCancellation()
-        guard client === source, var state = threadStreams[sessionId],
-              state.subscription == initialState.subscription,
-              state.snapshotRevision == initialState.snapshotRevision else {
+        guard client === source, activeHostKey == host, pairedHostKey == host,
+              let current = threadStreams[sessionId].map({
+                  (cursor: $0.historyCursor, more: $0.hasMoreHistory, subscription: $0.subscription, revision: $0.snapshotRevision)
+              }),
+              current.subscription == initial.subscription, current.revision == initial.revision else {
             throw T3CodeError.disconnected
         }
-        // A second read can finish first. Do not roll its cursor back.
-        guard state.historyCursor == cursor else {
-            return (timelineItems(threadId: sessionId, state: state), state.hasMoreHistory)
+        // No page may roll a cursor back or replace newer live rows.
+        guard current.cursor == cursor else {
+            guard let state = threadStreams[sessionId] else { throw T3CodeError.disconnected }
+            return (timelineItems(threadId: sessionId, state: state), current.more)
         }
         guard let pageItems = page.field("items")?.arrayValue else { throw T3CodeError.invalidResponse }
-        for wrapper in pageItems {
-            let rawItem = wrapper.field("item") ?? wrapper
-            // This HTTP page can predate a live edit/stream update for an overlapping row.
-            if let id = rawItem.t3String("id"), state.items[id] == nil { insert(rawItem, into: &state) }
-        }
-        for message in page.t3Array("messages") {
-            if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }
-        }
         let nextCursor = page.t3String("nextCursor")
         let hasMore = page.t3Bool("hasMoreHistory") ?? (nextCursor != nil)
         if hasMore && (nextCursor == nil || nextCursor == cursor) { throw T3CodeError.invalidResponse }
+        guard var state = threadStreams.removeValue(forKey: sessionId) else { throw T3CodeError.disconnected }
+        let added = T3TurnItemOrder.mergePage(
+            pageItems.map { $0.field("item") ?? $0 }, items: &state.items, order: &state.order
+        )
+        for message in page.t3Array("messages") {
+            if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }
+        }
         state.historyCursor = hasMore ? nextCursor : nil
         state.hasMoreHistory = hasMore
         threadStreams[sessionId] = state
-        return (timelineItems(threadId: sessionId, state: state), state.hasMoreHistory)
+        return (
+            historyRows(threadId: sessionId, state: state, oldestVisibleID: oldestVisibleID, added: added),
+            state.hasMoreHistory
+        )
+    }
+
+    private func downloadHistory(_ request: URLRequest, key: HistoryDownloadKey) async throws -> CodeJSONValue {
+        if let inFlight = historyDownloads[key] { return try await inFlight.task.value }
+        let session = session
+        let id = UUID()
+        let task = Task.detached(priority: .userInitiated) {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw T3CodeError.httpStatus(code, String(data: data, encoding: .utf8) ?? "")
+            }
+            try Task.checkCancellation()
+            return try JSONDecoder().decode(CodeJSONValue.self, from: data)
+        }
+        historyDownloads[key] = HistoryDownload(id: id, task: task)
+        defer { if historyDownloads[key]?.id == id { historyDownloads.removeValue(forKey: key) } }
+        return try await task.value
+    }
+
+    private func cancelHistoryDownloads(subscription: UUID) {
+        let keys = historyDownloads.keys.filter { $0.subscription == subscription }
+        for key in keys { historyDownloads.removeValue(forKey: key)?.task.cancel() }
+    }
+
+    private func historyRows(
+        threadId: String, state: ThreadStream, oldestVisibleID: String?, added: Set<String> = []
+    ) -> [CodeTimelineItem] {
+        // Usual case: the new page is a settled prefix. Return the still-unseen
+        // prefix, including any earlier page committed during a cancelled UI read.
+        // Shared/overlapping history and legacy messages still use the full projection.
+        if let oldestVisibleID, let boundary = state.order.firstIndex(of: oldestVisibleID) {
+            let prefix = state.order[..<boundary]
+            if added.isSubset(of: prefix) { return timelineItems(threadId: threadId, state: state, ids: prefix) }
+        }
+        return timelineItems(threadId: threadId, state: state)
     }
 
     /// 长按预览专用：单次 RPC 拉取线程投影，不建立常驻流订阅。

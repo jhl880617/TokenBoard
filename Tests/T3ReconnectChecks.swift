@@ -130,6 +130,15 @@ struct T3ReconnectChecks {
             let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
             var iterator = stream.makeAsyncIterator()
             while let event = try await iterator.next(), event.type != "timeline_sync" {}
+            async let historyA = backend.loadOlderHistory(
+                sessionId: "focused", oldestVisibleID: "answer", expectedHost: "fixture"
+            )
+            async let historyB = backend.loadOlderHistory(
+                sessionId: "focused", oldestVisibleID: "answer", expectedHost: "fixture"
+            )
+            let history = try await [historyA, historyB]
+            precondition(history.allSatisfy { !$0.hasMore && $0.items.first?.id == "older" })
+            precondition(history.contains { $0.items.map(\.id) == ["older"] })
             _ = try await backend.fetchUsageSummary(payload: .object([:]))
             var sawDelta = false
             while let event = try await iterator.next() {

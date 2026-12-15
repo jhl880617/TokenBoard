@@ -104,6 +104,7 @@ struct T3TransportChecks {
         try await cancellationAndOversize()
         textDeltaAndHistory()
         workingTreeRefresh()
+        orderedHistoryPages()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -420,6 +421,31 @@ struct T3TransportChecks {
         precondition(failed.takeAvailable() == [paths[0]])
         let oldAttempts = (32 + 1) * paths.count
         print("working-tree burst: \(oldAttempts) legacy scheduled reads vs \(started.count) bounded reads; peak \(current.count)")
+    }
+
+    private static func orderedHistoryPages() {
+        func row(_ id: String, _ ordinal: Int?, text: String = "data") -> CodeJSONValue {
+            var row: [String: CodeJSONValue] = ["id": .string(id), "text": .string(text)]
+            if let ordinal { row["ordinal"] = .int(ordinal) }
+            return .object(row)
+        }
+        var items: [String: CodeJSONValue] = [:]
+        var order: [String] = []
+        T3TurnItemOrder.snapshot([
+            row("later", 8), row("live", 5, text: "new"), row("without-ordinal", nil)
+        ], items: &items, order: &order)
+        precondition(order == ["live", "later", "without-ordinal"])
+        let added = T3TurnItemOrder.mergePage([
+            row("equal-first", 5), row("older", 1), row("live", 5, text: "old"),
+            row("equal-second", 5), row("older", 2), row("remaining", nil)
+        ], items: &items, order: &order)
+        precondition(added == ["equal-first", "older", "equal-second", "remaining"])
+        precondition(order == ["older", "live", "equal-first", "equal-second", "later", "without-ordinal", "remaining"])
+        precondition(items["live"]?.t3String("text") == "new" && items["older"]?.t3Int("ordinal") == 1)
+        T3TurnItemOrder.upsert(row("later", 0), items: &items, order: &order)
+        T3TurnItemOrder.upsert(row("equal-first", 5, text: "live edit"), items: &items, order: &order)
+        precondition(order == ["later", "older", "live", "equal-first", "equal-second", "without-ordinal", "remaining"])
+        precondition(items["equal-first"]?.t3String("text") == "live edit")
     }
 
     private static func cancellationAndOversize() async throws {

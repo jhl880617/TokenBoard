@@ -27,6 +27,10 @@ struct T3TimelinePerformanceChecks {
                 n += 1
             }
         }
+        if CommandLine.arguments.contains("--history-only") {
+            historyRebase(initial)
+            return
+        }
         var mutations: [Mutation] = []
         for offset in 0..<changes {
             if offset % 3 == 0 {
@@ -77,8 +81,72 @@ struct T3TimelinePerformanceChecks {
         let new = changed.sorted()[samples/2]
         print("timeline-control: rows=\(initial.count) operations=\(mutations.count) inputJSONBytes=\(bytes), matched outputs in \(samples) repetitions")
         print("timeline-control: baselineMs=\(baseline.map { Int($0) }) incrementalMs=\(changed.map { Int($0) }) median=\(Int(old))→\(Int(new))ms")
+        historyRebase(initial)
         let bridge = roundTripSnapshot(initial)
         print("timeline-bridge: matched \(initial.count) rows, old JSON conversions \(Int(bridge))ms, new conversions 0")
+    }
+
+    private static func historyRebase(_ initial: [CodeTimelineItem]) {
+        let older = (0..<176).map { offset -> CodeTimelineItem in
+            var row = item(id: -176 + offset, role: offset % 8 == 0 ? "user" : "tool", stamp: offset)
+            row.ordinal = -176 + offset
+            return row
+        }
+        let initial = initial.enumerated().map { offset, item -> CodeTimelineItem in
+            var row = item
+            row.ordinal = offset
+            return row
+        }
+        var latest = initial
+        latest[latest.count - 1].text += " latest chunk"
+        let existingGroups = CodeTimelineGroup.build(from: initial)
+        var liveGroups = existingGroups
+        var liveIndex = CodeTimelineGroupIndex(groups: existingGroups)
+        precondition(liveIndex.replace(latest.last!, at: latest.count - 1, groups: &liveGroups))
+
+        let oldStart = ContinuousClock.now
+        let expectedItems = T3HistoryMerge.prepend(older, to: latest)
+        let expectedGroups = CodeTimelineGroup.build(from: expectedItems)
+        let oldIndex = CodeTimelineGroupIndex(groups: expectedGroups)
+        let before = ms(oldStart.duration(to: .now))
+
+        let preparationStart = ContinuousClock.now
+        let prepared = T3PreparedHistory(page: older, current: initial, head: existingGroups.first)
+        let offMain = ms(preparationStart.duration(to: .now))
+        let newStart = ContinuousClock.now
+        let application = prepared.apply(current: latest, groups: liveGroups, index: liveIndex, revisionUnchanged: false)
+        guard case .ready(let actualItems, let actualGroups) = application else {
+            preconditionFailure("settled prefix must rebase over a changed live tail")
+        }
+        let newIndex = CodeTimelineGroupIndex(groups: actualGroups)
+        let after = ms(newStart.duration(to: .now))
+        precondition(actualItems == expectedItems && actualGroups == expectedGroups)
+        precondition(newIndex.offset(for: latest.last!.id) == oldIndex.offset(for: latest.last!.id))
+        print("history-apply: \(initial.count) live rows, \(older.count) older rows, main-path \(Int(before))→\(String(format: "%.2f", after))ms; prepared \(Int(offMain))ms off main; outputs identical")
+
+        let first = item(id: 99_001, role: "assistant", stamp: 7)
+        let previous = item(id: 99_000, role: "tool", stamp: 6)
+        let head = CodeTimelineGroup.build(from: [first])
+        let join = T3PreparedHistory(page: [previous], current: [first], head: head.first)
+        guard case .ready(_, let joined) = join.apply(current: [first], groups: head,
+                           index: CodeTimelineGroupIndex(groups: head), revisionUnchanged: true) else {
+            preconditionFailure("a page ending mid-response must join the first visible response")
+        }
+        precondition(joined == CodeTimelineGroup.build(from: [previous, first]))
+        var changed = first
+        changed.text += " streamed"
+        let textChangedHead = CodeTimelineGroup.build(from: [changed])
+        guard case .ready(_, let streamed) = join.apply(current: [changed], groups: textChangedHead,
+                       index: CodeTimelineGroupIndex(groups: textChangedHead), revisionUnchanged: false) else {
+            preconditionFailure("pure text deltas in a boundary response may reuse its prepared summary")
+        }
+        precondition(streamed == CodeTimelineGroup.build(from: [previous, changed]))
+        changed.phase = "commentary"
+        let structurallyChangedHead = CodeTimelineGroup.build(from: [changed])
+        guard case .needsPreparation = join.apply(current: [changed], groups: structurallyChangedHead,
+                       index: CodeTimelineGroupIndex(groups: structurallyChangedHead), revisionUnchanged: false) else {
+            preconditionFailure("a changed grouping must never be replaced with an older summary")
+        }
     }
 
     private static func roundTripSnapshot(_ rows: [CodeTimelineItem]) -> Double {

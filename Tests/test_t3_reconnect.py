@@ -39,6 +39,23 @@ class Host(BaseHTTPRequestHandler):
     def do_GET(self):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
+            if self.server.mode == "protocol" and self.path.startswith("/api/orchestration/threads/focused/history?"):
+                assert self.path.endswith("cursor=before-answer")
+                if self.headers.get("Authorization") != "Bearer test":
+                    self.send_error(401)
+                    return
+                body = json.dumps({"items": [
+                    {"item": {"id": "older", "type": "user_message", "text": "earlier", "ordinal": 0}},
+                    {"item": {"id": "answer", "type": "assistant_message", "text": "stale", "ordinal": 1}},
+                ], "hasMoreHistory": False, "nextCursor": None}).encode()
+                self.server.history_reads += 1
+                time.sleep(0.12)  # Keep the first read in flight while the other asks for the same cursor.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.server.mode == "protocol" and self.path == "/api/assets/fixture.pdf":
                 if self.headers.get("Authorization") != "Bearer test":
                     self.send_error(401)
@@ -159,6 +176,8 @@ class Host(BaseHTTPRequestHandler):
                         if compressed:
                             subscriptions["thread"] = request_id
                         emit({"kind": "snapshot", "snapshotSequence": 1 if compressed else 4,
+                              "historyCursor": "before-answer" if compressed else None,
+                              "hasMoreHistory": compressed,
                               "projection": {"thread": {"id": "focused"},
                                              "turnItems": [{"id": "answer", "type": "assistant_message",
                                                "text": "🧪" if compressed else "🧪 connected",
@@ -247,11 +266,14 @@ class ReconnectChecks(unittest.TestCase):
                 host.attempts = 0
                 host.mutations = []
                 host.worktree_reads = []
+                host.history_reads = 0
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
             subprocess.run([binary, mode, *(str(s.server_port) for s in servers)],
                            check=True, timeout=35)
+            if mode == "protocol":
+                self.assertEqual(servers[0].history_reads, 1)
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 3)

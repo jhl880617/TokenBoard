@@ -99,3 +99,150 @@ enum T3HistoryMerge {
         return older + current
     }
 }
+
+/// Keeps accepted turn items ordered by the protocol ordinal. Existing items win
+/// over paginated history, which might have been produced before a live edit.
+enum T3TurnItemOrder {
+    static func ordinal(_ value: CodeJSONValue?) -> Int { value?.t3Int("ordinal") ?? Int.max }
+
+    static func snapshot(
+        _ values: [CodeJSONValue], items: inout [String: CodeJSONValue], order: inout [String]
+    ) {
+        items.removeAll(keepingCapacity: true)
+        order.removeAll(keepingCapacity: true)
+        for value in values {
+            guard let id = value.t3String("id") else { continue }
+            if items[id] == nil { order.append(id) }
+            items[id] = value
+        }
+        order = order.enumerated().sorted { lhs, rhs in
+            let a = ordinal(items[lhs.element]), b = ordinal(items[rhs.element])
+            return a == b ? lhs.offset < rhs.offset : a < b
+        }.map(\.element)
+    }
+
+    static func upsert(
+        _ value: CodeJSONValue, items: inout [String: CodeJSONValue], order: inout [String]
+    ) {
+        guard let id = value.t3String("id") else { return }
+        let old = items.updateValue(value, forKey: id)
+        let next = ordinal(value)
+        if let old {
+            guard ordinal(old) != next else { return }
+            if let index = order.firstIndex(of: id) { order.remove(at: index) }
+        }
+        if let last = order.last, ordinal(items[last]) > next {
+            var lo = 0, hi = order.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if ordinal(items[order[mid]]) <= next { lo = mid + 1 } else { hi = mid }
+            }
+            order.insert(id, at: lo)
+        } else {
+            order.append(id)
+        }
+    }
+
+    /// One stable sort of the incoming page and a linear merge; equal ordinals
+    /// keep already-visible rows before new page rows.
+    @discardableResult
+    static func mergePage(
+        _ values: [CodeJSONValue], items: inout [String: CodeJSONValue], order: inout [String]
+    ) -> Set<String> {
+        var incoming: [(id: String, rank: Int, offset: Int)] = []
+        for value in values {
+            guard let id = value.t3String("id"), items[id] == nil else { continue }
+            incoming.append((id, ordinal(value), incoming.count))
+            items[id] = value
+        }
+        guard !incoming.isEmpty else { return [] }
+        incoming.sort { lhs, rhs in lhs.rank == rhs.rank ? lhs.offset < rhs.offset : lhs.rank < rhs.rank }
+        var merged: [String] = []
+        merged.reserveCapacity(order.count + incoming.count)
+        var left = 0, right = 0
+        while left < order.count, right < incoming.count {
+            if ordinal(items[order[left]]) <= incoming[right].rank {
+                merged.append(order[left]); left += 1
+            } else {
+                merged.append(incoming[right].id); right += 1
+            }
+        }
+        merged.append(contentsOf: order[left...])
+        merged.append(contentsOf: incoming[right...].map(\.id))
+        order = merged
+        return Set(incoming.map(\.id))
+    }
+}
+
+/// Prepends the settled prefix without recomputing presentation for the current
+/// conversation. A live tail may change while the older page is being prepared.
+struct T3PreparedHistory {
+    private let prefix: [CodeTimelineItem]
+    private let prefixGroups: [CodeTimelineGroup]
+    private let originalHead: CodeTimelineGroup?
+    private let joinedHead: CodeTimelineGroup?
+    private let fallback: (items: [CodeTimelineItem], groups: [CodeTimelineGroup])?
+
+    init(page: [CodeTimelineItem], current: [CodeTimelineItem], head: CodeTimelineGroup?) {
+        var seen = Set(current.map(\.id))
+        prefix = page.filter { seen.insert($0.id).inserted }
+        if let latest = prefix.last?.ordinal, let first = current.first?.ordinal, latest > first {
+            let full = T3HistoryMerge.prepend(prefix, to: current)
+            fallback = (full, CodeTimelineGroup.build(from: full))
+            prefixGroups = []
+            originalHead = nil
+            joinedHead = nil
+        } else {
+            fallback = nil
+            prefixGroups = CodeTimelineGroup.build(from: prefix)
+            if let ending = prefixGroups.last, ending.isResponse, let head, head.isResponse {
+                originalHead = head
+                joinedHead = CodeTimelineGroup.summarize(ending.items + head.items)
+            } else {
+                originalHead = nil
+                joinedHead = nil
+            }
+        }
+    }
+
+    enum Application {
+        case unchanged
+        case ready([CodeTimelineItem], [CodeTimelineGroup])
+        case needsPreparation
+    }
+
+    func apply(
+        current: [CodeTimelineItem],
+        groups: [CodeTimelineGroup],
+        index: CodeTimelineGroupIndex,
+        revisionUnchanged: Bool
+    ) -> Application {
+        if let fallback {
+            return revisionUnchanged ? .ready(fallback.items, fallback.groups) : .needsPreparation
+        }
+        if prefix.isEmpty { return revisionUnchanged ? .unchanged : .needsPreparation }
+        if !revisionUnchanged,
+           prefix.contains(where: { index.offset(for: $0.id) != nil }) {
+            return .needsPreparation
+        }
+        if let latest = prefix.last?.ordinal, let first = current.first?.ordinal, latest > first {
+            return .needsPreparation
+        }
+        switch (prefixGroups.last?.isResponse == true, groups.first) {
+        case (true, let head?) where head.isResponse:
+            guard let originalHead, var joinedHead else { return .needsPreparation }
+            if head != originalHead {
+                guard head.items.count == originalHead.items.count,
+                      zip(originalHead.items, head.items).allSatisfy({ CodeTimelineGroupIndex.sameSummaryInputs($0.0, $0.1) })
+                else { return .needsPreparation }
+                // Normally only the outer tail is streaming. Even when all visible
+                // items share the boundary response, text chunks can reuse its summary.
+                let preservedCount = joinedHead.items.count - originalHead.items.count
+                joinedHead.items = joinedHead.items.prefix(preservedCount) + head.items
+            }
+            return .ready(prefix + current, prefixGroups.dropLast() + [joinedHead] + groups.dropFirst())
+        default:
+            return .ready(prefix + current, prefixGroups + groups)
+        }
+    }
+}
