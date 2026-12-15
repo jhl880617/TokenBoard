@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 
 /// 轻量通用 JSON 值，确保工具参数与 SSE data 字段不会因 Int/Bool/Array 类型差异解码失败。
 enum CodeJSONValue: Codable, Hashable, Sendable {
@@ -82,6 +81,46 @@ enum CodeJSONValue: Codable, Hashable, Sendable {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
+}
+
+extension CodeJSONValue {
+    var isNull: Bool {
+        if case .null = self { return true }
+        return false
+    }
+
+    var arrayValue: [CodeJSONValue]? {
+        if case .array(let items) = self { return items }
+        return nil
+    }
+
+    var numberValue: Double? {
+        switch self {
+        case .int(let value): return Double(value)
+        case .double(let value): return value
+        default: return nil
+        }
+    }
+
+    func field(_ key: String) -> CodeJSONValue? {
+        guard case .object(let object) = self, let value = object[key], !value.isNull else { return nil }
+        return value
+    }
+
+    func t3String(_ key: String) -> String? { field(key)?.stringValue }
+
+    func t3Int(_ key: String) -> Int? {
+        guard let value = field(key) else { return nil }
+        if let int = value.intValue { return int }
+        if let double = value.numberValue { return Int(exactly: double) }
+        return nil
+    }
+
+    func t3Bool(_ key: String) -> Bool? { field(key)?.boolValue }
+
+    func t3Array(_ key: String) -> [CodeJSONValue] { field(key)?.arrayValue ?? [] }
+
+    func t3Object(_ key: String) -> [String: CodeJSONValue] { field(key)?.objectValue ?? [:] }
 }
 
 enum CodeHarness: String, CaseIterable, Identifiable {
@@ -730,6 +769,8 @@ struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
     var attachments: [CodeAttachmentUpload]
     var status: CodePendingSubmissionStatus
     let createdAt: Date
+    // Optional for decoding pre-idempotency queues. Never replay those automatically.
+    var deliveryProtocol: Int?
 
     init(
         id: UUID = UUID(),
@@ -747,6 +788,15 @@ struct CodePendingSubmission: Codable, Identifiable, Equatable, Sendable {
         self.attachments = attachments
         self.status = status
         self.createdAt = createdAt
+        self.deliveryProtocol = 1
+    }
+
+    mutating func restoreForDelivery() {
+        if deliveryProtocol != 1 {
+            status = .failed("旧版待发消息，请先确认 T3 是否已经收到，再手动重试。")
+        } else if status.isBusy {
+            status = .waitingForConnection
+        }
     }
 }
 

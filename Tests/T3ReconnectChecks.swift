@@ -16,6 +16,8 @@ struct T3Route: Equatable, Sendable {
 enum T3Settings {
     static let isConfigured = true
     static let label = "测试"
+    static let environmentId = "fixture"
+    static let baseURLText = ""
     static let candidateURLs = CommandLine.arguments.dropFirst(2).map { "http://127.0.0.1:" + $0 }
     static let routes = candidateURLs.map { T3Route(url: $0, origin: .discovered) }
     static var lastGoodURL: String?
@@ -84,6 +86,38 @@ struct T3ReconnectChecks {
             let value = try await pending.value
             precondition(value.t3String("result") == "ok")
             print("切网保留在途请求通过")
+            return
+        }
+        if mode == "protocol" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let asset = try await backend.readWorkspaceFile(path: "/workspace/app/fixture.pdf")
+            guard case .bytes(let path, let bytes, let mime, _) = asset else {
+                preconditionFailure("The direct T3 file route should supply a binary asset")
+            }
+            precondition(path == "/workspace/app/fixture.pdf" && mime == "application/pdf")
+            precondition(bytes == Data("%PDF-1.7 mock file".utf8))
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next(), event.type != "timeline_sync" {}
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            var sawDelta = false
+            while let event = try await iterator.next() {
+                if event.type == "text_delta" {
+                    precondition(event.data?.t3String("delta") == " connected")
+                    sawDelta = true
+                }
+                if event.type == "timeline_sync" && sawDelta {
+                    let timeline = event.data?.field("timeline")?.decode(as: [CodeTimelineItem].self)
+                    precondition(timeline?.first?.text == "🧪 connected")
+                    break
+                }
+            }
+            precondition(sawDelta)
+            let stable = await backend.currentLinkPhase()
+            precondition(stable.isConnected)
+            print("直连 T3 文件、UTF-16 增量、错误偏移只恢复当前线程通过")
             return
         }
         if mode == "parallel" {

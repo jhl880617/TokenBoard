@@ -43,8 +43,10 @@ final class CodeStore {
         return nil
     }
     @ObservationIgnored private var suppressTimelineGroupRebuild = false
+    @ObservationIgnored private var timelineRevision: UInt64 = 0
     var timeline: [CodeTimelineItem] = [] {
         didSet {
+            timelineRevision &+= 1
             guard !suppressTimelineGroupRebuild else { return }
             timelineGroups = CodeTimelineGroup.build(from: timeline)
         }
@@ -60,6 +62,8 @@ final class CodeStore {
     private var pendingSubmissionsKey: String { "code.pendingSubmissions.v1" + "." + diskCache.scope }
     private var promptStashKey: String { "code.promptStash.v1" + "." + diskCache.scope }
     @ObservationIgnored private var pendingFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingWriteTask: Task<Bool, Never>?
+    @ObservationIgnored private var pendingRetryCount = 0
     var availableCommands: [CodeSlashCommand] = []
     private var modelCatalog = CodeModelCatalog(models: [], favorites: [])
     func readyEngines(project: String?) -> [CodeEngineStatus] {
@@ -197,12 +201,17 @@ final class CodeStore {
         stashedPrompts = []
         liveDrafts = UserDefaults.standard.dictionary(forKey: draftsKey) as? [String: String] ?? [:]
         draftPreviews = liveDrafts.compactMapValues(Self.makeDraftPreview)
-        if let rawPending = UserDefaults.standard.data(forKey: pendingSubmissionsKey),
-           var decoded = try? JSONDecoder().decode([CodePendingSubmission].self, from: rawPending) {
-            for idx in decoded.indices where decoded[idx].status.isBusy {
-                decoded[idx].status = .waitingForConnection
-            }
-            pendingSubmissions = decoded
+        do {
+            let file = T3OutboxJournal.fileURL(scope: diskCache.scope)
+            // Fall back to the old store only when there is no new journal at all.
+            let older = { UserDefaults.standard.data(forKey: self.pendingSubmissionsKey)
+                .flatMap { try? JSONDecoder().decode([CodePendingSubmission].self, from: $0) } }
+            var entries = try T3OutboxJournal.load(at: file) ?? older() ?? []
+            for index in entries.indices { entries[index].restoreForDelivery() }
+            pendingSubmissions = entries
+        } catch {
+            // A damaged or inaccessible file isn't a reason to replay a superseded copy.
+            sessionError = "无法读取待发消息，请稍后重试。"
         }
         if let rawStash = UserDefaults.standard.data(forKey: promptStashKey),
            let decoded = try? JSONDecoder().decode([CodeStashedPrompt].self, from: rawStash) {
@@ -279,6 +288,7 @@ final class CodeStore {
             hasPendingShellSync = false
             pendingFlushTask?.cancel()
             pendingFlushTask = nil
+            pendingRetryCount = 0
             leaveSession()
             cancelPreload()
             diskCache = next
@@ -1418,22 +1428,42 @@ final class CodeStore {
             return
         }
         #endif
+        let generation = sessionLoadGeneration
+        let source = diskCache
         isLoadingOlderHistory = true
-        defer { isLoadingOlderHistory = false }
+        defer {
+            if sessionLoadGeneration == generation { isLoadingOlderHistory = false }
+        }
         do {
             let page = try await T3CodeBackend.shared.loadOlderHistory(sessionId: sid)
-            guard activeSession?.id == sid else { return }
+            guard source === diskCache, activeSession?.id == sid,
+                  sessionLoadGeneration == generation, !Task.isCancelled else { return }
+            flushPendingDeltas()
+            let merged = T3HistoryMerge.prepend(page.items, to: timeline)
+            let revision = timelineRevision
             let fileRoot = activeSession?.cwd
             let groups = await Task.detached(priority: .userInitiated) {
-                Self.buildAndPrewarmGroups(items: page.items, fileRoot: fileRoot, prewarmTailGroups: 0)
+                Self.buildAndPrewarmGroups(items: merged, fileRoot: fileRoot, prewarmTailGroups: 0)
             }.value
-            guard activeSession?.id == sid else { return }
-            setTimeline(page.items, prebuiltGroups: groups)
+            guard source === diskCache, activeSession?.id == sid,
+                  sessionLoadGeneration == generation, !Task.isCancelled else { return }
+            flushPendingDeltas()
+            // A new stream frame may have arrived while layout data was built.
+            if revision == timelineRevision {
+                setTimeline(merged, prebuiltGroups: groups)
+            } else {
+                let latest = T3HistoryMerge.prepend(page.items, to: timeline)
+                if latest != timeline { setTimeline(latest, prebuiltGroups: nil) }
+            }
             hasMoreHistory = page.hasMore
-            storeInRAMCache(id: sid, items: page.items, groups: groups, hasMore: page.hasMore)
-            persistSessionRecord(id: sid, session: activeSession, timeline: page.items, hasMore: page.hasMore)
+            storeInRAMCache(id: sid, items: timeline, groups: timelineGroups, hasMore: page.hasMore)
+            persistSessionRecord(id: sid, session: activeSession, timeline: timeline, hasMore: page.hasMore)
+        } catch T3CodeError.disconnected {
+            // An in-flight history request can become stale during a route handover.
         } catch {
-            if activeSession?.id == sid { sessionError = error.localizedDescription }
+            if activeSession?.id == sid, sessionLoadGeneration == generation {
+                sessionError = error.localizedDescription
+            }
         }
     }
 
@@ -1547,19 +1577,27 @@ final class CodeStore {
         }
         #endif
 
-        do {
-            try await T3CodeBackend.shared.sendMessage(
-                sessionId: sid,
-                text: text,
-                mode: mode,
-                attachments: attachments
-            )
-            if activeSession?.id == sid {
-                activeSession?.running = true
-            }
+        let source = diskCache
+        let entry = CodePendingSubmission(sessionID: sid, text: text, mode: mode, attachments: attachments)
+        let mustWait = pendingSubmissions.contains { pending in
+            pending.sessionID == sid && (pending.status == .waitingForConnection || pending.status.isBusy)
+        }
+        pendingSubmissions.append(entry)
+        if mustWait || !linkPhase.isConnected {
+            _ = persistPendingSubmissions()
+            schedulePendingFlush()
             return true
-        } catch {
-            if activeSession?.id == sid { sessionError = errorPrefix + error.localizedDescription }
+        }
+        switch await deliverPendingSubmission(entry.id, source: source, host: Self.currentHost) {
+        case .sent, .gone:
+            return true
+        case .waiting:
+            schedulePendingFlush(after: .milliseconds(700))
+            return true
+        case .rejected(let reason):
+            guard source === diskCache else { return true }
+            removePendingSubmission(entry.id)
+            if activeSession?.id == sid { sessionError = errorPrefix + reason }
             return false
         }
     }
@@ -1981,14 +2019,23 @@ final class CodeStore {
         pendingSubmissions.filter { $0.sessionID == sessionID }
     }
 
-    private func persistPendingSubmissions() {
+    @discardableResult
+    private func persistPendingSubmissions() -> Task<Bool, Never> {
         let snapshot = pendingSubmissions
-        let pendingSubmissionsKey = self.pendingSubmissionsKey
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: pendingSubmissionsKey)
+        let file = T3OutboxJournal.fileURL(scope: diskCache.scope)
+        let previous = pendingWriteTask
+        let write = Task.detached(priority: .utility) {
+            // Detached encoders can finish in reverse order; only the newest snapshot may win.
+            _ = await previous?.value
+            do {
+                try T3OutboxJournal.save(snapshot, at: file)
+                return true
+            } catch {
+                return false
             }
         }
+        pendingWriteTask = write
+        return write
     }
 
     func enqueuePendingSubmission(
@@ -2019,106 +2066,123 @@ final class CodeStore {
         persistPendingSubmissions()
     }
 
-    func schedulePendingFlush() {
-        pendingFlushTask?.cancel()
+    func schedulePendingFlush(after delay: Duration = .zero) {
+        guard pendingFlushTask == nil, linkPhase.isConnected,
+              pendingSubmissions.contains(where: { $0.status == .waitingForConnection }) else { return }
+        let source = diskCache
         pendingFlushTask = Task { [weak self] in
             guard let self else { return }
+            do { try await Task.sleep(for: delay) } catch { return }
             await self.flushPendingSubmissions()
+            guard !Task.isCancelled, self.diskCache === source else { return }
+            self.pendingFlushTask = nil
+            // A lost acknowledgement can time out while the socket looks healthy.
+            // Back off rather than waiting forever for a link-state transition.
+            if self.pendingSubmissions.contains(where: { $0.status == .waitingForConnection }) {
+                self.pendingRetryCount = min(self.pendingRetryCount + 1, 4)
+                let delayMs = 700 * (1 << self.pendingRetryCount)
+                self.schedulePendingFlush(after: .milliseconds(delayMs))
+            } else {
+                self.pendingRetryCount = 0
+            }
         }
     }
 
     func retryPendingSubmission(_ id: UUID) async {
-        guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }),
+              !pendingSubmissions[idx].status.isBusy else { return }
+        // The explicit retry is the user's choice after checking whether the old client sent it.
+        pendingSubmissions[idx].deliveryProtocol = 1
         pendingSubmissions[idx].status = .waitingForConnection
         persistPendingSubmissions()
-        await flushPendingSubmissions(onlyID: id)
+        schedulePendingFlush()
     }
 
-    func flushPendingSubmissions(onlyID: UUID? = nil) async {
+    func flushPendingSubmissions() async {
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
-        guard isConfigured else { return }
-        let targetIDs: [UUID] = if let onlyID {
-            [onlyID]
-        } else {
-            pendingSubmissions
-                .filter {
-                    if case .waitingForConnection = $0.status { return true }
-                    return false
-                }
-                .map(\.id)
-        }
-        guard !targetIDs.isEmpty else { return }
-
+        guard isConfigured, linkPhase.isConnected else { return }
+        let targetIDs = pendingSubmissions.filter { $0.status == .waitingForConnection }.map(\.id)
         let source = diskCache
+        let host = Self.currentHost
         for id in targetIDs {
-            guard !Task.isCancelled, source === diskCache else { break }
-            guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
-            var entry = pendingSubmissions[idx]
-            guard !entry.status.isBusy else { continue }
+            guard !Task.isCancelled, source === diskCache, linkPhase.isConnected else { break }
+            if case .waiting = await deliverPendingSubmission(id, source: source, host: host) { break }
+        }
+    }
 
-            // 1) 若还有未上传的附件，逐个补传（支持线路切换恢复）。
-            let needsUpload = entry.attachments.contains { $0.uploadedAttachmentId == nil }
-            if needsUpload {
-                pendingSubmissions[idx].status = .uploadingAttachments
-                var updatedAttachments = entry.attachments
-                var uploadFailedError: Error?
-                for aIdx in updatedAttachments.indices where updatedAttachments[aIdx].uploadedAttachmentId == nil {
-                    do {
-                        guard source === diskCache, !Task.isCancelled else { return }
-                        let res = try await T3CodeBackend.shared.uploadAttachment(updatedAttachments[aIdx])
-                        updatedAttachments[aIdx].uploadedAttachmentId = res.attachmentId
-                        updatedAttachments[aIdx].uploadedSizeBytes = res.sizeBytes
-                        updatedAttachments[aIdx].uploadState = .uploaded
-                    } catch {
-                        uploadFailedError = error
-                        break
-                    }
-                }
-                guard source === diskCache else { return }
-                guard let currentIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
-                pendingSubmissions[currentIdx].attachments = updatedAttachments
-                entry = pendingSubmissions[currentIdx]
-                if let uploadFailedError {
-                    if Self.isTransientNetworkError(uploadFailedError) {
-                        pendingSubmissions[currentIdx].status = .waitingForConnection
-                    } else {
-                        pendingSubmissions[currentIdx].status = .failed(uploadFailedError.localizedDescription)
-                    }
-                    persistPendingSubmissions()
-                    if Self.isTransientNetworkError(uploadFailedError) { break }
-                    continue
-                }
-            }
+    private enum PendingDelivery {
+        case sent, waiting, gone
+        case rejected(String)
+    }
 
-            // 2) 发送消息本体（已上传附件直接复用 attachmentId）。
-            guard let sendIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
-            pendingSubmissions[sendIdx].status = .sending
-            do {
-                try await T3CodeBackend.shared.sendMessage(
-                    sessionId: entry.sessionID,
-                    text: entry.text,
-                    mode: entry.mode,
-                    attachments: entry.attachments
-                )
-                guard source === diskCache else { return }
-                pendingSubmissions.removeAll { $0.id == id }
+    private func deliverPendingSubmission(_ id: UUID, source: CodeDiskCache, host: String) async -> PendingDelivery {
+        guard source === diskCache, Self.currentHost == host,
+              let index = pendingSubmissions.firstIndex(where: { $0.id == id }),
+              pendingSubmissions[index].status == .waitingForConnection else { return .gone }
+        let thread = pendingSubmissions[index].sessionID
+        if pendingSubmissions[..<index].contains(where: {
+            $0.sessionID == thread && ($0.status == .waitingForConnection || $0.status.isBusy)
+        }) { return .waiting }
+        guard pendingSubmissions[index].deliveryProtocol == 1 else {
+            pendingSubmissions[index].restoreForDelivery()
+            persistPendingSubmissions()
+            return .rejected("请核对升级前的待发消息。")
+        }
+
+        func failed(_ error: Error) -> PendingDelivery {
+            guard source === diskCache, Self.currentHost == host,
+                  let current = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+            if Task.isCancelled || Self.isTransientNetworkError(error) {
+                pendingSubmissions[current].status = .waitingForConnection
                 persistPendingSubmissions()
-                if activeSession?.id == entry.sessionID {
-                    activeSession?.running = true
-                }
-            } catch {
-                guard let failIdx = pendingSubmissions.firstIndex(where: { $0.id == id }) else { continue }
-                if Self.isTransientNetworkError(error) {
-                    pendingSubmissions[failIdx].status = .waitingForConnection
-                    persistPendingSubmissions()
-                    break
-                } else {
-                    pendingSubmissions[failIdx].status = .failed(error.localizedDescription)
-                    persistPendingSubmissions()
-                }
+                return .waiting
             }
+            let reason = error.localizedDescription
+            pendingSubmissions[current].status = .failed(reason)
+            persistPendingSubmissions()
+            return .rejected(reason)
+        }
+
+        pendingSubmissions[index].status = .uploadingAttachments
+        let attachmentCount = pendingSubmissions[index].attachments.count
+        do {
+            for offset in 0..<attachmentCount {
+                guard source === diskCache, Self.currentHost == host,
+                      let current = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+                try Task.checkCancellation()
+                let attachment = pendingSubmissions[current].attachments[offset]
+                guard attachment.uploadedAttachmentId == nil else { continue }
+                let uploaded = try await T3CodeBackend.shared.uploadAttachment(attachment, expectedHost: host)
+                guard source === diskCache, Self.currentHost == host,
+                      let updated = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+                pendingSubmissions[updated].attachments[offset].uploadedAttachmentId = uploaded.attachmentId
+                pendingSubmissions[updated].attachments[offset].uploadedSizeBytes = uploaded.sizeBytes
+                pendingSubmissions[updated].attachments[offset].uploadState = .uploaded
+            }
+
+            guard source === diskCache, Self.currentHost == host,
+                  let ready = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+            pendingSubmissions[ready].status = .sending
+            let entry = pendingSubmissions[ready]
+            // Record the exact send before a mutating RPC. A crash after T3 accepted the
+            // message can now only retry the same command, with the same attachment IDs.
+            guard await persistPendingSubmissions().value else {
+                throw NSError(domain: "TokenBoardOutbox", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "无法保存待发消息，尚未发送。"
+                ])
+            }
+            guard source === diskCache, Self.currentHost == host,
+                  pendingSubmissions.contains(where: { $0.id == id }) else { return .gone }
+            try Task.checkCancellation()
+            try await T3CodeBackend.shared.sendMessage(entry, expectedHost: host)
+            guard source === diskCache, Self.currentHost == host else { return .gone }
+            removePendingSubmission(id)
+            // Only the T3 stream decides whether an accepted message started a run or queued.
+            return .sent
+        } catch {
+            return failed(error)
         }
     }
 
@@ -2472,7 +2536,7 @@ final class CodeStore {
                     for try await evt in stream {
                         backoffSeconds = 1.0
                         guard !Task.isCancelled, self.activeSession?.id == sessionId else { break }
-                        self.handleSSEEvent(evt)
+                        await self.handleSSEEvent(evt)
                     }
                 } catch {
                     if Task.isCancelled { break }
@@ -2495,8 +2559,8 @@ final class CodeStore {
         }
     }
 
-    private func handleSSEEvent(_ evt: CodeSSEEvent) {
-        if let seq = evt.seq {
+    private func handleSSEEvent(_ evt: CodeSSEEvent) async {
+        if evt.type != "timeline_sync", let seq = evt.seq {
             latestSeq = max(latestSeq, seq)
         }
         if evt.type != "thinking_delta" && evt.type != "text_delta" && evt.type != "heartbeat" {
@@ -2746,27 +2810,21 @@ final class CodeStore {
                 let fileRoot = activeSession?.cwd ?? syncedSession?.cwd
                 let gen = sessionLoadGeneration
                 let sessionSnapshot = syncedSession ?? activeSession
-                Task { [weak self] in
-                    let groups = await Task.detached(priority: .userInitiated) {
-                        Self.buildAndPrewarmGroups(items: items, fileRoot: fileRoot, prewarmTailGroups: 8)
-                    }.value
-                    guard let self, !Task.isCancelled, self.sessionLoadGeneration == gen,
-                          self.activeSession?.id == sid else { return }
-                    if self.timeline != items {
-                        self.setTimeline(items, prebuiltGroups: groups)
-                    }
-                    if let syncedHasMore {
-                        self.hasMoreHistory = syncedHasMore
-                    }
-                    if let sid {
-                        let finalHasMore = syncedHasMore ?? self.hasMoreHistory
-                        self.storeInRAMCache(id: sid, items: items, groups: groups, hasMore: finalHasMore)
-                        self.persistSessionRecord(id: sid, session: sessionSnapshot, timeline: items, hasMore: finalHasMore)
-                    }
+                let groups = await Task.detached(priority: .userInitiated) {
+                    Self.buildAndPrewarmGroups(items: items, fileRoot: fileRoot, prewarmTailGroups: 8)
+                }.value
+                // The serial event loop awaits the snapshot before applying later deltas.
+                guard !Task.isCancelled, sessionLoadGeneration == gen, activeSession?.id == sid else { return }
+                setTimeline(items, prebuiltGroups: groups)
+                if let syncedHasMore { hasMoreHistory = syncedHasMore }
+                if let sid {
+                    storeInRAMCache(id: sid, items: items, groups: groups, hasMore: hasMoreHistory)
+                    persistSessionRecord(id: sid, session: sessionSnapshot, timeline: items, hasMore: hasMoreHistory)
                 }
             } else if let syncedHasMore {
                 hasMoreHistory = syncedHasMore
             }
+            if let seq = evt.seq { latestSeq = max(latestSeq, seq) }
         case "notice":
             if let msg = payload["message"]?.stringValue, !msg.isEmpty {
                 let itemID = "notice-\(evt.seq ?? Int.random(in: 1...9999))"

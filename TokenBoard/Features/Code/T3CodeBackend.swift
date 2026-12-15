@@ -99,6 +99,9 @@ actor T3CodeBackend {
         var items: [String: CodeJSONValue] = [:]
         var order: [String] = []
         var messages: [String: CodeJSONValue] = [:]
+        var plans: [String: CodeJSONValue] = [:]
+        var acceptsTextDeltas = true
+        var snapshotRevision = UUID()
         var runs: [String: CodeJSONValue] = [:]
         var runtimeRequests: [String: CodeJSONValue] = [:]
         var approvals: [String: T3Mapping.ApprovalContext] = [:]
@@ -142,6 +145,7 @@ actor T3CodeBackend {
 
     private var client: T3Client?
     private var activeBaseURL: URL?
+    private var activeHostKey: String?
     private var shellTask: Task<Void, Never>?
     private var configTask: Task<Void, Never>?
     private var connecting: Task<Void, Error>?
@@ -194,7 +198,7 @@ actor T3CodeBackend {
 
     /// 实时订阅主机/会话列表变更事件（供 Code 列表页自动刷新运行状态、审批与新会话）。
     nonisolated func observeShellUpdates() -> AsyncStream<Void> {
-        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let token = UUID()
         continuation.onTermination = { [weak self] _ in
             Task { await self?.removeShellObserver(token: token) }
@@ -219,7 +223,7 @@ actor T3CodeBackend {
 
     /// 实时订阅 T3 服务端推送的 CLI 额度窗口变化（供 T3UsageStore 自动同步最新额度）。
     nonisolated func observeUsageAccounts() -> AsyncStream<[ProviderAccount]> {
-        let (stream, continuation) = AsyncStream<[ProviderAccount]>.makeStream()
+        let (stream, continuation) = AsyncStream<[ProviderAccount]>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let token = UUID()
         continuation.onTermination = { [weak self] _ in
             Task { await self?.removeUsageAccountsObserver(token: token) }
@@ -494,6 +498,7 @@ actor T3CodeBackend {
 
     private func ensureConnected() async throws {
         startPathMonitorIfNeeded()
+        if client != nil, activeHostKey != pairedHostKey { restartConnection() }
         if client != nil, hasShellSnapshot, linkPhase.isConnected { return }
         if let connecting { return try await connecting.value }
         // 普通刷新不能绕过退避，手动重试和网络恢复会先撤销定时器。
@@ -548,6 +553,7 @@ actor T3CodeBackend {
     }
 
     private func connectNow(attempt: Int = 1) async throws {
+        let host = pairedHostKey
         let allCandidates = T3Settings.candidateURLs
         guard !allCandidates.isEmpty else {
             setPhase(.offline)
@@ -582,7 +588,7 @@ actor T3CodeBackend {
             guard let winner else { return }
             Task { await self?.handleUnexpectedDrop(for: winner) }
         }
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, host == pairedHostKey else {
             await winner.disconnect()
             throw CancellationError()
         }
@@ -597,6 +603,7 @@ actor T3CodeBackend {
         }
         client = winner
         activeBaseURL = ready.url
+        activeHostKey = host
         routeFailures[ready.url.absoluteString] = nil
         handleShellValue(ready.snapshot, from: winner)
         startShellSubscription(on: winner, existing: ready.shell)
@@ -869,6 +876,7 @@ actor T3CodeBackend {
         let current = client
         client = nil
         activeBaseURL = nil
+        activeHostKey = nil
         shellTask?.cancel()
         configTask?.cancel()
         shellTask = nil
@@ -892,18 +900,18 @@ actor T3CodeBackend {
         guard let error = error as? T3ClientError else { return error }
         switch error {
         case .httpStatus(let code, let detail): return T3CodeError.httpStatus(code, detail)
-        case .notConnected, .connectionClosed: return T3CodeError.disconnected
+        case .notConnected, .connectionClosed, .invalidFrame: return T3CodeError.disconnected
         default: return error
         }
     }
 
     private func call(_ method: String, payload: CodeJSONValue = .object([:])) async throws -> CodeJSONValue {
-        guard let client else { throw T3CodeError.disconnected }
+        guard let client, activeHostKey == pairedHostKey else { throw T3CodeError.disconnected }
         callsInFlight += 1
         defer { callsInFlight -= 1 }
         do {
             let response = try await client.call(method, payload: payload)
-            guard client === self.client else { throw T3CodeError.disconnected }
+            guard client === self.client, activeHostKey == pairedHostKey else { throw T3CodeError.disconnected }
             return response
         }
         catch { throw mapped(error) }
@@ -1110,20 +1118,23 @@ actor T3CodeBackend {
         threadStreamEnded(threadId, subscription: subscription)
     }
 
-    private static func subscribeThread(_ id: String, on client: T3Client) async -> T3Client.Subscription {
+    private static func subscribeThread(
+        _ id: String, on client: T3Client, acceptsTextDeltas: Bool = true
+    ) async -> T3Client.Subscription {
         await client.subscription("orchestration.subscribeThread", payload: .object([
-            "threadId": .string(id), "acceptBoundedSnapshot": .bool(true), "acceptTextDeltas": .bool(false)
+            "threadId": .string(id), "acceptBoundedSnapshot": .bool(true), "acceptTextDeltas": .bool(acceptsTextDeltas)
         ]))
     }
 
     private func startThreadSubscription(_ threadId: String, existing: Feed? = nil) {
         guard let client else { return }
         let subscription = UUID()
+        let acceptsTextDeltas = threadStreams[threadId]?.acceptsTextDeltas ?? true
         let task = Task { [weak self] in
             guard let self else { return }
             let stream: Feed
             if let existing { stream = existing }
-            else { stream = await Self.subscribeThread(threadId, on: client).stream }
+            else { stream = await Self.subscribeThread(threadId, on: client, acceptsTextDeltas: acceptsTextDeltas).stream }
             do {
                 for try await value in stream { await self.handleThreadValue(threadId: threadId, subscription: subscription, value: value) }
             } catch {
@@ -1159,10 +1170,17 @@ actor T3CodeBackend {
     }
 
     private func handleThreadValue(threadId: String, subscription: UUID, value: CodeJSONValue) {
-        guard var state = threadStreams[threadId], state.subscription == subscription else { return }
+        guard threadStreams[threadId]?.subscription == subscription,
+              var state = threadStreams.removeValue(forKey: threadId) else { return }
+        let kind = value.t3String("kind")
+        if kind != "snapshot", state.hasSnapshot,
+           let sequence = value.t3Int("sequence"), sequence <= state.serverSequence {
+            threadStreams[threadId] = state
+            return
+        }
         var pending: [(String, [String: CodeJSONValue])] = []
 
-        switch value.t3String("kind") {
+        switch kind {
         case "snapshot":
             let snapshotWrapper = value.field("snapshot")
             let projection = value.field("projection")
@@ -1170,7 +1188,8 @@ actor T3CodeBackend {
                 ?? value
             state.projection = projection
             state.hasSnapshot = true
-            state.serverSequence = max(state.serverSequence, value.t3Int("snapshotSequence") ?? 0)
+            state.snapshotRevision = UUID()
+            state.serverSequence = value.t3Int("snapshotSequence") ?? snapshotWrapper?.t3Int("snapshotSequence") ?? 0
             let cursor = value.t3String("historyCursor") ?? snapshotWrapper?.t3String("historyCursor")
             let hasMore = value.t3Bool("hasMoreHistory")
                 ?? snapshotWrapper?.t3Bool("hasMoreHistory")
@@ -1180,6 +1199,7 @@ actor T3CodeBackend {
             state.items.removeAll()
             state.order.removeAll()
             state.messages.removeAll()
+            state.plans.removeAll()
             state.runs.removeAll()
             state.runtimeRequests.removeAll()
             for item in projection.t3Array("turnItems") { insert(item, into: &state) }
@@ -1188,6 +1208,9 @@ actor T3CodeBackend {
             }
             for message in projection.t3Array("messages") {
                 if let id = message.t3String("id") { state.messages[id] = message }
+            }
+            for plan in projection.t3Array("plans") {
+                if let id = plan.t3String("id") { state.plans[id] = plan }
             }
             for run in projection.t3Array("runs") {
                 if let id = run.t3String("id") { state.runs[id] = run }
@@ -1198,6 +1221,47 @@ actor T3CodeBackend {
             refreshApprovals(&state, threadId: threadId)
             state.status = statusSnapshot(threadId: threadId, state: state)
             pending.append(("timeline_sync", timelineSyncPayload(threadId: threadId, state: state)))
+
+        case "text-delta":
+            guard state.hasSnapshot, state.acceptsTextDeltas,
+                  let change = T3ThreadDelta.apply(
+                      value, messages: &state.messages, items: &state.items, plans: &state.plans
+                  ) else {
+                let shouldRecover = state.acceptsTextDeltas
+                state.acceptsTextDeltas = false
+                state.task?.cancel()
+                state.hasSnapshot = false
+                for id in state.approvals.keys { approvalContexts.removeValue(forKey: id) }
+                threadStreams[threadId] = state
+                if shouldRecover {
+                    // A single thread can repair its baseline without restarting the list/socket.
+                    // Renegotiate full updates to avoid a loop with a mismatching server.
+                    startThreadSubscription(threadId)
+                } else {
+                    threadStreamEnded(threadId, subscription: subscription)
+                }
+                return
+            }
+            state.serverSequence = max(state.serverSequence, value.t3Int("sequence") ?? 0)
+            if let item = change.item, let id = item.t3String("id"), let kind = item.t3String("type") {
+                if !change.done, !change.chunk.isEmpty, kind == "assistant_message" || kind == "reasoning" {
+                    pending.append((kind == "reasoning" ? "thinking_delta" : "text_delta", [
+                        "messageId": .string(id), "delta": .string(change.chunk), "timestamp": .string(change.occurredAt)
+                    ]))
+                } else if let entry = timelineEntry(item, threadId: threadId, state: state) {
+                    pending.append(("timeline_item", ["item": json(entry.item), "ordinal": .int(entry.ordinal)]))
+                }
+            }
+            if change.done {
+                let next = statusSnapshot(threadId: threadId, state: state)
+                if next != state.status {
+                    state.status = next
+                    pending.append(("status_changed", statusPayload(next)))
+                }
+            }
+            threadStreams[threadId] = state
+            for (type, data) in pending { emit(threadId: threadId, type: type, data: data) }
+            return
 
         case "event":
             state.serverSequence = max(state.serverSequence, value.t3Int("sequence") ?? 0)
@@ -1267,6 +1331,8 @@ actor T3CodeBackend {
                         ["item": json(entry.item), "ordinal": .int(entry.ordinal)]
                     ))
                 }
+            case "plan.updated":
+                if let payload, let id = payload.t3String("id") { state.plans[id] = payload }
             case "runtime-request.updated":
                 guard let payload, let id = payload.t3String("id") else { break }
                 state.runtimeRequests[id] = payload
@@ -1703,6 +1769,98 @@ actor T3CodeBackend {
         return MacFileListing(path: cleanPath, parent: parentDir, entries: entries)
     }
 
+    func readWorkspaceFile(path: String) async throws -> T3WorkspaceFile {
+        try await ensureConnected()
+        guard let source = client, let baseURL = activeBaseURL, let host = activeHostKey else {
+            throw T3CodeError.disconnected
+        }
+        let roots = projectsById.values.compactMap { $0.t3String("workspaceRoot") }
+            + rows.values.compactMap { $0.t3String("worktreePath") }
+            + archivedRows.values.compactMap { $0.t3String("worktreePath") }
+        guard let target = T3WorkspacePath.resolve(path, roots: roots) else {
+            // An explicitly requested directory can still use the existing directory picker.
+            if path.hasSuffix("/") { return .directory(try await browseDirectory(path: path)) }
+            throw T3ClientError.serverFailure("此文件不在已连接的 T3 项目或工作树内。")
+        }
+        if target.relativePath.isEmpty || path.hasSuffix("/") {
+            return .directory(try await listWorkspaceFolder(target))
+        }
+        do {
+            let result = try await call("assets.createUrl", payload: .object(["resource": .object([
+                "_tag": .string("draft-workspace-file"),
+                "cwd": .string(target.root),
+                "path": .string(target.relativePath),
+                "disposition": .string("attachment"),
+            ])]))
+            guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
+            guard source === client, pairedHostKey == host, !Task.isCancelled else { throw T3CodeError.disconnected }
+            var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
+            request.setValue("Bearer \(try T3Settings.token())", forHTTPHeaderField: "Authorization")
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "")
+            }
+            let maxSize = 16 * 1024 * 1024
+            guard response.expectedContentLength <= Int64(maxSize) else {
+                throw T3ClientError.serverFailure("此文件超过 16 MB 预览上限。")
+            }
+            var data = Data()
+            if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+            for try await byte in bytes {
+                guard data.count < maxSize else { throw T3ClientError.serverFailure("此文件超过 16 MB 预览上限。") }
+                data.append(byte)
+            }
+            guard source === client, pairedHostKey == host, !Task.isCancelled else { throw T3CodeError.disconnected }
+            return .bytes(path: target.absolutePath, data: data,
+                          mime: http.mimeType ?? "application/octet-stream", etag: http.value(forHTTPHeaderField: "ETag"))
+        } catch {
+            // Protocol-v2 servers without the asset variant can still return UTF-8
+            // source text. Never skip the workspace or server permission checks.
+            try Task.checkCancellation()
+            guard source === client, pairedHostKey == host else { throw T3CodeError.disconnected }
+            if let uriError = error as? URLError { throw uriError }
+            if let clientError = error as? T3ClientError,
+               case .serverFailure(let message) = clientError, message.contains("预览上限") { throw clientError }
+            if let codeError = error as? T3CodeError, case .httpStatus(let status, _) = codeError,
+               status == 401 || status == 403 { throw codeError }
+            let textResult: CodeJSONValue
+            do {
+                textResult = try await call("projects.readFile", payload: .object([
+                    "cwd": .string(target.root), "relativePath": .string(target.relativePath)
+                ]))
+            } catch let readError {
+                if let directory = try? await listWorkspaceFolder(target) { return .directory(directory) }
+                throw readError
+            }
+            guard let contents = textResult.t3String("contents"),
+                  textResult.t3Bool("exists") != false else { throw T3CodeError.invalidResponse }
+            if textResult.t3Bool("truncated") == true {
+                throw T3ClientError.serverFailure("T3 只返回了部分文件，完整预览需要新版 T3 或 tbcode。")
+            }
+            return .text(path: target.absolutePath, text: contents,
+                         byteLength: textResult.t3Int("byteLength") ?? contents.utf8.count)
+        }
+    }
+
+    private func listWorkspaceFolder(_ target: T3WorkspacePath) async throws -> MacFileListing {
+        var input: [String: CodeJSONValue] = ["cwd": .string(target.root)]
+        if !target.relativePath.isEmpty { input["directoryPath"] = .string(target.relativePath) }
+        let result = try await call("projects.listEntries", payload: .object(input))
+        guard let entries = result.field("entries")?.arrayValue else { throw T3CodeError.invalidResponse }
+        let children = entries.compactMap { raw -> MacFileEntry? in
+            guard let path = raw.t3String("path"), !path.hasPrefix("/"),
+                  let location = T3WorkspacePath.resolve(
+                    (target.root as NSString).appendingPathComponent(path), roots: [target.root]
+                  ), location.absolutePath != target.absolutePath,
+                  (location.absolutePath as NSString).deletingLastPathComponent == target.absolutePath else { return nil }
+            let name = (location.absolutePath as NSString).lastPathComponent
+            return MacFileEntry(name: name, path: location.absolutePath,
+                                isDir: raw.t3String("kind") == "directory", size: 0)
+        }
+        let parent = target.relativePath.isEmpty ? nil : (target.absolutePath as NSString).deletingLastPathComponent
+        return MacFileListing(path: target.absolutePath, parent: parent, entries: children)
+    }
+
     func fetchStatus() async throws -> (CodeHostStatus, String) {
         try await ensureConnected()
         let threads = Array(rows.values) + Array(archivedRows.values)
@@ -2119,25 +2277,28 @@ actor T3CodeBackend {
     func loadOlderHistory(sessionId: String) async throws -> (items: [CodeTimelineItem], hasMore: Bool) {
         try await ensureConnected()
         try await ensureThread(sessionId)
-        guard let baseURL = activeBaseURL,
+        guard let source = client, let baseURL = activeBaseURL,
               let initialState = threadStreams[sessionId] else {
             throw T3CodeError.disconnected
         }
         guard initialState.hasMoreHistory, let cursor = initialState.historyCursor, !cursor.isEmpty else {
             return (timelineItems(threadId: sessionId, state: initialState), false)
         }
-        let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
-        let baseHistoryURL = baseURL.appendingPathComponent("api/orchestration/threads/\(encodedId)/history")
-        guard var components = URLComponents(url: baseHistoryURL, resolvingAgainstBaseURL: false) else {
+        let segmentCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
+        let threadPrefix = baseURL.appendingPathComponent("api/orchestration/threads")
+        guard sessionId != ".", sessionId != "..",
+              let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: segmentCharacters),
+              var components = URLComponents(url: threadPrefix, resolvingAgainstBaseURL: false) else {
             throw T3CodeError.invalidResponse
         }
+        components.percentEncodedPath += "/\(encodedId)/history"
         components.queryItems = [URLQueryItem(name: "cursor", value: cursor)]
         guard let requestURL = components.url else { throw T3CodeError.invalidResponse }
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("2", forHTTPHeaderField: "x-t3-orchestration-protocol")
+        request.setValue(String(T3Client.protocolVersion), forHTTPHeaderField: "x-t3-orchestration-protocol")
         if let token = try? T3Settings.token() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -2149,21 +2310,30 @@ actor T3CodeBackend {
             throw T3CodeError.httpStatus(code, detail)
         }
         let page = try JSONDecoder().decode(CodeJSONValue.self, from: data)
-        guard var state = threadStreams[sessionId] else { throw T3CodeError.disconnected }
-        let beforeCount = state.items.count
-        for wrapper in page.t3Array("items") {
+        try Task.checkCancellation()
+        guard client === source, var state = threadStreams[sessionId],
+              state.subscription == initialState.subscription,
+              state.snapshotRevision == initialState.snapshotRevision else {
+            throw T3CodeError.disconnected
+        }
+        // A second read can finish first. Do not roll its cursor back.
+        guard state.historyCursor == cursor else {
+            return (timelineItems(threadId: sessionId, state: state), state.hasMoreHistory)
+        }
+        guard let pageItems = page.field("items")?.arrayValue else { throw T3CodeError.invalidResponse }
+        for wrapper in pageItems {
             let rawItem = wrapper.field("item") ?? wrapper
-            insert(rawItem, into: &state)
+            // This HTTP page can predate a live edit/stream update for an overlapping row.
+            if let id = rawItem.t3String("id"), state.items[id] == nil { insert(rawItem, into: &state) }
         }
         for message in page.t3Array("messages") {
-            if let messageId = message.t3String("id") { state.messages[messageId] = message }
+            if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }
         }
         let nextCursor = page.t3String("nextCursor")
         let hasMore = page.t3Bool("hasMoreHistory") ?? (nextCursor != nil)
-        let cursorStuck = nextCursor == cursor
-        let madeNoProgress = state.items.count == beforeCount && nextCursor == nil
-        state.historyCursor = nextCursor
-        state.hasMoreHistory = hasMore && !cursorStuck && !madeNoProgress
+        if hasMore && (nextCursor == nil || nextCursor == cursor) { throw T3CodeError.invalidResponse }
+        state.historyCursor = hasMore ? nextCursor : nil
+        state.hasMoreHistory = hasMore
         threadStreams[sessionId] = state
         return (timelineItems(threadId: sessionId, state: state), state.hasMoreHistory)
     }
@@ -2466,85 +2636,47 @@ actor T3CodeBackend {
     }
 
     /// 选中附件后立即上传到 T3，返回 attachmentId 与字节数；发送消息时直接复用，避免发消息卡在上传。
-    func uploadAttachment(_ attachment: CodeAttachmentUpload) async throws -> (attachmentId: String, sizeBytes: Int) {
+    private var pairedHostKey: String {
+        T3Settings.environmentId.isEmpty ? T3Settings.baseURLText : T3Settings.environmentId
+    }
+
+    func uploadAttachment(_ attachment: CodeAttachmentUpload, expectedHost: String? = nil) async throws -> (attachmentId: String, sizeBytes: Int) {
+        let host = expectedHost ?? pairedHostKey
         try await ensureConnected()
-        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
-        let uploaded = try await upload(attachment, baseURL: baseURL)
+        guard pairedHostKey == host, let source = client, let baseURL = activeBaseURL else {
+            throw T3CodeError.disconnected
+        }
+        let uploaded = try await upload(attachment, baseURL: baseURL, expectedHost: host)
+        guard pairedHostKey == host, source === client else { throw T3CodeError.disconnected }
         guard let attachmentId = uploaded.t3String("id") else { throw T3CodeError.invalidResponse }
         let sizeBytes = uploaded.t3Int("sizeBytes") ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
         return (attachmentId, sizeBytes)
     }
 
-    func sendMessage(
-        sessionId: String,
-        text: String,
-        mode: String,
-        attachments: [CodeAttachmentUpload]
-    ) async throws {
+    func sendMessage(_ entry: CodePendingSubmission, expectedHost: String) async throws {
         try await ensureConnected()
-        await waitForInitialConfig()
-        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
-        var uploaded: [CodeJSONValue] = []
-        for attachment in attachments {
-            if let existingId = attachment.uploadedAttachmentId, !existingId.isEmpty {
-                let isImage = attachment.kind == "image"
-                let sizeBytes = attachment.uploadedSizeBytes ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
-                uploaded.append(.object([
-                    "type": .string(isImage ? "image" : "file"),
-                    "id": .string(existingId),
-                    "name": .string(attachment.name),
-                    "mimeType": .string(attachment.mimeType),
-                    "sizeBytes": .int(sizeBytes),
-                ]))
-            } else {
-                uploaded.append(try await upload(attachment, baseURL: baseURL))
-            }
-        }
-        let row = threadRow(sessionId)
-        let running = row.map { T3Mapping.isRunning(row: $0) } ?? false
-        let steer = mode == "steer"
-        var payload: [String: CodeJSONValue] = [
-            "commandId": .string(UUID().uuidString),
-            "type": .string("message.dispatch"),
-            "createdBy": .string("user"),
-            "creationSource": .string("mobile"),
-            "threadId": .string(sessionId),
-            "messageId": .string(UUID().uuidString),
-            "text": .string(text),
-            "attachments": .array(uploaded),
-            "dispatchMode": .object([
-                "type": .string(running && !steer ? "queue_after_active" : "start_immediately"),
-            ]),
-        ]
-        // 首条消息传 titleSeed，让 T3 在空会话发首条消息时先落临时标题并触发自动命名。
-        let isFreshThread = (threadStreams[sessionId]?.messages.isEmpty ?? true)
-            && (threadStreams[sessionId]?.order.isEmpty ?? true)
-        if isFreshThread {
-            let firstLine = text
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(whereSeparator: \.isNewline)
-                .first
-                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-            let seed = firstLine.isEmpty
-                ? (attachments.first?.name ?? "")
-                : (firstLine.count > 80 ? String(firstLine.prefix(79)) + "…" : firstLine)
-            if !seed.isEmpty {
-                payload["titleSeed"] = .string(seed)
-            }
-        }
-        if steer { payload["deliveryIntent"] = .string("steer") }
-        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
+        guard pairedHostKey == expectedHost, !Task.isCancelled else { throw T3CodeError.disconnected }
+        guard let payload = T3MessageSubmission.payload(for: entry) else { throw T3CodeError.invalidResponse }
+        _ = try await call("orchestration.dispatchCommand", payload: payload)
     }
 
-    private func resolveRelativeURL(_ relative: String, baseURL: URL) -> URL {
-        if let resolved = URL(string: relative, relativeTo: baseURL)?.absoluteURL {
-            return resolved
+    private func resolveRelativeURL(_ relative: String, baseURL: URL) throws -> URL {
+        // These routes receive the paired environment's bearer token. Do not
+        // forward it to URLs with a different origin returned in an RPC result.
+        guard let resolved = URL(string: relative, relativeTo: baseURL)?.absoluteURL,
+              let origin = URLComponents(url: resolved, resolvingAgainstBaseURL: false),
+              let expected = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              origin.user == nil, origin.password == nil,
+              origin.scheme?.lowercased() == expected.scheme?.lowercased(),
+              origin.host?.lowercased() == expected.host?.lowercased(),
+              (origin.port ?? (origin.scheme == "https" ? 443 : 80)) ==
+                (expected.port ?? (expected.scheme == "https" ? 443 : 80)) else {
+            throw T3CodeError.invalidResponse
         }
-        let path = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return baseURL.appendingPathComponent(path)
+        return resolved
     }
 
-    private func upload(_ attachment: CodeAttachmentUpload, baseURL: URL) async throws -> CodeJSONValue {
+    private func upload(_ attachment: CodeAttachmentUpload, baseURL: URL, expectedHost: String) async throws -> CodeJSONValue {
         guard let data = Data(base64Encoded: attachment.dataBase64) else { throw T3CodeError.invalidResponse }
         let isImage = attachment.kind == "image"
         let result = try await call(
@@ -2556,9 +2688,12 @@ actor T3CodeBackend {
                 "sizeBytes": .int(data.count),
             ])
         )
+        guard pairedHostKey == expectedHost, activeBaseURL == baseURL, !Task.isCancelled else {
+            throw T3CodeError.disconnected
+        }
         guard let attachmentId = result.t3String("attachmentId"),
               let relativeURL = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
-        var request = URLRequest(url: resolveRelativeURL(relativeURL, baseURL: baseURL))
+        var request = URLRequest(url: try resolveRelativeURL(relativeURL, baseURL: baseURL))
         request.httpMethod = "POST"
         request.setValue(attachment.mimeType, forHTTPHeaderField: "Content-Type")
         if let token = try? T3Settings.token() {
@@ -2661,7 +2796,7 @@ actor T3CodeBackend {
             payload: .object(["resource": .object(resource)])
         )
         guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
-        var request = URLRequest(url: resolveRelativeURL(relative, baseURL: baseURL))
+        var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
         if let token = try? T3Settings.token() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -2686,7 +2821,7 @@ actor T3CodeBackend {
             ])
         )
         guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
-        var request = URLRequest(url: resolveRelativeURL(relative, baseURL: baseURL))
+        var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
         if let token = try? T3Settings.token() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }

@@ -1,5 +1,19 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(OSLog)
 import OSLog
+#endif
+
+protocol T3WebSocket: AnyObject, Sendable {
+    func resume()
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: T3WebSocket {}
 
 struct T3EnvironmentDescriptor: Decodable, Sendable {
     let environmentId: String
@@ -20,6 +34,7 @@ enum T3ClientError: LocalizedError, Sendable {
     case notConnected
     case serverFailure(String)
     case connectionClosed
+    case invalidFrame
 
     var errorDescription: String? {
         switch self {
@@ -36,6 +51,8 @@ enum T3ClientError: LocalizedError, Sendable {
             return clean.isEmpty ? "服务暂时无法处理请求，请稍后重试。" : "服务返回异常：\(clean)"
         case .connectionClosed:
             return "与 Mac 的连接已断开，请确认电脑在线后重试。"
+        case .invalidFrame:
+            return "T3 的响应不完整或太大，正在重连。"
         }
     }
 
@@ -85,19 +102,49 @@ private struct RPCRequest: Encodable {
     }
 }
 
+/// Effect peers can encode request IDs as JSON numbers or decimal strings.
+private enum RPCRequestID: Codable {
+    case number(Int)
+    case text(String)
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let number = try? container.decode(Int.self) { self = .number(number) }
+        else { self = .text(try container.decode(String.self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .number(let number): try container.encode(number)
+        case .text(let text): try container.encode(text)
+        }
+    }
+
+    var integer: Int? {
+        switch self {
+        case .number(let number): number
+        case .text(let text): Int(text)
+        }
+    }
+}
+
+private struct RPCAck: Encodable {
+    let _tag = "Ack"
+    let requestId: RPCRequestID
+}
+
 private struct RPCFrame: Decodable {
     let kind: String
-    let requestId: Int?
+    let requestId: RPCRequestID?
     let values: [CodeJSONValue]?
     let exit: RPCExit?
-    let defect: String?
 
     enum CodingKeys: String, CodingKey {
         case kind = "_tag"
         case requestId
         case values
         case exit
-        case defect
     }
 }
 
@@ -119,12 +166,17 @@ struct T3PairingResult: Sendable {
 }
 
 actor T3Client {
+    #if canImport(OSLog)
     private static let timingLog = Logger(subsystem: "TokenBoard", category: "T3Performance")
 
+    #endif
+
     nonisolated static func logTiming(_ stage: String, since start: ContinuousClock.Instant) {
+        #if canImport(OSLog)
         let elapsed = start.duration(to: .now).components
         let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         timingLog.debug("\(stage, privacy: .public)耗时 \(milliseconds, privacy: .public) 毫秒")
+        #endif
     }
 
     static let protocolVersion = 2
@@ -133,7 +185,10 @@ actor T3Client {
     private let session: URLSession
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    private var socket: URLSessionWebSocketTask?
+    private let makeSocket: @Sendable (URL) -> any T3WebSocket
+    private var socket: (any T3WebSocket)?
+    private var frameBuffer = Data()
+    private static let frameByteLimit = 32 * 1024 * 1024
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var nextRequestId = 1
@@ -157,9 +212,15 @@ actor T3Client {
         return set
     }()
 
-    init(credentials: T3Credentials, session: URLSession = .shared) {
+    init(credentials: T3Credentials, session: URLSession = .shared,
+         makeSocket: (@Sendable (URL) -> any T3WebSocket)? = nil) {
         self.credentials = credentials
         self.session = session
+        self.makeSocket = makeSocket ?? { url in
+            let task = session.webSocketTask(with: url)
+            task.maximumMessageSize = Self.frameByteLimit
+            return task
+        }
     }
 
     func onUnexpectedDrop(_ handler: @escaping @Sendable () -> Void) {
@@ -292,18 +353,19 @@ actor T3Client {
             URLQueryItem(name: "clientDeviceType", value: "mobile"),
             URLQueryItem(name: "clientOs", value: "iOS"),
             URLQueryItem(name: "connectionMethod", value: "direct"),
+            // T3 v2 peers that support this send large frames in 48 KiB parts.
+            // Older peers ignore the query parameter and send ordinary frames.
+            URLQueryItem(name: "frameParts", value: "1"),
         ]
         guard let url = components.url else { throw T3ClientError.invalidURL }
 
-        let task = session.webSocketTask(with: url)
-        // iOS 默认 1 MB 上限在长对话/大 diff/多会话快照时会直接断连，提高到 32 MB。
-        task.maximumMessageSize = 32 * 1024 * 1024
+        try Task.checkCancellation()
+        let task = makeSocket(url)
         let start = ContinuousClock.now
-        task.resume()
         socket = task
         lastActivity = .now
-        receiveTask = Task { [weak self] in await self?.receiveLoop(start: start) }
-        pingTask = Task { [weak self] in await self?.pingLoop() }
+        task.resume()
+        receiveTask = Task { [weak self] in await self?.receiveLoop(on: task, start: start) }
     }
 
     func probeConnection(timeoutSeconds: TimeInterval = 2.0) async -> Bool {
@@ -353,14 +415,19 @@ actor T3Client {
     }
 
     func disconnect() {
+        closeTransport(with: .goingAway, error: T3ClientError.connectionClosed)
+    }
+
+    private func closeTransport(with code: URLSessionWebSocketTask.CloseCode, error: Error) {
         receiveTask?.cancel()
         pingTask?.cancel()
         receiveTask = nil
         pingTask = nil
-        socket?.cancel(with: .goingAway, reason: nil)
+        socket?.cancel(with: code, reason: nil)
         socket = nil
+        frameBuffer = Data()
         resolveActivityWaiters(alive: false)
-        failAll(with: T3ClientError.connectionClosed)
+        failAll(with: error)
     }
 
     func call(
@@ -410,7 +477,7 @@ actor T3Client {
 
     func subscription(_ method: String, payload: CodeJSONValue) -> Subscription {
         let id = takeRequestId()
-        let (stream, continuation) = AsyncThrowingStream<CodeJSONValue, Error>.makeStream()
+        let (stream, continuation) = AsyncThrowingStream<CodeJSONValue, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
         streams[id] = continuation
         continuation.onTermination = { [weak self] _ in
             Task { await self?.interrupt(id: id) }
@@ -430,6 +497,7 @@ actor T3Client {
     }
 
     private func send(id: Int, method: String, payload: CodeJSONValue) async throws {
+        guard unary[id] != nil || streams[id] != nil else { return }
         guard let socket else { throw T3ClientError.notConnected }
         let data = try encoder.encode(RPCRequest(id: id, method: method, payload: payload))
         guard let text = String(data: data, encoding: .utf8) else { throw T3ClientError.invalidURL }
@@ -441,33 +509,57 @@ actor T3Client {
         Task { try? await socket.send(.string(text)) }
     }
 
-    private func receiveLoop(start: ContinuousClock.Instant) async {
+    private func receiveLoop(on source: any T3WebSocket, start: ContinuousClock.Instant) async {
         var isFirstFrame = true
-        guard let socket else { return }
-        while !Task.isCancelled {
+        while !Task.isCancelled, socket === source {
             do {
-                let message = try await socket.receive()
+                let message = try await source.receive()
+                guard !Task.isCancelled, socket === source else { return }
                 if isFirstFrame {
                     isFirstFrame = false
                     Self.logTiming("WebSocket 启动至首帧", since: start)
+                    // The route's handshake/snapshot deadline owns startup. An
+                    // idle heartbeat must not kill a slow socket mid-handshake.
+                    pingTask = Task { [weak self] in await self?.pingLoop() }
                 }
                 switch message {
-                case .string(let text):
-                    handle(Data(text.utf8))
-                case .data(let data):
-                    handle(data)
-                @unknown default:
-                    break
+                case .string(let text): try receiveFrame(Data(text.utf8))
+                case .data(let data): try receiveFrame(data)
+                @unknown default: break
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                socket.cancel(with: .abnormalClosure, reason: nil)
-                self.socket = nil
-                resolveActivityWaiters(alive: false)
-                failAll(with: error)
+                guard !Task.isCancelled, socket === source else { return }
+                closeTransport(with: .abnormalClosure, error: error)
                 reportDrop()
                 return
             }
+        }
+    }
+
+    private func markInboundActivity() {
+        lastActivity = .now
+        resolveActivityWaiters(alive: true)
+    }
+
+    private func receiveFrame(_ data: Data) throws {
+        // T3 marks every non-final text part with ASCII record separator (0x1e).
+        // Consider parts progress on a slow line, but never acknowledge a partial RPC.
+        if data.first == 0x1e {
+            guard data.count > 1, data.count - 1 <= Self.frameByteLimit - frameBuffer.count else {
+                throw T3ClientError.invalidFrame
+            }
+            frameBuffer.append(contentsOf: data.dropFirst())
+            markInboundActivity()
+            return
+        }
+        if frameBuffer.isEmpty {
+            try handle(data)
+        } else {
+            guard data.count <= Self.frameByteLimit - frameBuffer.count else { throw T3ClientError.invalidFrame }
+            frameBuffer.append(data)
+            let whole = frameBuffer
+            frameBuffer = Data()
+            try handle(whole)
         }
     }
 
@@ -479,7 +571,7 @@ actor T3Client {
             catch { return }
             guard socket === current, !Task.isCancelled else { return }
             if lastActivity.duration(to: .now) < .seconds(idle) { continue }
-            let timeout = min(4.0, max(1.0, estimatedRTT * 4))
+            let timeout = frameBuffer.isEmpty ? min(4.0, max(1.0, estimatedRTT * 4)) : 15.0
             if await probeConnection(timeoutSeconds: timeout) { continue }
             guard !Task.isCancelled, socket === current else { return }
             if await probeConnection(timeoutSeconds: timeout * 1.5) { continue }
@@ -490,35 +582,52 @@ actor T3Client {
         }
     }
 
-    private func handle(_ data: Data) {
-        guard let frame = try? decoder.decode(RPCFrame.self, from: data) else { return }
-        lastActivity = .now
-        resolveActivityWaiters(alive: true)
+    private func acknowledge(_ requestId: RPCRequestID) {
+        guard let data = try? encoder.encode(RPCAck(requestId: requestId)) else { return }
+        sendRaw(String(decoding: data, as: UTF8.self))
+    }
+
+    private func handle(_ data: Data) throws {
+        guard data.count <= Self.frameByteLimit else { throw T3ClientError.invalidFrame }
+        let frame: RPCFrame
+        do { frame = try decoder.decode(RPCFrame.self, from: data) }
+        catch { throw T3ClientError.invalidFrame }
+        markInboundActivity()
         switch frame.kind {
         case "Chunk":
-            guard let id = frame.requestId else { return }
-            sendRaw(#"{"_tag":"Ack","requestId":\#(id)}"#)
-            guard let continuation = streams[id] else { return }
-            for value in frame.values ?? [] { continuation.yield(value) }
-        case "Exit":
-            guard let id = frame.requestId else { return }
-            sendRaw(#"{"_tag":"Ack","requestId":\#(id)}"#)
-            if let continuation = unary.removeValue(forKey: id) {
-                if frame.exit?.kind == "Success", let value = frame.exit?.value {
-                    continuation.resume(returning: value)
-                } else {
-                    continuation.resume(throwing: T3ClientError.serverFailure(describe(frame.exit)))
+            guard let requestId = frame.requestId, let id = requestId.integer,
+                  let continuation = streams[id] else { return }
+            for value in frame.values ?? [] {
+                switch continuation.yield(value) {
+                case .enqueued:
+                    break
+                case .dropped:
+                    // Losing an ordered event invalidates this projection. End
+                    // this subscription rather than silently showing a stale thread.
+                    finishStream(id: id, error: T3ClientError.invalidFrame)
+                    sendRaw(#"{"_tag":"Interrupt","requestId":\#(id),"interruptors":[]}"#)
+                    return
+                case .terminated:
+                    interrupt(id: id)
+                    return
+                @unknown default:
+                    interrupt(id: id)
+                    return
                 }
             }
-            streams.removeValue(forKey: id)?.finish()
-        case "Pong":
-            break
-        case "Defect":
-            let err = T3ClientError.serverFailure(frame.defect ?? "服务端异常")
-            socket?.cancel(with: .abnormalClosure, reason: nil)
-            socket = nil
-            failAll(with: err)
-            reportDrop()
+            acknowledge(requestId)
+        case "Exit":
+            guard let id = frame.requestId?.integer else { return }
+            if frame.exit?.kind == "Success" {
+                unary.removeValue(forKey: id)?.resume(returning: frame.exit?.value ?? .null)
+                streams.removeValue(forKey: id)?.finish()
+            } else {
+                fail(id: id, error: T3ClientError.serverFailure(describe(frame.exit)))
+            }
+        case "Defect", "ClientProtocolError":
+            // The transport is unusable; failing the pending work also wakes shell/config recovery.
+            // Use a connection error so an outbox replay uses the same T3 command ID.
+            throw T3ClientError.invalidFrame
         default:
             break
         }
@@ -540,7 +649,14 @@ actor T3Client {
         guard let exit else { return "未知错误" }
         if let cause = exit.cause, let first = cause.first {
             if case .object(let fields) = first {
-                return fields["defect"]?.displayText ?? fields["message"]?.displayText ?? first.displayText
+                for key in ["error", "failure", "defect"] {
+                    if let detail = fields[key] {
+                        let object = detail.objectValue
+                        return object?["message"]?.displayText ?? object?["detail"]?.displayText
+                            ?? object?["_tag"]?.displayText ?? detail.displayText
+                    }
+                }
+                return fields["message"]?.displayText ?? first.displayText
             }
             return first.displayText
         }
@@ -548,8 +664,9 @@ actor T3Client {
     }
 
     private func interrupt(id: Int) {
-        guard streams.removeValue(forKey: id) != nil else { return }
+        guard let continuation = streams.removeValue(forKey: id) else { return }
         sendRaw(#"{"_tag":"Interrupt","requestId":\#(id),"interruptors":[]}"#)
+        continuation.finish(throwing: CancellationError())
     }
 
     private func fail(id: Int, error: Error) {

@@ -1,46 +1,6 @@
 import Foundation
 import CryptoKit
 
-extension CodeJSONValue {
-    var isNull: Bool {
-        if case .null = self { return true }
-        return false
-    }
-
-    var arrayValue: [CodeJSONValue]? {
-        if case .array(let items) = self { return items }
-        return nil
-    }
-
-    var numberValue: Double? {
-        switch self {
-        case .int(let value): return Double(value)
-        case .double(let value): return value
-        default: return nil
-        }
-    }
-
-    func field(_ key: String) -> CodeJSONValue? {
-        guard case .object(let object) = self, let value = object[key], !value.isNull else { return nil }
-        return value
-    }
-
-    func t3String(_ key: String) -> String? { field(key)?.stringValue }
-
-    func t3Int(_ key: String) -> Int? {
-        guard let value = field(key) else { return nil }
-        if let int = value.intValue { return int }
-        if let double = value.numberValue { return Int(double) }
-        return nil
-    }
-
-    func t3Bool(_ key: String) -> Bool? { field(key)?.boolValue }
-
-    func t3Array(_ key: String) -> [CodeJSONValue] { field(key)?.arrayValue ?? [] }
-
-    func t3Object(_ key: String) -> [String: CodeJSONValue] { field(key)?.objectValue ?? [:] }
-}
-
 /// 把 T3 的线程 / 条目 / 请求 / 配置翻译成现有界面结构，纯函数，不持有状态。
 enum T3Mapping {
     struct TimelineEntry {

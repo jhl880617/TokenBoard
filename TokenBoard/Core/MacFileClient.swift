@@ -83,9 +83,27 @@ actor MacFileClient {
     private var cacheOrder: [String] = []
     private let maxCachedItems = 24
     private var lastWorkingBase: String?
+    private var gatewayScope: [String] = []
+
+    private func currentGatewayScope() -> [String] {
+        [ConnectionSettings.urlText, ConnectionSettings.lanURLText, ConnectionSettings.tailscaleURLText,
+         ConnectionSettings.tunnelURLText, T3Settings.environmentId]
+    }
+
+    private func refreshGatewayScope() {
+        let current = currentGatewayScope()
+        if gatewayScope != current {
+            gatewayScope = current
+            lastWorkingBase = nil
+            cache.removeAll()
+            cacheOrder.removeAll()
+        }
+    }
 
     func cached(path: String) -> MacFileContent? {
-        cache[path]
+        refreshGatewayScope()
+        guard ConnectionSettings.configured else { return nil }
+        return cache[path]
     }
 
     private func storeInCache(_ content: MacFileContent, forKey key: String) {
@@ -114,27 +132,35 @@ actor MacFileClient {
 
     func read(path: String) async throws -> MacFileContent {
         if !ConnectionSettings.configured && T3Settings.isConfigured {
-            if let listing = try? await T3CodeBackend.shared.browseDirectory(path: path),
-               !listing.entries.isEmpty || path.hasSuffix("/") {
-                return MacFileContent(
-                    path: listing.path,
-                    name: URL(fileURLWithPath: listing.path).lastPathComponent,
-                    kind: "dir",
-                    entries: listing.entries,
-                    parent: listing.parent
-                )
+            switch try await T3CodeBackend.shared.readWorkspaceFile(path: path) {
+            case .directory(let listing):
+                return MacFileContent(path: listing.path, name: (listing.path as NSString).lastPathComponent,
+                                      kind: "dir", entries: listing.entries, parent: listing.parent)
+            case .bytes(let path, let data, let mime, let etag):
+                return Self.preview(path: path, name: (path as NSString).lastPathComponent,
+                                    data: data, size: data.count, mime: mime, etag: etag)
+            case .text(let path, let text, let byteLength):
+                let name = (path as NSString).lastPathComponent
+                return MacFileContent(path: path, name: name, size: byteLength,
+                                      mime: "text/plain", kind: "text", text: text, directData: Data(text.utf8))
             }
-            throw MacFileError.server("仅连接 T3 时支持浏览目录；查看原始文件内容需配置 tbcode 网关。")
         }
 
+        refreshGatewayScope()
+        let scope = gatewayScope
         let cachedEntry = cache[path]
+        func checkScope() throws {
+            guard scope == currentGatewayScope() else { throw CancellationError() }
+        }
         do {
             let content = try await performRawRead(query: path, cached: cachedEntry)
+            try checkScope()
             storeInCache(content, forKey: path)
             return content
         } catch MacFileError.invalidResponse {
             // 兼容旧版未支持 /api/v1/fs/raw 的网关，自动回退 JSON 接口
             let content = try await performJSON(path: "api/v1/fs/read", query: path, as: MacFileContent.self)
+            try checkScope()
             storeInCache(content, forKey: path)
             return content
         }
@@ -228,43 +254,8 @@ actor MacFileClient {
                     .split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
                     ?? "application/octet-stream"
                 let etag = http.value(forHTTPHeaderField: "ETag")
-                let ext = (resolvedName as NSString).pathExtension.lowercased()
-
-                if rawMime.contains("svg") || ext == "svg" {
-                    let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-                    return MacFileContent(
-                        path: resolvedPath, name: resolvedName, size: size,
-                        mime: "image/svg+xml", kind: "svg", etag: etag,
-                        text: text, directData: data
-                    )
-                }
-                if rawMime == "application/pdf" || ext == "pdf" {
-                    return MacFileContent(
-                        path: resolvedPath, name: resolvedName, size: size,
-                        mime: "application/pdf", kind: "pdf", etag: etag,
-                        directData: data
-                    )
-                }
-                if rawMime.hasPrefix("image/") {
-                    return MacFileContent(
-                        path: resolvedPath, name: resolvedName, size: size,
-                        mime: rawMime, kind: "image", etag: etag,
-                        directData: data
-                    )
-                }
-                if Self.isTextLike(mime: rawMime, ext: ext) {
-                    let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-                    return MacFileContent(
-                        path: resolvedPath, name: resolvedName, size: size,
-                        mime: rawMime, kind: "text", etag: etag,
-                        text: text, directData: data
-                    )
-                }
-                return MacFileContent(
-                    path: resolvedPath, name: resolvedName, size: size,
-                    mime: rawMime, kind: "binary", etag: etag,
-                    directData: data
-                )
+                return Self.preview(path: resolvedPath, name: resolvedName, data: data,
+                                    size: size, mime: rawMime, etag: etag)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 lastError = error
@@ -317,6 +308,22 @@ actor MacFileClient {
     private static func decodeHeaderBase64(_ value: String?) -> String? {
         guard let value, let data = Data(base64Encoded: value, options: .ignoreUnknownCharacters) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    private static func preview(path: String, name: String, data: Data, size: Int,
+                                mime: String, etag: String?) -> MacFileContent {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let mime = mime.lowercased()
+        let kind: String
+        let format: String
+        if mime.contains("svg") || ext == "svg" { kind = "svg"; format = "image/svg+xml" }
+        else if mime == "application/pdf" || ext == "pdf" { kind = "pdf"; format = "application/pdf" }
+        else if mime.hasPrefix("image/") { kind = "image"; format = mime }
+        else if isTextLike(mime: mime, ext: ext) { kind = "text"; format = mime }
+        else { kind = "binary"; format = mime }
+        let text = kind == "svg" || kind == "text" ? String(decoding: data, as: UTF8.self) : nil
+        return MacFileContent(path: path, name: name, size: size, mime: format, kind: kind,
+                              etag: etag, text: text, directData: data)
     }
 
     private static func isTextLike(mime: String, ext: String) -> Bool {

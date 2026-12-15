@@ -23,6 +23,7 @@ class _State:
     failures: int = 0
     flight: Future | None = None
     forced: bool = False
+    queued_after: Future | None = None
 
     def fail(self, now, fallback=None):
         # 首次失败也保留采集器提供的解释，例如“官方未下发额度”。
@@ -83,7 +84,11 @@ class SourceCache:
             if flight is None or (flight.done() and (force or not late_force)):
                 flight = _start(source.fetch)
                 state.forced = force
-            elif force and not state.forced:
+                state.queued_after = None
+            elif force and (state.queued_after is None or state.queued_after.done()):
+                # A previously forced fetch can itself have timed out. Queue
+                # a fresh result behind it, but never stack multiple waiting jobs.
+                state.queued_after = flight
                 flight = _start(source.fetch, after=flight)
                 state.forced = True
             state.flight = flight
@@ -105,6 +110,7 @@ class SourceCache:
                 state = self._states[key]
                 if flight.done():
                     state.flight = None
+                    state.queued_after = None
                     try:
                         value = flight.result()
                         if sources[key].valid(value):

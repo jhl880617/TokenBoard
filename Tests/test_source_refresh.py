@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import native_server as server
-from source_refresh import Source, SourceCache
+from source_refresh import Source, SourceCache, _start
 
 
 def account(name, amount):
@@ -80,10 +80,20 @@ class RefreshChecks(unittest.TestCase):
             self.assertNotIn("isStale", failed)
             self.assertEqual(self.source._refresh()["staleSources"], ["quota:slow"])
             self.assertEqual(len(calls), 2)
-            with ThreadPoolExecutor(max_workers=1) as pool:
+            queued = threading.Event()
+
+            def watch_start(fetch, after=None):
+                future = _start(fetch, after=after)
+                if fetch is slow and after is not None:
+                    queued.set()
+                return future
+
+            with patch("source_refresh._start", side_effect=watch_start), ThreadPoolExecutor(max_workers=1) as pool:
                 recovery = pool.submit(self.source.read, force=True)
+                was_queued = queued.wait(0.8)
                 release.set()
                 final = recovery.result(timeout=1)
+                self.assertTrue(was_queued, "force must queue behind the timed-out forced refresh")
         finally:
             release.set()
         self.assertEqual(len(calls), 3)

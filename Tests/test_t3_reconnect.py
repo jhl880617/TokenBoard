@@ -39,6 +39,17 @@ class Host(BaseHTTPRequestHandler):
     def do_GET(self):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
+            if self.server.mode == "protocol" and self.path == "/api/assets/fixture.pdf":
+                if self.headers.get("Authorization") != "Bearer test":
+                    self.send_error(401)
+                    return
+                body = b"%PDF-1.7 mock file"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_error(404)
             return
         digest = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
@@ -63,6 +74,45 @@ class Host(BaseHTTPRequestHandler):
                 mask = self.rfile.read(4)
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
                 msg = json.loads(payload)
+                if mode == "protocol" and msg.get("_tag") == "Request":
+                    tag = msg["tag"]
+                    request_id = msg["id"]
+
+                    def emit(value):
+                        self.send_frame({"_tag": "Chunk", "requestId": request_id, "values": [value]})
+
+                    def finish(value):
+                        self.send_frame({"_tag": "Exit", "requestId": str(request_id),
+                                         "exit": {"_tag": "Success", "value": value}})
+
+                    if tag == "orchestration.subscribeShell":
+                        emit({"kind": "snapshot", "snapshot": {"projects": [
+                            {"id": "project", "workspaceRoot": "/workspace/app", "title": "Fixture"}],
+                            "threads": [{"id": "focused", "title": "Focused", "projectId": "project"}]}})
+                    elif tag == "subscribeServerConfig":
+                        emit({"type": "snapshot", "config": {"providers": []}})
+                    elif tag == "orchestration.subscribeThread":
+                        compressed = msg["payload"]["acceptTextDeltas"]
+                        if compressed:
+                            subscriptions["thread"] = request_id
+                        emit({"kind": "snapshot", "snapshotSequence": 1 if compressed else 4,
+                              "projection": {"thread": {"id": "focused"},
+                                             "turnItems": [{"id": "answer", "type": "assistant_message",
+                                               "text": "🧪" if compressed else "🧪 connected",
+                                               "streaming": compressed, "status": "running" if compressed else "completed",
+                                               "ordinal": 1, "createdAt": "2026-12-15T00:00:00.000Z"}]}})
+                    elif tag == "assets.createUrl":
+                        resource = msg["payload"]["resource"]
+                        assert (resource["_tag"], resource["cwd"], resource["path"]) == (
+                            "draft-workspace-file", "/workspace/app", "fixture.pdf")
+                        finish({"relativeUrl": "/api/assets/fixture.pdf"})
+                    elif tag == "server.getUsageSummary":
+                        finish({"result": "ok"})
+                        for sequence, offset, chunk in [(2, 2, " connected"), (3, 44, "incorrect")]:
+                            self.send_frame({"_tag": "Chunk", "requestId": subscriptions["thread"], "values": [
+                                {"kind": "text-delta", "sequence": sequence, "target": "turn-item", "id": "answer",
+                                 "offset": offset, "chunk": chunk, "occurredAt": "2026-12-15T00:00:00.000Z"}]})
+                    continue
                 if mode == "inflight" and msg.get("tag") == "server.getUsageSummary":
                     time.sleep(0.45)
                     self.send_frame({"_tag": "Exit", "requestId": msg["id"],
@@ -119,9 +169,9 @@ class ReconnectChecks(unittest.TestCase):
             subprocess.run(["swiftc", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
                             root / "TokenBoard/Core/DashboardSnapshot.swift",
                             *(code / (name + ".swift") for name in
-                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend")),
+                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+            for mode in ("race", "parallel", "protocol", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
                     self.run_case(binary, mode)
 
@@ -140,7 +190,7 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])
             elif mode != "healthy":
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

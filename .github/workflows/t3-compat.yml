@@ -1,0 +1,77 @@
+name: TokenBoard T3 direct compatibility
+
+on:
+  push:
+    branches: [feat/t3-direct-parity]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tokenboard-t3-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate RPC client, CLI and scripted reconnects
+        run: |
+          xcodebuild -version
+          bash scripts/check-t3-compat.sh
+
+      - name: Build app and smoke test launch on iOS 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          RESULTS="$RUNNER_TEMP/tokenboard-results"
+          BUILD="$RUNNER_TEMP/tokenboard-derived"
+          mkdir -p "$RESULTS"
+          DEVICE="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime, entries in sorted(devices.items(), reverse=True):
+              if "iOS-26-" not in runtime:
+                  continue
+              for device in entries:
+                  if device["isAvailable"] and device["name"].startswith("iPhone"):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No available iOS 26 iPhone simulator")
+          ')"
+          xcrun simctl boot "$DEVICE"
+          xcodebuild -project TokenBoard.xcodeproj -scheme TokenBoard \
+            -configuration Debug -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$DEVICE" \
+            -derivedDataPath "$BUILD" CODE_SIGNING_ALLOWED=NO \
+            build > "$RESULTS/xcodebuild.log" 2>&1 || { tail -100 "$RESULTS/xcodebuild.log"; exit 1; }
+          xcrun simctl bootstatus "$DEVICE" -b
+          APP="$BUILD/Build/Products/Debug-iphonesimulator/TokenBoard.app"
+          xcrun simctl install "$DEVICE" "$APP"
+          xcrun simctl launch "$DEVICE" local.tokenboard.preview --claude-code-empty-demo
+          sleep 3
+          xcrun simctl io "$DEVICE" screenshot "$RESULTS/TokenBoard-iOS26.png"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RESULTS/TokenBoard-iOS26-arm64-simulator.zip"
+
+      - name: Build unsigned device archive for optional personal signing
+        run: |
+          RESULTS="$RUNNER_TEMP/tokenboard-results"
+          bash scripts/build-ipa.sh > "$RESULTS/device-build.log" 2>&1 || { tail -100 "$RESULTS/device-build.log"; exit 1; }
+          cp dist/*-unsigned.ipa "$RESULTS/"
+          (cd "$RESULTS" && shasum -a 256 ./*-unsigned.ipa > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: TokenBoard-iOS26-validation
+          path: ${{ runner.temp }}/tokenboard-results/
+          if-no-files-found: ignore
+          retention-days: 7
