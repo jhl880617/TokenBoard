@@ -5,7 +5,7 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 code=TokenBoard/Features/Code
 "${SWIFTC:-swiftc}" -swift-version 5 -parse-as-library \
-  "$code"/{CodeModels,T3Client,T3MessageSubmission,T3ThreadDelta,T3WorkspaceFile,T3RuntimeReply,T3ScheduledTaskEdit,T3WorkingTreeRefresh}.swift \
+  "$code"/{CodeModels,T3Client,T3MessageSubmission,T3ThreadDelta,T3WorkspaceFile,T3RuntimeReply,T3ScheduledTaskEdit,T3WorkingTreeRefresh,T3ShellWire}.swift \
   Tests/T3TransportChecks.swift -o "$out/transport"
 if [[ "$(uname -s)" == Darwin ]]; then
   "${SWIFTC:-swiftc}" -swift-version 5 -D TOKENBOARD_SNAPSHOT_CHECKS -parse-as-library \

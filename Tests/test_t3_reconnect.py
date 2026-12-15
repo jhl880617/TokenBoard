@@ -91,6 +91,39 @@ class Host(BaseHTTPRequestHandler):
                 mask = self.rfile.read(4)
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
                 msg = json.loads(payload)
+                if mode == "shellDeltas" and msg.get("_tag") == "Request":
+                    tag, req = msg["tag"], msg["id"]
+                    def chunk(sub, value):
+                        self.send_frame({"_tag": "Chunk", "requestId": sub, "values": [value]})
+                    if tag == "orchestration.subscribeShell":
+                        assert msg["payload"].get("acceptShellDeltas") is True
+                        self.server.shell_count += 1
+                        subscriptions["shell"] = req
+                        recovered = self.server.shell_count > 1
+                        chunk(req, {"kind": "snapshot", "snapshot": {"snapshotSequence": 30 if recovered else 10,
+                              "threads": [{"id": "focused", "title": "Recovered" if recovered else "Original",
+                                           "projectId": "root", "snoozedUntil": "2026-12-15T00:00:00Z",
+                                           "modelSelection": {"instanceId":"codex", "model":"fixture"}}],
+                              "projects": [{"id": "root", "workspaceRoot": "/fixture"}]}})
+                    elif tag == "subscribeServerConfig":
+                        chunk(req, {"config": {"providers": []}})
+                    elif tag == "server.getUsageSummary":
+                        self.send_frame({"_tag": "Exit", "requestId": str(req),
+                                         "exit": {"_tag": "Success", "value": {"result": "ok"}}})
+                        self.server.shell_stage += 1
+                        sub = subscriptions["shell"]
+                        if self.server.shell_stage == 1:
+                            chunk(sub, {"kind": "thread.patched", "sequence": 12, "location": "active", "threadId": "focused",
+                                        "patch": {"title": "Patched", "snoozedUntil": None}})
+                            chunk(sub, {"kind": "cursor", "sequence": 15})
+                            chunk(sub, {"kind": "thread.patched", "sequence": 13, "location": "active", "threadId": "focused",
+                                        "patch": {"title": "Stale"}})
+                        else:
+                            chunk(sub, {"kind": "thread.patched", "sequence": 21, "location": "active", "threadId": "missing",
+                                        "patch": {"title": "No base"}})
+                            chunk(sub, {"kind": "thread.patched", "sequence": 22, "location": "active", "threadId": "focused",
+                                        "patch": {"title": "Invalidated generation"}})
+                    continue
                 if mode == "queue" and msg.get("_tag") == "Request":
                     tag, request_id = msg["tag"], msg["id"]
                     thread = {"id": "focused", "title": "Queue fixture"}
@@ -302,9 +335,9 @@ class ReconnectChecks(unittest.TestCase):
             subprocess.run(["swiftc", "-D", "DEBUG", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
                             root / "TokenBoard/Core/DashboardSnapshot.swift",
                             *(code / (name + ".swift") for name in
-                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit")),
+                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "protocol", "controls", "queue", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
+            for mode in ("race", "parallel", "protocol", "controls", "queue", "shellDeltas", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
                     self.run_case(binary, mode)
 
@@ -319,6 +352,8 @@ class ReconnectChecks(unittest.TestCase):
                 host.worktree_reads = []
                 host.history_reads = 0
                 host.queue_seq = 1
+                host.shell_count = 0
+                host.shell_stage = 0
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
@@ -328,6 +363,8 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].history_reads, 1)
             if mode == "queue":
                 self.assertEqual([p.get("beforeRunId") for p in servers[0].mutations], ["a", None])
+            if mode == "shellDeltas":
+                self.assertEqual(servers[0].shell_count, 2)
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 3)
@@ -335,7 +372,7 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "race":
                 self.assertEqual([s.attempts for s in servers], [1, 2])
             elif mode != "healthy":
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "shellDeltas": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

@@ -88,6 +88,29 @@ struct T3ReconnectChecks {
             print("切网保留在途请求通过")
             return
         }
+        if mode == "shellDeltas" {
+            let result = await backend.reconnect()
+            precondition(result.isConnected)
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            try await Task.sleep(for: .milliseconds(140))
+            let patched = await backend.currentCachedShellSnapshot()?.presentation.byID["focused"]
+            precondition(patched?.title == "Patched" && patched?.snoozedUntil == nil)
+            precondition(patched?.model == "codex/fixture" && patched?.cwd == "/fixture")
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            let deadline = ContinuousClock.now + .seconds(2)
+            var recovered = false
+            while ContinuousClock.now < deadline {
+                if await backend.currentCachedShellSnapshot()?.presentation.byID["focused"]?.title == "Recovered" {
+                    recovered = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let phase = await backend.currentLinkPhase()
+            precondition(recovered && phase.isConnected)
+            print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
+            return
+        }
         if mode == "queue" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()

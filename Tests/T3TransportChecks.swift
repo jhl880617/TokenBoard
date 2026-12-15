@@ -106,6 +106,7 @@ struct T3TransportChecks {
         workingTreeRefresh()
         orderedHistoryPages()
         queueMovesAndVisibility()
+        try sparseShell()
         fileScopeBoundaries()
         try modelWirePolicy()
         try approvalReplyPolicy()
@@ -481,6 +482,47 @@ struct T3TransportChecks {
         precondition(index.replace(userItem("turn-item", message: "msg-1"), at: 0, groups: &groups))
         precondition(index.offset(for: "first-fallback") == nil && index.offset(for: "turn-item") == 0)
         precondition(index.offset(forMessageID: "msg-1") == 0 && index.offset(forMessageID: "msg-2") == 1)
+    }
+
+    private static func sparseShell() throws {
+        var cursor = T3ShellCursor()
+        cursor.install(11)
+        precondition(!cursor.accepts(11) && !cursor.accepts(10) && cursor.accepts(nil))
+        cursor.accept(17) // heartbeat skips unrelated events
+        precondition(!cursor.accepts(16) && cursor.sequence == 17)
+        cursor.requireSnapshot()
+        cursor.accept(19)
+        precondition(cursor.sequence == 17 && !cursor.accepts(20))
+        cursor.install(24)
+        cursor.accept(25)
+        precondition(cursor.sequence == 25 && !cursor.awaitingSnapshot)
+        var full: CodeJSONValue = .object([
+            "id": .string("thread"), "title": .string("fixture"), "modelSelection": .object(["model": .string("fixture")]),
+            "snoozedUntil": .string("2026-12-15T10:00:00Z"), "latestVisibleMessage": .object([
+                "text": .string(String(repeating: "A settled long preview. ", count: 96))
+            ])
+        ])
+        let encoder = JSONEncoder()
+        var fullBytes = 0, patchBytes = 0
+        for position in 0..<120 {
+            let patch = CodeJSONValue.object(["title": .string("Revision \(position)"), "snoozedUntil": .null])
+            guard let updated = T3ShellWire.applyPatch(patch, base: full, id: "thread") else {
+                preconditionFailure("compatible sparse patch expected")
+            }
+            precondition(updated.t3String("title") == "Revision \(position)")
+            precondition(updated.objectValue?["snoozedUntil"] == .null)
+            precondition(updated.field("modelSelection") == full.field("modelSelection"))
+            precondition(updated.field("latestVisibleMessage") == full.field("latestVisibleMessage"))
+            let whole = CodeJSONValue.object(["kind": .string("thread.updated"), "thread": updated,
+                                               "location": .string("active"), "sequence": .int(position)])
+            let sparse = CodeJSONValue.object(["kind": .string("thread.patched"), "threadId": .string("thread"),
+                                                "patch": patch, "location": .string("active"), "sequence": .int(position)])
+            fullBytes += try encoder.encode(whole).count
+            patchBytes += try encoder.encode(sparse).count
+            full = updated
+        }
+        precondition(patchBytes < fullBytes && T3ShellWire.applyPatch(.object(["id": .string("other")]), base: full, id: "thread") == nil)
+        print("sparse shell replay: 120 matched rows, full \(fullBytes) bytes, sparse \(patchBytes) bytes")
     }
 
     private static func cancellationAndOversize() async throws {

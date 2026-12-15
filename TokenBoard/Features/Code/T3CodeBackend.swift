@@ -182,6 +182,9 @@ actor T3CodeBackend {
     private var activeBaseURL: URL?
     private var activeHostKey: String?
     private var shellTask: Task<Void, Never>?
+    private var shellRepairTask: Task<Void, Never>?
+    private var shellSubscription = UUID()
+    private var shellCursor = T3ShellCursor()
     private var configTask: Task<Void, Never>?
     private var connecting: Task<Void, Error>?
     private var shellPresentationCache = T3ShellPresentationCache()
@@ -702,7 +705,7 @@ actor T3CodeBackend {
         let candidate = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token), session: sockets)
         do {
             try await candidate.connect(skipDescriptorCheck: true, preFetchedTicket: ticket)
-            let shell = await candidate.subscribe("orchestration.subscribeShell")
+            let shell = await candidate.subscribe("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
             let config = await candidate.subscribe("subscribeServerConfig", payload: .object([
                 "omitKeybindings": .bool(true), "usageLimitSources": .bool(true),
                 "providerStatusDeltas": .bool(true), "modelCapabilityProfiles": .bool(true)
@@ -918,8 +921,12 @@ actor T3CodeBackend {
         activeBaseURL = nil
         activeHostKey = nil
         shellTask?.cancel()
+        shellRepairTask?.cancel()
+        shellRepairTask = nil
         configTask?.cancel()
         shellTask = nil
+        shellSubscription = UUID()
+        shellCursor = T3ShellCursor()
         configTask = nil
         rows.removeAll()
         archivedRows.removeAll()
@@ -975,15 +982,19 @@ actor T3CodeBackend {
     private func startShellSubscription(on targetClient: T3Client? = nil, existing: Feed? = nil) {
         guard let activeClient = targetClient ?? client else { return }
         shellTask?.cancel()
+        let subscription = UUID()
+        shellSubscription = subscription
         shellTask = Task { [weak self] in
             guard let self else { return }
             let stream: Feed
             if let existing { stream = existing }
-            else { stream = await activeClient.subscribe("orchestration.subscribeShell") }
+            else {
+                stream = await activeClient.subscribe("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
+            }
             do {
                 for try await value in stream {
                     guard !Task.isCancelled else { return }
-                    await self.handleShellValue(value, from: activeClient)
+                    await self.handleShellValue(value, from: activeClient, subscription: subscription)
                 }
                 if !Task.isCancelled {
                     await self.handleUnexpectedDrop(for: activeClient)
@@ -1016,13 +1027,20 @@ actor T3CodeBackend {
         }
     }
 
-    private func handleShellValue(_ value: CodeJSONValue, from source: T3Client) {
-        guard client === source else { return }
-        switch value.t3String("kind") {
-        case "snapshot":
-            // 带 resolvedRepositoryIdentityRoots 的快照只刷新仓库身份，会话与项目结构以第一份为准。
-            if value.field("resolvedRepositoryIdentityRoots") != nil { return }
+    private func handleShellValue(_ value: CodeJSONValue, from source: T3Client, subscription: UUID? = nil) {
+        guard client === source, subscription == nil || shellSubscription == subscription else { return }
+        let kind = value.t3String("kind")
+        if kind == "snapshot" {
+            // Repository-identity enrichment is not a replacement for the shell rows.
+            guard value.field("resolvedRepositoryIdentityRoots") == nil else { return }
             let snapshot = value.field("snapshot") ?? value
+            guard snapshot.field("threads")?.arrayValue != nil || snapshot.field("projects")?.arrayValue != nil else {
+                recoverShellSnapshot()
+                return
+            }
+            shellRepairTask?.cancel()
+            shellRepairTask = nil
+            shellCursor.install(snapshot.t3Int("snapshotSequence") ?? value.t3Int("snapshotSequence"))
             rows.removeAll()
             archivedRows.removeAll()
             projectsById.removeAll()
@@ -1038,39 +1056,92 @@ actor T3CodeBackend {
                 if let id = project.t3String("id") { projectsById[id] = project }
             }
             notifyShellObservers()
+            return
+        }
+        guard hasShellSnapshot else { return }
+        if kind == "snapshot-required" {
+            recoverShellSnapshot()
+            return
+        }
+        let sequence = kind == "synchronized" ? value.t3Int("throughSequence") : value.t3Int("sequence")
+        guard shellCursor.accepts(sequence) else { return }
+
+        switch kind {
+        case "cursor", "synchronized":
+            shellCursor.accept(sequence)
         case "thread.updated":
             guard let row = value.field("thread"), let id = row.t3String("id") else { return }
+            shellCursor.accept(sequence)
+            putShellRow(row, id: id, archived: value.t3String("location") == "archive")
+        case "thread.patched":
+            guard let id = value.t3String("threadId"), let patch = value.field("patch") else { return }
             let archived = value.t3String("location") == "archive"
-            if archived {
-                guard rows[id] != nil || archivedRows[id] != row else { return }
-                if rows[id] != nil { rows.removeValue(forKey: id) }
-                archivedRows[id] = row
-            } else {
-                guard archivedRows[id] != nil || rows[id] != row else { return }
-                if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
-                rows[id] = row
+            if archived, threadRow(id) == nil {
+                // The archive has its own query; a missing old archive row is not a broken active shell.
+                shellCursor.accept(sequence)
+                return
             }
-            emitRowUpdate(row)
-            notifyShellObservers()
+            let base = archived ? threadRow(id) : rows[id]
+            guard let base, let row = T3ShellWire.applyPatch(patch, base: base, id: id) else {
+                recoverShellSnapshot()
+                return
+            }
+            shellCursor.accept(sequence)
+            putShellRow(row, id: id, archived: archived)
         case "thread.removed":
-            guard let id = value.t3String("threadId"), rows[id] != nil || archivedRows[id] != nil else { return }
+            guard let id = value.t3String("threadId") else { return }
+            shellCursor.accept(sequence)
+            guard rows[id] != nil || archivedRows[id] != nil else { return }
             if rows[id] != nil { rows.removeValue(forKey: id) }
             if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
             notifyShellObservers()
         case "project.updated":
-            guard let project = value.field("project"), let id = project.t3String("id"),
-                  projectsById[id] != project else { return }
+            guard let project = value.field("project"), let id = project.t3String("id") else { return }
+            shellCursor.accept(sequence)
+            guard projectsById[id] != project else { return }
             projectsById[id] = project
             notifyShellObservers()
         case "project.removed":
-            guard let id = value.t3String("projectId"), projectsById[id] != nil else { return }
+            guard let id = value.t3String("projectId") else { return }
+            shellCursor.accept(sequence)
+            guard projectsById[id] != nil else { return }
             projectsById.removeValue(forKey: id)
             notifyShellObservers()
-        case "snapshot-required":
-            startShellSubscription()
         default:
             break
         }
+    }
+
+    private func recoverShellSnapshot() {
+        guard !shellCursor.awaitingSnapshot, let source = client else { return }
+        shellCursor.requireSnapshot()
+        startShellSubscription()
+        let repair = shellSubscription
+        shellRepairTask?.cancel()
+        shellRepairTask = Task { [weak self, weak source] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            guard let source else { return }
+            await self?.finishShellRepair(repair, source: source)
+        }
+    }
+
+    private func finishShellRepair(_ repair: UUID, source: T3Client) {
+        guard shellSubscription == repair, shellCursor.awaitingSnapshot, source === client else { return }
+        handleUnexpectedDrop(for: source)
+    }
+
+    private func putShellRow(_ row: CodeJSONValue, id: String, archived: Bool) {
+        if archived {
+            guard rows[id] != nil || archivedRows[id] != row else { return }
+            if rows[id] != nil { rows.removeValue(forKey: id) }
+            archivedRows[id] = row
+        } else {
+            guard archivedRows[id] != nil || rows[id] != row else { return }
+            if archivedRows[id] != nil { archivedRows.removeValue(forKey: id) }
+            rows[id] = row
+        }
+        emitRowUpdate(row)
+        notifyShellObservers()
     }
 
     private func handleConfigValue(_ value: CodeJSONValue, from source: T3Client) {
