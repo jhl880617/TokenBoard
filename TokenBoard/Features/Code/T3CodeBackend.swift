@@ -821,6 +821,18 @@ actor T3CodeBackend {
         let result: Result<ReadyRoute, Error>
     }
 
+    #if DEBUG && TOKENBOARD_SNAPSHOT_CHECKS
+    // Only the standalone socket fixture may control the measured sample and
+    // hold a hedge until its sibling wins. The app always uses real timings.
+    private var fixtureRouteRace: (latency: Double, holdHedge: (@Sendable (String) async throws -> Void)?)?
+
+    func configureRouteRaceFixture(
+        measuredLatency: Double, holdHedge: (@Sendable (String) async throws -> Void)? = nil
+    ) {
+        fixtureRouteRace = (measuredLatency, holdHedge)
+    }
+    #endif
+
     private func raceRoutes(
         _ candidates: [String], token: String, host: String, credential: Data, attempt: Int
     ) async throws -> ReadyRoute {
@@ -834,6 +846,9 @@ actor T3CodeBackend {
         let reusable = recentShell.flatMap { $0.expiresAt > .now ? $0 : nil }
         let delay = ordered.first.flatMap { routeHistory[network + $0] }
             .map { min(0.15, max(0.025, $0.latency * 1.2)) } ?? 0.015
+        #if DEBUG && TOKENBOARD_SNAPSHOT_CHECKS
+        let fixtureRouteRace = self.fixtureRouteRace
+        #endif
         var winner: ReadyRoute?
         var failures: [Error] = []
         await withTaskGroup(of: RouteResult.self) { group in
@@ -841,7 +856,17 @@ actor T3CodeBackend {
                 group.addTask {
                     var start = ContinuousClock.now
                     do {
-                        if index > 0 { try await Task.sleep(for: .seconds(min(0.45, delay * Double(index)))) }
+                        if index > 0 {
+                            #if DEBUG && TOKENBOARD_SNAPSHOT_CHECKS
+                            if let holdHedge = fixtureRouteRace?.holdHedge {
+                                try await holdHedge(address)
+                            } else {
+                                try await Task.sleep(for: .seconds(min(0.45, delay * Double(index))))
+                            }
+                            #else
+                            try await Task.sleep(for: .seconds(min(0.45, delay * Double(index))))
+                            #endif
+                        }
                         try Task.checkCancellation()
                         guard let url = URL(string: address) else { throw T3ClientError.invalidURL }
                         start = .now
@@ -868,7 +893,12 @@ actor T3CodeBackend {
                 case .success(let ready):
                     winner = ready
                     group.cancelAll()
-                    history.latency = routeHistory[key] == nil ? item.elapsed : history.latency * 0.6 + item.elapsed * 0.4
+                    #if DEBUG && TOKENBOARD_SNAPSHOT_CHECKS
+                    let sample = fixtureRouteRace?.latency ?? item.elapsed
+                    #else
+                    let sample = item.elapsed
+                    #endif
+                    history.latency = routeHistory[key] == nil ? sample : history.latency * 0.6 + sample * 0.4
                     history.reliability = 0.7 * history.reliability + 0.3
                 case .failure(let error):
                     let failure = mapped(error)

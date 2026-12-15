@@ -24,8 +24,16 @@ class Host(BaseHTTPRequestHandler):
             return
         if self.server.mode in ("healthy", "handover") and self.server.attempts == 2:
             time.sleep(0.16)
+        if self.server.mode == "stall" and self.server.attempts == 2:
+            self.server.hedge_requested.set()
         if self.server.mode == "backup":
-            time.sleep(0.06)
+            if self.server.attempts == 1 and not self.server.primary_shell_waiting.wait(3):
+                self.send_error(503, "fixture did not observe the stalled primary shell")
+                return
+            if (self.server.attempts == 2 and self.server.race_late
+                    and not self.server.hedge_requested.wait(3)):
+                self.send_error(503, "fixture did not observe the delayed hedge")
+                return
         if self.server.mode == "normal" and self.server.attempts in (1, 2, 3, 8):
             self.send_error(503)
             return
@@ -394,6 +402,9 @@ class Host(BaseHTTPRequestHandler):
                     if mode in ("silent", "handover") and attempt == 1:
                         continue
                     reply = {"_tag": "Pong"}
+                elif msg.get("tag") == "orchestration.subscribeShell" and mode == "stall":
+                    self.server.primary_shell_waiting.set()
+                    continue
                 elif msg.get("tag") == "orchestration.subscribeShell" and not stalled:
                     reply = {"_tag": "Chunk", "requestId": msg["id"],
                              "values": [{"kind": "snapshot", "snapshot": {"threads": [], "projects": []}}]}
@@ -425,7 +436,7 @@ class ReconnectChecks(unittest.TestCase):
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "parallel", "protocol", "controls", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
+            for mode in ("race", "raceLate", "parallel", "protocol", "controls", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
                          "warmShellNoReceipt", "warmShellRejected", "warmShellCredential", "warmShellOld",
                          "warmShellPermission", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
@@ -434,9 +445,14 @@ class ReconnectChecks(unittest.TestCase):
     def run_case(self, binary, mode):
         with ExitStack() as stack:
             servers = []
-            for role in (["stall", "backup"] if mode == "race" else [mode]):
+            racing = mode in ("race", "raceLate")
+            primary_shell_waiting, hedge_requested = threading.Event(), threading.Event()
+            for role in (["stall", "backup"] if racing else [mode]):
                 host = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Host))
                 host.mode = role
+                host.primary_shell_waiting = primary_shell_waiting
+                host.hedge_requested = hedge_requested
+                host.race_late = mode == "raceLate"
                 host.attempts = 0
                 host.mutations = []
                 host.worktree_reads = []
@@ -475,8 +491,10 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 4)
                 self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
-            if mode == "race":
-                self.assertEqual([s.attempts for s in servers], [1, 2])
+            if racing:
+                self.assertTrue(primary_shell_waiting.is_set())
+                self.assertEqual(hedge_requested.is_set(), mode == "raceLate")
+                self.assertEqual([s.attempts for s in servers], [2 if mode == "raceLate" else 1, 2])
             elif mode != "healthy" and not mode.startswith("warmShell"):
                 expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])

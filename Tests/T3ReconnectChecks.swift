@@ -28,12 +28,29 @@ enum T3Settings {
     static func saveServerVersion(_ version: String) {}
 }
 
+/// Keeps the non-leading candidate before its ticket until normal task-group cancellation.
+private actor RouteHedgeProbe {
+    private(set) var cancelled: [String] = []
+
+    func wait(for route: String) async throws {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        defer { continuation.finish() }
+        for await _ in stream {}
+        if Task.isCancelled { cancelled.append(route) }
+        try Task.checkCancellation()
+    }
+}
+
 @main
 struct T3ReconnectChecks {
     static func main() async throws {
         let backend = T3CodeBackend.shared
         let mode = CommandLine.arguments[1]
-        if mode == "race" {
+        if mode == "race" || mode == "raceLate" {
+            // Use a fixed RTT *sample* when recording a winner. Actual HTTP/WS,
+            // route ranking, and production delays in raceLate still run.
+            let fixtureSample = 0.10
+            await backend.configureRouteRaceFixture(measuredLatency: fixtureSample)
             let start = ContinuousClock.now
             let result = await backend.reconnect()
             let elapsed = start.duration(to: .now)
@@ -42,8 +59,26 @@ struct T3ReconnectChecks {
             print("首选线路不返回列表，备用线路恢复耗时", elapsed)
             // 清除全局最近成功地址，验证内存里的线路质量排序能独立生效。
             T3Settings.lastGoodURL = nil
-            let again = await backend.reconnect()
-            precondition(again.activeURL == T3Settings.candidateURLs.last)
+            if mode == "race" {
+                // This scenario is about cancelling a not-yet-started hedge, not
+                // how many milliseconds the runner takes to finish a handshake.
+                let probe = RouteHedgeProbe()
+                await backend.configureRouteRaceFixture(measuredLatency: fixtureSample) {
+                    try await probe.wait(for: $0)
+                }
+                let again = await backend.reconnect()
+                let cancelled = await probe.cancelled
+                precondition(again.isConnected && again.activeURL == T3Settings.candidateURLs.last)
+                precondition(cancelled == Array(T3Settings.candidateURLs.prefix(1)))
+                print("已学到备用线路优先；首快照确认后取消未开始的原线路")
+            } else {
+                // Python withholds the preferred route's ticket until the real
+                // hedge issues its own request. Both may race, but the stalled
+                // route must never be installed as the winning connection.
+                let again = await backend.reconnect()
+                precondition(again.isConnected && again.activeURL == T3Settings.candidateURLs.last)
+                print("备线晚于原定竞速窗：允许并发探测，仍等备线首份列表")
+            }
             return
         }
         if mode == "handover" {
