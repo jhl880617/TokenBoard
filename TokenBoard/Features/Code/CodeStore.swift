@@ -1173,6 +1173,8 @@ final class CodeStore {
             if !isDebugDemoMode {
                 await refreshAll(silent: true)
             }
+            #else
+            await refreshAll(silent: true)
             #endif
         }
         persistIndexSnapshot()

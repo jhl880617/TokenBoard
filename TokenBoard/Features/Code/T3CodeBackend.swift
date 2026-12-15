@@ -1776,7 +1776,7 @@ actor T3CodeBackend {
                 "commandId": .string(UUID().uuidString),
                 "type": .string("thread.merge_back"),
                 "createdBy": .string("user"),
-                "creationSource": .string("web"),
+                "creationSource": .string("mobile"),
                 "sourceThreadId": .string(sessionId),
                 "targetThreadId": .string(targetId),
                 "sourcePoint": .object(["type": .string("latest_stable")]),
@@ -2609,16 +2609,19 @@ actor T3CodeBackend {
             guard let catalog, projectsById[projectID] != nil else { throw T3CodeError.invalidResponse }
             let ready = catalog.readyEngines(T3Mapping.engines(config: config), project: projectID)
             let preferred = catalog.selection(for: projectID)
-            if let preferred, ready.contains(where: { $0.engine == preferred.t3String("instanceId") }) {
+            let selectedProvider: String
+            if let preferred, let id = preferred.t3String("instanceId"), ready.contains(where: { $0.engine == id }) {
                 data["modelSelection"] = preferred
+                selectedProvider = id
             } else {
                 guard let engine = ready.first(where: { catalog.preferred($0.engine) != nil })?.engine else {
                     throw T3CodeError.modelUnavailable
                 }
                 data["modelSelection"] = try modelSelection(engine: engine, model: nil, thinkingLevel: nil).json
+                selectedProvider = engine
             }
             data["workspaceStrategy"] = .object(["type": .string("root")])
-            data["runtimeMode"] = .string("approval-required")
+            data["runtimeMode"] = .string(defaultRuntimeMode(provider: selectedProvider))
             data["interactionMode"] = .string("default")
         }
         _ = try await call("scheduledTasks.upsert", payload: .object(data))

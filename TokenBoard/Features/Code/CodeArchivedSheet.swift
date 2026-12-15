@@ -57,9 +57,12 @@ struct CodeArchivedSheet: View {
                 restoring = session.id
                 Task {
                     defer { restoring = nil }
-                    try? await store.manageSession(id: session.id, action: "restore")
-                    await store.loadArchivedSessions()
-                    await store.refreshAll(silent: true)
+                    do {
+                        try await store.manageSession(id: session.id, action: "restore")
+                        await store.loadArchivedSessions()
+                    } catch {
+                        store.sessionError = error.localizedDescription
+                    }
                 }
             } label: {
                 Text(restoring == session.id ? "恢复中" : "取消归档")

@@ -1709,6 +1709,8 @@ enum DirectChatClient {
         if config.providerProtocol == .openAICompatible && supportsOpenAIReasoningParam(config.model) {
             body["max_completion_tokens"] = max(maxTokens, 512)
             body["reasoning_effort"] = "low"
+        } else if config.providerProtocol == .openAICompatible && isOtherReasoningModel(config.model) {
+            body["max_tokens"] = max(maxTokens, 512)
         } else if config.providerProtocol != .gemini {
             body["max_tokens"] = maxTokens
         }
@@ -1766,8 +1768,19 @@ enum DirectChatClient {
     }
 
     private static func supportsOpenAIReasoningParam(_ model: String) -> Bool {
-        let lower = model.lowercased()
-        return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.contains("gpt-5")
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tail = lower.split(separator: "/").last.map(String.init) ?? lower
+        return tail == "o1" || tail.hasPrefix("o1-")
+            || tail == "o3" || tail.hasPrefix("o3-")
+            || tail == "o4" || tail.hasPrefix("o4-")
+            || tail.contains("gpt-5")
+    }
+
+    private static func isOtherReasoningModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("deepseek-reasoner")
+            || lower.contains("deepseek-r1")
+            || lower.contains("qwq")
     }
 
     private static func supportsAnthropicThinking(_ model: String) -> Bool {
@@ -1781,6 +1794,6 @@ enum DirectChatClient {
 
     private static func supportsGeminiThinking(_ model: String) -> Bool {
         let lower = model.lowercased()
-        return lower.contains("2.5") || lower.contains("thinking")
+        return lower.contains("2.5") || lower.contains("gemini-3") || lower.contains("thinking")
     }
 }
