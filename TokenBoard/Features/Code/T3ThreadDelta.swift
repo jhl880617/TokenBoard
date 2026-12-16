@@ -177,6 +177,7 @@ enum T3TurnItemOrder {
 /// Prepends the settled prefix without recomputing presentation for the current
 /// conversation. A live tail may change while the older page is being prepared.
 struct T3PreparedHistory {
+    private let pageIDs: [String]
     private let prefix: [CodeTimelineItem]
     private let prefixGroups: [CodeTimelineGroup]
     private let originalHead: CodeTimelineGroup?
@@ -184,6 +185,7 @@ struct T3PreparedHistory {
     private let fallback: (items: [CodeTimelineItem], groups: [CodeTimelineGroup])?
 
     init(page: [CodeTimelineItem], current: [CodeTimelineItem], head: CodeTimelineGroup?) {
+        pageIDs = page.map(\.id)
         var seen = Set(current.map(\.id))
         prefix = page.filter { seen.insert($0.id).inserted }
         if let latest = prefix.last?.ordinal, let first = current.first?.ordinal, latest > first {
@@ -220,7 +222,12 @@ struct T3PreparedHistory {
         if let fallback {
             return revisionUnchanged ? .ready(fallback.items, fallback.groups) : .needsPreparation
         }
-        if prefix.isEmpty { return revisionUnchanged ? .unchanged : .needsPreparation }
+        if prefix.isEmpty {
+            if revisionUnchanged || pageIDs.allSatisfy({ index.offset(for: $0) != nil }) {
+                return .unchanged
+            }
+            return .needsPreparation
+        }
         if !revisionUnchanged,
            prefix.contains(where: { index.offset(for: $0.id) != nil }) {
             return .needsPreparation

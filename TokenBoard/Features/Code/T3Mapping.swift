@@ -920,7 +920,7 @@ enum T3Mapping {
             request.questions = questions
             return ApprovalContext(
                 request: request,
-                kind: kind,
+                kind: "user_input",
                 decisions: [:],
                 questionId: first?.id,
                 answerValues: values,

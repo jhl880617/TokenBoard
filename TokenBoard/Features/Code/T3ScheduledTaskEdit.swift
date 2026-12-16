@@ -15,7 +15,7 @@ enum T3ScheduledTaskEdit {
                 "type": .string("fixed_time"),
                 "timeOfDay": .string(String(format: "%02d:%02d", hour, minute))
             ]
-            if let weekdays = raw.objectValue?["weekdays"] {
+            if let weekdays = raw.field("weekdays") {
                 guard let values = weekdays.arrayValue,
                       values.allSatisfy({ $0.intValue.map { (0...6).contains($0) } == true }) else { return nil }
                 let days = Set(values.compactMap(\.intValue)).sorted()

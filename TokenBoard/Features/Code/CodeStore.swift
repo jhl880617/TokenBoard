@@ -152,6 +152,7 @@ final class CodeStore {
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var hasPendingShellSync = false
     @ObservationIgnored private var sessionLoadGeneration: Int = 0
+    @ObservationIgnored private var timelineSyncGeneration: Int = 0
     @ObservationIgnored private var serverConfigurationRevision: UInt64 = 0
 
     @ObservationIgnored private var liveDrafts: [String: String] = [:]
@@ -1504,6 +1505,7 @@ final class CodeStore {
         }
         #endif
         let generation = sessionLoadGeneration
+        let syncGeneration = timelineSyncGeneration
         let source = diskCache
         isLoadingOlderHistory = true
         defer {
@@ -1517,7 +1519,8 @@ final class CodeStore {
             var attempts = 0
             while true {
                 guard source === diskCache, activeSession?.id == sid, Self.currentHost == host,
-                      sessionLoadGeneration == generation, !Task.isCancelled else { return }
+                      sessionLoadGeneration == generation, timelineSyncGeneration == syncGeneration,
+                      !Task.isCancelled else { return }
                 flushPendingDeltas()
                 let revision = timelineRevision
                 let snapshot = timeline
@@ -1529,7 +1532,8 @@ final class CodeStore {
                     await work.value
                 }, onCancel: { work.cancel() })
                 guard source === diskCache, activeSession?.id == sid, Self.currentHost == host,
-                      sessionLoadGeneration == generation, !Task.isCancelled else { return }
+                      sessionLoadGeneration == generation, timelineSyncGeneration == syncGeneration,
+                      !Task.isCancelled else { return }
                 flushPendingDeltas()
                 switch prepared.apply(current: timeline, groups: timelineGroups,
                                       index: timelineGroupIndex, revisionUnchanged: revision == timelineRevision) {
@@ -1539,8 +1543,17 @@ final class CodeStore {
                     break
                 case .needsPreparation:
                     // A very unusual overlap may keep moving during a live turn. Wait
-                    // briefly and retry against the actual head, without blocking rendering.
+                    // briefly and retry against the actual head, then settle directly.
                     attempts += 1
+                    if attempts >= 4 {
+                        let settled = T3PreparedHistory(page: page.items, current: timeline, head: timelineGroups.first)
+                        if case .ready(let items, let groups) = settled.apply(
+                            current: timeline, groups: timelineGroups, index: timelineGroupIndex, revisionUnchanged: true
+                        ) {
+                            setTimeline(items, prebuiltGroups: groups)
+                        }
+                        break
+                    }
                     try await Task.sleep(for: .milliseconds(min(400, attempts * 80)))
                     continue
                 }
@@ -2880,6 +2893,7 @@ final class CodeStore {
                 interactionMode: payload["interactionMode"]?.stringValue
             )
         case "timeline_sync":
+            timelineSyncGeneration &+= 1
             let snapshot = evt.timelineSnapshot
             let syncedSession = snapshot?.session ?? payload["session"]?.decode(as: CodeSessionSummary.self)
             if let syncedSession {

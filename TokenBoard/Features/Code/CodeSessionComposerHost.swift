@@ -691,17 +691,20 @@ struct CodeSessionComposerHost: View {
         Task {
             defer { isSending = false }
             let accepted = await store.sendMessage(text, mode: mode, attachments: attachments, fileQuotes: fileQuotes)
-            guard store.configurationVersion == version, store.activeSession?.id == sessionID else { return }
+            guard store.configurationVersion == version else { return }
             if accepted {
                 store.removeFileQuotes(sentQuoteIDs, for: sessionID)
                 if keepsComposer {
-                    cancelAllAttachmentUploads()
-                    draft = ""
                     store.clearDraft(for: sessionID)
-                    pendingAttachments.removeAll()
+                    if store.activeSession?.id == sessionID {
+                        cancelAllAttachmentUploads()
+                        draft = ""
+                        pendingAttachments.removeAll()
+                    }
                 }
                 return
             }
+            guard store.activeSession?.id == sessionID else { return }
             // 若因瞬时断网/切网发送失败，自动转入等待发送发件箱，不丢内容也不报错打回。
             if !store.linkPhase.isConnected {
                 if keepsComposer {

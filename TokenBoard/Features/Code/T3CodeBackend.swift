@@ -1380,10 +1380,15 @@ actor T3CodeBackend {
     private func waitForThread(_ threadId: String, timeout: Double) async throws {
         if let state = threadStreams[threadId], state.hasSnapshot { return }
         if threadStreams[threadId] == nil {
+            guard client != nil else { throw T3CodeError.disconnected }
             threadStreams[threadId] = ThreadStream()
             startThreadSubscription(threadId)
         }
-        guard let subscription = threadStreams[threadId]?.subscription else { throw T3CodeError.disconnected }
+        guard let state = threadStreams[threadId], state.task != nil else {
+            if threadStreams[threadId]?.hasSnapshot != true { threadStreams.removeValue(forKey: threadId) }
+            throw T3CodeError.disconnected
+        }
+        let subscription = state.subscription
         let timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(timeout))
             guard !Task.isCancelled else { return }
@@ -1609,7 +1614,16 @@ actor T3CodeBackend {
                     projectedItem?.ordinal = entry.ordinal
                     pending.append(("timeline_item", [:]))
                 }
-                if payload.t3String("requestId") != nil { refreshApprovals(&state, threadId: threadId) }
+                if payload.t3String("requestId") != nil {
+                    let before = state.approvals
+                    refreshApprovals(&state, threadId: threadId)
+                    for (requestId, context) in state.approvals where before[requestId]?.request != context.request {
+                        pending.append(("approval_request", ["request": json(context.request)]))
+                    }
+                    for requestId in before.keys where state.approvals[requestId] == nil {
+                        pending.append(("approval_resolved", ["requestId": .string(requestId)]))
+                    }
+                }
                 let next = statusSnapshot(threadId: threadId, state: state)
                 if next != state.status {
                     state.status = next
@@ -3077,8 +3091,9 @@ actor T3CodeBackend {
     private func detach(sessionId: String, token: UUID) {
         guard var state = threadStreams[sessionId] else { return }
         guard state.consumers.removeValue(forKey: token) != nil else { return }
-        if state.consumers.isEmpty {
+        if state.consumers.isEmpty && (threadWaiters[sessionId]?.isEmpty ?? true) {
             state.task?.cancel()
+            cancelHistoryDownloads(subscription: state.subscription)
             threadStreams.removeValue(forKey: sessionId)
         } else {
             threadStreams[sessionId] = state
@@ -3347,7 +3362,8 @@ actor T3CodeBackend {
     /// 取项目 favicon：先 `assets.createUrl` 换成签名 URL，再带 token 下载原图。
     func projectFaviconData(workspaceRoot: String, faviconPath: String?) async throws -> Data {
         try await ensureConnected()
-        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        let host = pairedHostKey
+        guard let source = client, let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
         var resource: [String: CodeJSONValue] = [
             "_tag": .string("project-favicon"),
             "cwd": .string(workspaceRoot),
@@ -3359,6 +3375,7 @@ actor T3CodeBackend {
             "assets.createUrl",
             payload: .object(["resource": .object(resource)])
         )
+        guard source === client, pairedHostKey == host, activeBaseURL == baseURL else { throw T3CodeError.disconnected }
         guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
         var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
         if let token = try? T3Settings.token() {
@@ -3374,7 +3391,8 @@ actor T3CodeBackend {
     /// 取附件内容：先用 `assets.createUrl` 换成签名 URL，再带 token 下载字节。
     func attachmentData(attachmentId: String) async throws -> Data {
         try await ensureConnected()
-        guard let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        let host = pairedHostKey
+        guard let source = client, let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
         let result = try await call(
             "assets.createUrl",
             payload: .object([
@@ -3384,6 +3402,7 @@ actor T3CodeBackend {
                 ]),
             ])
         )
+        guard source === client, pairedHostKey == host, activeBaseURL == baseURL else { throw T3CodeError.disconnected }
         guard let relative = result.t3String("relativeUrl") else { throw T3CodeError.invalidResponse }
         var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
         if let token = try? T3Settings.token() {
