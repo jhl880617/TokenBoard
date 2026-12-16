@@ -6,7 +6,8 @@ import UIKit
 import UniformTypeIdentifiers
 
 enum ClaudeChatTypography {
-    static let bodySize: CGFloat = 17
+    static let bodySize: CGFloat = ClaudeConversationFontSize.standard.bodySize
+    static let composerSize: CGFloat = 17
 }
 
 private struct IdentifiedURL: Identifiable {
@@ -42,6 +43,11 @@ struct ClaudeChatView: View {
     @State private var submittedEdit: (id: String, message: ClaudeChatMessage, text: String)?
     @AppStorage(ClaudeLinkOpenMode.preferenceKey) private var linkOpenModeRaw = ClaudeLinkOpenMode.defaultBrowser.rawValue
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
+
+    private var conversationBodySize: CGFloat {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    }
     @State private var inAppBrowserURL: IdentifiedURL?
     @State private var showsIncognitoInfo = false
     @State private var inputFrame: CGRect = .zero
@@ -188,7 +194,7 @@ struct ClaudeChatView: View {
                 ClaudeMessageShare(text: message.content)
             case .selection(let message):
                 NavigationStack {
-                    ClaudeSelectableMessage(text: message.content)
+                    ClaudeSelectableMessage(text: message.content, fontSize: conversationBodySize)
                         .background(ClaudePalette.canvas)
                         .navigationTitle("选择文本")
                         .navigationBarTitleDisplayMode(.inline)
@@ -638,7 +644,7 @@ struct ClaudeChatView: View {
         if let outgoing {
             let source = outgoing.source.insetBy(dx: -ClaudeUserBubble.horizontalInset, dy: -ClaudeUserBubble.verticalInset)
             let frame = outgoingInFlight ? (outgoingTarget ?? source) : source
-            ClaudeUserBubble(text: outgoing.text, backgroundOpacity: outgoingInFlight ? 1 : 0)
+            ClaudeUserBubble(text: outgoing.text, fontSize: conversationBodySize, backgroundOpacity: outgoingInFlight ? 1 : 0)
                 .frame(width: frame.width, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .offset(x: frame.minX, y: frame.minY)
@@ -816,6 +822,7 @@ struct ClaudeChatView: View {
             ClaudeMessageRow(
                 message: message,
                 isLastAssistant: message.id == lastAssistantId,
+                bodySize: conversationBodySize,
                 onRegenerate: {
                     store.regenerateLastResponse()
                 },
@@ -1053,6 +1060,7 @@ struct ClaudeMessageShare: UIViewControllerRepresentable {
 
 struct ClaudeSelectableMessage: UIViewRepresentable {
     let text: String
+    var fontSize: CGFloat = ClaudeChatTypography.bodySize
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -1060,7 +1068,7 @@ struct ClaudeSelectableMessage: UIViewRepresentable {
         view.isSelectable = true
         view.backgroundColor = .clear
         view.textColor = UIColor(ClaudePalette.ink)
-        view.font = BoardFont.uiFont(ClaudeChatTypography.bodySize, family: .sans)
+        view.font = BoardFont.uiFont(fontSize, family: .sans)
         view.textContainerInset = UIEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         view.textContainer.lineFragmentPadding = 0
         return view
@@ -1068,6 +1076,8 @@ struct ClaudeSelectableMessage: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         if view.text != text { view.text = text }
+        let targetFont = BoardFont.uiFont(fontSize, family: .sans)
+        if view.font != targetFont { view.font = targetFont }
     }
 }
 
@@ -1253,6 +1263,7 @@ struct ClaudeMessageRow: View {
     let message: ClaudeChatMessage
     let isLastAssistant: Bool
     var isPreview = false
+    var bodySize: CGFloat = ClaudeChatTypography.bodySize
     var onRegenerate: () -> Void = {}
     var onDetails: (ClaudeResponseDetailsKind) -> Void = { _ in }
     var onShare: () -> Void = {}
@@ -1293,7 +1304,7 @@ struct ClaudeMessageRow: View {
                     .buttonStyle(.plain)
                 }
                 if !message.content.isEmpty {
-                    ClaudeMarkdownView(text: message.content).equatable()
+                    ClaudeMarkdownView(text: message.content, bodySize: bodySize).equatable()
                     if message.isStreaming {
                         ClaudeThinkingDots()
                             .padding(.top, 2)
@@ -1324,7 +1335,7 @@ struct ClaudeMessageRow: View {
                 )
             }
             if hasText {
-                ClaudeUserBubble(text: message.content)
+                ClaudeUserBubble(text: message.content, fontSize: bodySize)
             }
         }
         if isPreview {
@@ -1539,7 +1550,12 @@ private struct ClaudeResponseDetailsSheet: View {
     let route: ClaudeResponseDetailsRoute
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(ClaudeLinkOpenMode.preferenceKey) private var linkOpenModeRaw = ClaudeLinkOpenMode.defaultBrowser.rawValue
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @State private var inAppBrowserURL: IdentifiedURL?
+
+    private var conversationBodySize: CGFloat {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    }
 
     var body: some View {
         if let message = store.messages.first(where: { $0.id == route.messageID }) {
@@ -1550,7 +1566,7 @@ private struct ClaudeResponseDetailsSheet: View {
                 summary(message)
                     .padding(.horizontal, 6)
             case .thinking:
-                ClaudeMarkdownView(text: message.details.summary?.joined(separator: "\n\n") ?? message.thinking)
+                ClaudeMarkdownView(text: message.details.summary?.joined(separator: "\n\n") ?? message.thinking, bodySize: conversationBodySize)
                     .padding(.horizontal, 6)
             case .search:
                 if let queries = message.details.searchQueries, !queries.isEmpty {

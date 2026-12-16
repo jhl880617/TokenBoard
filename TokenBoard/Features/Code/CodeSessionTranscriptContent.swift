@@ -59,7 +59,12 @@ struct CodeSessionTranscriptContent: View {
     var matchedSearchGroupIDs: Set<String> = []
     let onLoadOlderHistory: (_ anchorGroupID: String?, _ hasHiddenLocalGroups: Bool) -> Void
 
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var conversationBodySize: CGFloat {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    }
 
     private var groups: [CodeTimelineGroup] { store.timelineGroups }
 
@@ -245,6 +250,7 @@ struct CodeSessionTranscriptContent: View {
                         group: group,
                         running: isRunning && lastGroupID == group.id,
                         fileRoot: fileRoot,
+                        bodySize: conversationBodySize,
                         copiedItemIDInGroup: copiedInGroup,
                         onOpenActivity: { activityID = group.id },
                         onCopy: { item in
@@ -318,7 +324,7 @@ struct CodeSessionTranscriptContent: View {
                             Spacer(minLength: 42)
                             ClaudeUserBubble(
                                 text: item.text,
-                                fontSize: 16
+                                fontSize: conversationBodySize
                             )
                             .contentShape(.contextMenuPreview, ClaudeUserBubble.shape)
                             .contextMenu {
@@ -462,6 +468,7 @@ private struct CodeResponseGroupRow: View, Equatable {
     let group: CodeTimelineGroup
     let running: Bool
     let fileRoot: String?
+    let bodySize: CGFloat
     let copiedItemIDInGroup: String?
     let onOpenActivity: () -> Void
     let onCopy: (CodeTimelineItem) -> Void
@@ -472,6 +479,7 @@ private struct CodeResponseGroupRow: View, Equatable {
         lhs.group == rhs.group
             && lhs.running == rhs.running
             && lhs.fileRoot == rhs.fileRoot
+            && lhs.bodySize == rhs.bodySize
             && lhs.copiedItemIDInGroup == rhs.copiedItemIDInGroup
     }
 
@@ -519,7 +527,7 @@ private struct CodeResponseGroupRow: View, Equatable {
             ForEach(group.items) { item in
                 if visibleIDs.contains(item.id) {
                     VStack(alignment: .leading, spacing: 6) {
-                        ClaudeMarkdownView(text: item.text, fileRoot: fileRoot).equatable()
+                        ClaudeMarkdownView(text: item.text, bodySize: bodySize, fileRoot: fileRoot).equatable()
                         if !running && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             assistantActionRow(item)
                         }

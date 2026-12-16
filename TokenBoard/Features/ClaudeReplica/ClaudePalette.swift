@@ -1148,6 +1148,38 @@ enum ClaudeLinkOpenMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Chat 与 Code 对话内容字号预设（仅提供「默认」「小」两档，便于维护与保持排版一致）。
+enum ClaudeConversationFontSize: String, CaseIterable, Identifiable, Sendable {
+    case standard = "default"
+    case small = "small"
+
+    nonisolated static let preferenceKey = "claudeConversationFontSize"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: "默认"
+        case .small: "小"
+        }
+    }
+
+    nonisolated var bodySize: CGFloat {
+        switch self {
+        case .standard: 16
+        case .small: 15
+        }
+    }
+
+    nonisolated static func resolved(from raw: String) -> Self {
+        Self(rawValue: raw) ?? .standard
+    }
+
+    nonisolated static var current: Self {
+        resolved(from: UserDefaults.standard.string(forKey: preferenceKey) ?? "")
+    }
+}
+
 enum ClaudeFeaturePreference {
     static let startPageKey = "claudeFeatureStartPage"
     static let lastUsedTabKey = "claudeLastUsedDockTab"

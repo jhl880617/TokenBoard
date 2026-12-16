@@ -1003,7 +1003,11 @@ final class CodeStore {
                 }
             }
             if !texts.isEmpty {
-                ClaudeMarkdownView.prewarm(texts: texts, fileRoot: fileRoot)
+                ClaudeMarkdownView.prewarm(
+                    texts: texts,
+                    fileRoot: fileRoot,
+                    bodySize: ClaudeConversationFontSize.current.bodySize
+                )
             }
         }
         return groups

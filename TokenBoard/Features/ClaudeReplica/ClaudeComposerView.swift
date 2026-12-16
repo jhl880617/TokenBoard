@@ -105,11 +105,11 @@ struct ClaudeComposerView: View {
             "",
             text: $draft,
             prompt: Text(isExpanded ? "与助手对话" : "发消息")
-                .font(BoardFont.sans(ClaudeChatTypography.bodySize))
+                .font(BoardFont.sans(ClaudeChatTypography.composerSize))
                 .foregroundStyle(ClaudePalette.placeholderInk),
             axis: .vertical
         )
-        .font(BoardFont.sans(ClaudeChatTypography.bodySize))
+        .font(BoardFont.sans(ClaudeChatTypography.composerSize))
         .foregroundStyle(ClaudePalette.ink)
         .tint(ClaudePalette.iconInk)
         .lineLimit(1...6)

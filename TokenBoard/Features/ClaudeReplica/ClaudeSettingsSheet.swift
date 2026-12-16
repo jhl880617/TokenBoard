@@ -23,12 +23,20 @@ struct ClaudeSettingsSheet: View {
     @AppStorage(ClaudeHaptics.preferenceKey) private var hapticsEnabled = true
     @AppStorage(BoardPreference.appearance, store: SharedStorage.preferences) private var appearance = AppAppearance.system.rawValue
     @AppStorage(ClaudeLinkOpenMode.preferenceKey) private var linkOpenModeRaw = ClaudeLinkOpenMode.defaultBrowser.rawValue
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
 
     @State private var showAboutAlert = false
     @State private var navPath: [ClaudeSettingsRoute] = []
 
     private var linkOpenMode: ClaudeLinkOpenMode {
         ClaudeLinkOpenMode(rawValue: linkOpenModeRaw) ?? .defaultBrowser
+    }
+
+    private var conversationFontSizeBinding: Binding<ClaudeConversationFontSize> {
+        Binding(
+            get: { ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw) },
+            set: { conversationFontSizeRaw = $0.rawValue }
+        )
     }
 
     var body: some View {
@@ -121,6 +129,13 @@ struct ClaudeSettingsSheet: View {
 
                 ClaudeSectionHeader(title: "外观", leading: 20, top: 26, bottom: 12)
                 appearanceCard
+                fontSizeCard
+                    .padding(.top, 12)
+                Text("仅作用于 Chat 与 Code 对话中的回复正文与用户消息气泡。")
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.mutedInk)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
             }
             .padding(.horizontal, 20)
             .padding(.top, 10)
@@ -283,6 +298,24 @@ struct ClaudeSettingsSheet: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+        .claudeCard()
+    }
+
+    private var fontSizeCard: some View {
+        HStack(spacing: 12) {
+            Text("对话字体大小")
+                .font(BoardFont.sans(16.5))
+                .foregroundStyle(ClaudePalette.ink)
+            Spacer(minLength: 8)
+            ClaudeSegmentedPicker(
+                options: ClaudeConversationFontSize.allCases,
+                selection: conversationFontSizeBinding,
+                compact: true,
+                identifier: "settings.conversationFontSize"
+            ) { $0.title }
+        }
+        .padding(.horizontal, 20)
+        .frame(minHeight: 54)
         .claudeCard()
     }
 

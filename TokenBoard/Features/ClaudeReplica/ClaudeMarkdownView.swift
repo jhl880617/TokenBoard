@@ -22,14 +22,14 @@ struct ClaudeMarkdownView: View, Equatable {
                 case .paragraph(let s):
                     ClaudeInlineMarkdown.prewarm(s, baseSize: bodySize)
                 case .heading(let level, let s):
-                    let size: CGFloat = level == 1 ? 21 : (level == 2 ? 19 : (level == 3 ? 18 : bodySize))
+                    let size = headingSize(level, bodySize: bodySize)
                     ClaudeInlineMarkdown.prewarm(s, baseSize: size, defaultWeight: .semibold)
                 case .bullet(let items), .numbered(let items):
                     for item in items {
                         ClaudeInlineMarkdown.prewarm(item, baseSize: bodySize)
                     }
                 case .quote(let s):
-                    ClaudeInlineMarkdown.prewarm(s, baseSize: max(14, bodySize - 1))
+                    ClaudeInlineMarkdown.prewarm(s, baseSize: max(13.5, bodySize - 1))
                 case .rule:
                     break
                 case .code(let lang, let code):
@@ -67,7 +67,7 @@ struct ClaudeMarkdownView: View, Equatable {
                 .textSelection(.enabled)
 
         case .heading(let level, let s):
-            ClaudeInlineMarkdown.text(s, baseSize: headingSize(level), defaultWeight: .semibold)
+            ClaudeInlineMarkdown.text(s, baseSize: Self.headingSize(level, bodySize: bodySize), defaultWeight: .semibold)
                 .foregroundStyle(ClaudePalette.ink)
                 .padding(.top, level <= 2 ? 6 : 2)
                 .textSelection(.enabled)
@@ -92,7 +92,7 @@ struct ClaudeMarkdownView: View, Equatable {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(index + 1).")
-                            .font(BoardFont.font(max(15, bodySize - 1.5), weight: .medium))
+                            .font(BoardFont.font(max(13.5, bodySize - 1.5), weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(ClaudePalette.secondaryInk)
                         ClaudeInlineMarkdown.text(item, baseSize: bodySize)
@@ -104,7 +104,7 @@ struct ClaudeMarkdownView: View, Equatable {
             }
 
         case .quote(let s):
-            ClaudeInlineMarkdown.text(s, baseSize: max(14, bodySize - 1))
+            ClaudeInlineMarkdown.text(s, baseSize: max(13.5, bodySize - 1))
                 .foregroundStyle(ClaudePalette.mutedInk)
                 .lineSpacing(2)
                 .padding(.vertical, 3)
@@ -130,11 +130,11 @@ struct ClaudeMarkdownView: View, Equatable {
         }
     }
 
-    private func headingSize(_ level: Int) -> CGFloat {
+    nonisolated static func headingSize(_ level: Int, bodySize: CGFloat) -> CGFloat {
         switch level {
-        case 1: return 21
-        case 2: return 19
-        case 3: return 18
+        case 1: return bodySize + 4
+        case 2: return bodySize + 2
+        case 3: return bodySize + 1
         default: return bodySize
         }
     }

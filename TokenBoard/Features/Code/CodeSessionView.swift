@@ -11,7 +11,12 @@ struct CodeSessionView: View {
     var topInset: CGFloat = 0
 
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @FocusState private var isComposerFocused: Bool
+
+    private var conversationBodySize: CGFloat {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsDiff = false
     @State private var showsNewSession = false
@@ -608,10 +613,10 @@ struct CodeSessionView: View {
                                     Text("任务清单")
                                         .font(BoardFont.sans(12, weight: .semibold))
                                         .foregroundStyle(ClaudePalette.secondaryInk)
-                                    ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd).equatable()
+                                    ClaudeMarkdownView(text: item.thinking, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
                                 }
                             } else {
-                                ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd).equatable()
+                                ClaudeMarkdownView(text: item.thinking, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
                             }
                         }
                         if item.role == "assistant",
@@ -621,7 +626,7 @@ struct CodeSessionView: View {
                                 Text("过程播报")
                                     .font(BoardFont.sans(12, weight: .semibold))
                                     .foregroundStyle(ClaudePalette.secondaryInk)
-                                ClaudeMarkdownView(text: item.text, fileRoot: session?.cwd).equatable()
+                                ClaudeMarkdownView(text: item.text, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
                             }
                         }
                         if let tool = item.toolCall { CodeToolCardView(tool: tool) }
@@ -711,7 +716,7 @@ struct CodeSessionView: View {
         }
         .sheet(item: $selectingText) { target in
             NavigationStack {
-                ClaudeSelectableMessage(text: target.text)
+                ClaudeSelectableMessage(text: target.text, fontSize: conversationBodySize)
                     .background(ClaudePalette.canvas)
                     .navigationTitle("选择文本")
                     .navigationBarTitleDisplayMode(.inline)
