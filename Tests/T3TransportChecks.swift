@@ -99,6 +99,7 @@ struct T3TransportChecks {
     }
 
     static func main() async throws {
+        heartbeatPolicy()
         try await streamedFrames()
         try await retryAfterLostAck()
         try await cancellationAndOversize()
@@ -115,6 +116,31 @@ struct T3TransportChecks {
         try approvalReplyPolicy()
         try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
+    }
+
+    private static func heartbeatPolicy() {
+        let birth = ContinuousClock.now
+        func at(_ second: Int) -> ContinuousClock.Instant { birth + .seconds(second) }
+
+        var policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(4), lastActivity: birth) == .sleep(until: at(5)))
+        precondition(policy.decide(now: at(5), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(10), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(14), lastActivity: birth) == .sleep(until: at(15)))
+        precondition(policy.decide(now: at(15), lastActivity: birth) == .close)
+
+        policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(5), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(9), lastActivity: at(8)) == .sleep(until: at(13)))
+        precondition(policy.decide(now: at(13), lastActivity: at(8)) == .ping)
+        precondition(policy.decide(now: at(15), lastActivity: at(8)) == .sleep(until: at(18)))
+        precondition(policy.decide(now: at(23), lastActivity: at(8)) == .close)
+
+        policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(30), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(34), lastActivity: birth) == .sleep(until: at(35)))
+        precondition(policy.decide(now: at(35), lastActivity: birth) == .close,
+                     "slow scheduling must still give the first ping its minimum grace")
     }
 
     private static func warmShellReplay() throws {

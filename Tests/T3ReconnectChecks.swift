@@ -357,7 +357,12 @@ struct T3ReconnectChecks {
                 if count == goal { break }
             }
             precondition(count == goal)
-            if mode == "silent" { precondition(start.duration(to: .now) < .seconds(15)) }
+            if mode == "silent" {
+                let elapsed = start.duration(to: .now)
+                // The idle window itself is 15 seconds, before the next connect.
+                // Exact ping and clock boundaries are exercised without sleeps.
+                precondition(elapsed >= .seconds(15) && elapsed < .seconds(24))
+            }
             print(mode == "drops" ? "连续断线恢复 100 次" : "静默失联恢复", start.duration(to: .now))
             return
         }

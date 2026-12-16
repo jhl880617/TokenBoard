@@ -19,6 +19,8 @@ class Host(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.attempts += 1
+        if self.server.mode == "silent" and self.server.attempts == 2:
+            self.server.silent_retry_at = time.monotonic()
         if self.server.mode == "warmShellPermission" and self.server.attempts > 1:
             self.send_error(403)
             return
@@ -399,6 +401,8 @@ class Host(BaseHTTPRequestHandler):
                             self.send_frame({"_tag": "Chunk", "requestId": subscriptions[tag], "values": [value]})
                     continue
                 if msg.get("_tag") == "Ping":
+                    if mode == "silent" and attempt == 1:
+                        self.server.silent_pings += 1
                     if mode in ("silent", "handover") and attempt == 1:
                         continue
                     reply = {"_tag": "Pong"}
@@ -413,6 +417,8 @@ class Host(BaseHTTPRequestHandler):
                 if mode == "healthy" and reply["_tag"] == "Chunk":
                     reply["values"][0]["snapshot"]["threads"] = [
                         {"id": "focused", "title": "original" if attempt == 1 else "replacement"}]
+                if mode == "silent" and attempt == 1 and reply["_tag"] == "Chunk":
+                    self.server.silent_snapshot_at = time.monotonic()
                 self.send_frame(reply)
                 # 第六次在前台探活成功后主动断开，第七次自动恢复。
                 if mode == "drops" and attempt <= 100 and reply["_tag"] == "Chunk":
@@ -463,6 +469,8 @@ class ReconnectChecks(unittest.TestCase):
                 host.projection_reads = []
                 host.resume_cursors = []
                 host.resume_marker_requests = []
+                host.silent_pings = 0
+                host.silent_snapshot_at = host.silent_retry_at = None
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
@@ -491,6 +499,12 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 4)
                 self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
+            if mode == "silent":
+                server = servers[0]
+                self.assertGreaterEqual(server.silent_pings, 1)
+                self.assertIsNotNone(server.silent_snapshot_at)
+                self.assertIsNotNone(server.silent_retry_at)
+                self.assertGreaterEqual(server.silent_retry_at - server.silent_snapshot_at, 15)
             if racing:
                 self.assertTrue(primary_shell_waiting.is_set())
                 self.assertEqual(hedge_requested.is_set(), mode == "raceLate")

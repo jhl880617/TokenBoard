@@ -165,6 +165,45 @@ struct T3PairingResult: Sendable {
     let scopes: [String]
 }
 
+/// T3 RPC's default 5/15/5-second heartbeat on the monotonic clock. Keeping the
+/// decision separate makes slow scheduling and inbound progress testable without sleeps.
+struct T3HeartbeatState {
+    enum Decision: Equatable {
+        case sleep(until: ContinuousClock.Instant)
+        case ping
+        case close
+    }
+
+    private static let interval = Duration.seconds(5)
+    private static let timeout = Duration.seconds(15)
+    private static let minimumGrace = Duration.seconds(5)
+    private var firstPingAt: ContinuousClock.Instant?
+    private var lastPingAt: ContinuousClock.Instant?
+
+    mutating func decide(now: ContinuousClock.Instant, lastActivity: ContinuousClock.Instant) -> Decision {
+        if let first = firstPingAt, lastActivity > first {
+            firstPingAt = nil
+            lastPingAt = nil
+        }
+        if let first = firstPingAt {
+            let deadline = max(lastActivity + Self.timeout, first + Self.minimumGrace)
+            if now >= deadline { return .close }
+            let nextPing = (lastPingAt ?? first) + Self.interval
+            if now >= nextPing {
+                lastPingAt = now
+                return .ping
+            }
+            return .sleep(until: min(deadline, nextPing))
+        }
+
+        let nextPing = lastActivity + Self.interval
+        guard now >= nextPing else { return .sleep(until: nextPing) }
+        firstPingAt = now
+        lastPingAt = now
+        return .ping
+    }
+}
+
 actor T3Client {
     #if canImport(OSLog)
     private static let timingLog = Logger(subsystem: "TokenBoard", category: "T3Performance")
@@ -189,10 +228,6 @@ actor T3Client {
     private var socket: (any T3WebSocket)?
     private var frameBuffer = Data()
     private static let frameByteLimit = 32 * 1024 * 1024
-    /// 对齐 T3 客户端 RpcSessionFactory 心跳参数（pingInterval=5s, pingTimeout=15s, minGrace=5s）。
-    private static let pingIntervalSeconds: TimeInterval = 5.0
-    private static let pingTimeoutSeconds: TimeInterval = 15.0
-    private static let pingMinGraceSeconds: TimeInterval = 5.0
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var nextRequestId = 1
@@ -571,45 +606,19 @@ actor T3Client {
     /// 静默 5s 发一次 Ping，期间每 5s 补发；任意入站帧（含 0x1e 分片与服务端 20s 主动 Pong）都会重置窗口，
     /// 只有连续 15s（且距首次 Ping 至少 5s）无任何入站帧才判定断线。
     private func pingLoop() async {
-        let interval = Duration.seconds(Self.pingIntervalSeconds)
-        let timeout = Duration.seconds(Self.pingTimeoutSeconds)
-        let minGrace = Duration.seconds(Self.pingMinGraceSeconds)
-        var firstPingAt: ContinuousClock.Instant?
-        var lastPingAt: ContinuousClock.Instant?
-
+        var heartbeat = T3HeartbeatState()
         while !Task.isCancelled, let current = socket {
-            let now = ContinuousClock.now
-            if let first = firstPingAt, lastActivity > first {
-                firstPingAt = nil
-                lastPingAt = nil
-            }
-            if let first = firstPingAt {
-                let deadline = max(lastActivity + timeout, first + minGrace)
-                if now >= deadline {
-                    guard !Task.isCancelled, socket === current else { return }
-                    disconnect()
-                    reportDrop()
-                    return
-                }
-                let nextPing = (lastPingAt ?? first) + interval
-                if now >= nextPing {
-                    lastPingAt = now
-                    sendRaw(#"{"_tag":"Ping"}"#)
-                    continue
-                }
-                let wakeAt = min(deadline, nextPing)
+            switch heartbeat.decide(now: .now, lastActivity: lastActivity) {
+            case .sleep(let wakeAt):
                 do { try await Task.sleep(until: wakeAt, clock: .continuous) }
                 catch { return }
-            } else {
-                let nextPing = lastActivity + interval
-                if now < nextPing {
-                    do { try await Task.sleep(until: nextPing, clock: .continuous) }
-                    catch { return }
-                } else {
-                    firstPingAt = now
-                    lastPingAt = now
-                    sendRaw(#"{"_tag":"Ping"}"#)
-                }
+            case .ping:
+                sendRaw(#"{"_tag":"Ping"}"#)
+            case .close:
+                guard !Task.isCancelled, socket === current else { return }
+                disconnect()
+                reportDrop()
+                return
             }
         }
     }
