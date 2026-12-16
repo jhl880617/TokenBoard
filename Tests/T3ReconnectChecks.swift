@@ -97,11 +97,22 @@ struct T3ReconnectChecks {
             precondition(after.isConnected && start.duration(to: .now) < .seconds(1))
             print("旧线路失去响应，切网耗时", start.duration(to: .now))
             await backend.handleNetworkPathChange(signature: "模拟离线", satisfied: false, cellularOnly: false)
+            // No interface is a distinct state from a stopped/unpaired T3 host.
+            // The app uses it to show "无网络" instead of probing the Mac gateway.
             let offline = await backend.currentLinkPhase()
-            precondition(offline == .offline)
+            precondition(offline == .noNetwork)
+            let disconnected = await backend.connectionSnapshot()
+            precondition(!disconnected.isConnected && disconnected.activeURL == nil)
+            precondition(disconnected.routes.allSatisfy { !$0.isActive })
+            do {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                preconditionFailure("T3 must not issue requests without a network path")
+            } catch T3CodeError.disconnected {
+                // Expected: the fixture's total ticket count also checks no extra dial.
+            }
             await backend.handleNetworkPathChange(signature: "模拟无线", satisfied: true, cellularOnly: false)
-            let online = await backend.currentLinkPhase()
-            precondition(online.isConnected)
+            let online = await backend.connectionSnapshot()
+            precondition(online.isConnected && online.activeURL == T3Settings.candidateURLs.first)
             return
         }
         if mode == "threadTimeout" {
