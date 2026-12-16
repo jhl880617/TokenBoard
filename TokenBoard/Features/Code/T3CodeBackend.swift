@@ -409,9 +409,7 @@ actor T3CodeBackend {
 
     private func indexedShell() -> T3ShellPresentation {
         let label = T3Settings.label
-        return shellPresentationCache.read(label: label) {
-            T3Mapping.shellPresentation(shell: shellValue(), config: config, label: label)
-        }
+        return shellPresentationCache.read(label: label, config: config) { shellValue() }
     }
 
     // MARK: - 连接相位
@@ -1104,6 +1102,7 @@ actor T3CodeBackend {
         projectsById.removeAll()
         hasShellSnapshot = false
         config = nil
+        shellPresentationCache.reset()
         failWaiters(with: T3CodeError.disconnected)
         for download in historyDownloads.values { download.task.cancel() }
         historyDownloads.removeAll()

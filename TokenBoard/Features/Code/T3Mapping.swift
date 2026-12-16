@@ -11,15 +11,79 @@ struct T3ShellPresentation {
 
 struct T3ShellPresentationCache {
     private var entry: (label: String, value: T3ShellPresentation)?
+    private var rows: T3ShellRowCache? = T3ShellRowCache()
 
+    /// A new shell/config revision needs a new presentation, not necessarily new row summaries.
     mutating func invalidate() { entry = nil }
 
-    mutating func read(label: String, make: () -> T3ShellPresentation) -> T3ShellPresentation {
+    /// Cached requirements, titles and snippets never cross a transport/pairing boundary.
+    mutating func reset() {
+        entry = nil
+        rows = T3ShellRowCache()
+    }
+
+    mutating func read(label: String, config: CodeJSONValue?, shell: () -> CodeJSONValue) -> T3ShellPresentation {
         if let entry, entry.label == label { return entry.value }
-        let value = make()
+        let value = T3Mapping.shellPresentation(shell: shell(), config: config, label: label, rowCache: &rows)
         entry = (label, value)
         return value
     }
+
+    #if TOKENBOARD_SNAPSHOT_CHECKS
+    var rowMappingCount: Int { rows?.mappingCount ?? 0 }
+    var cachedRowCount: Int { rows?.count ?? 0 }
+    #endif
+}
+
+/// Each cached summary is an exact function of the shell row, its location and
+/// the current project/provider metadata. Child counts and ordering are always
+/// calculated from the current snapshot, rather than kept in parent entries.
+fileprivate struct T3ShellRowCache {
+    static let maximumRows = 8_192
+
+    struct Key: Hashable {
+        let id: String
+        let archived: Bool
+    }
+
+    private struct Entry {
+        let source: CodeJSONValue
+        let project: CodeJSONValue?
+        let label: String?
+        let driver: String?
+        let summary: CodeSessionSummary?
+    }
+
+    private var entries: [Key: Entry] = [:]
+
+    #if TOKENBOARD_SNAPSHOT_CHECKS
+    private(set) var mappingCount = 0
+    var count: Int { entries.count }
+    #endif
+
+    mutating func read(
+        _ key: Key, row: CodeJSONValue, project: CodeJSONValue?, label: String?, driver: String?,
+        build: () -> CodeSessionSummary?
+    ) -> CodeSessionSummary? {
+        if let entry = entries[key], entry.source == row, entry.project == project,
+           entry.label == label, entry.driver == driver {
+            return entry.summary
+        }
+        let summary = build()
+        entries[key] = Entry(source: row, project: project, label: label, driver: driver, summary: summary)
+        #if TOKENBOARD_SNAPSHOT_CHECKS
+        mappingCount += 1
+        #endif
+        return summary
+    }
+
+    mutating func retain(_ keys: Set<Key>) {
+        // Every kept key has already been looked up or inserted in this read.
+        guard keys.count != entries.count else { return }
+        entries = entries.filter { keys.contains($0.key) }
+    }
+
+    mutating func removeAll() { entries.removeAll() }
 }
 
 /// 把 T3 的线程 / 条目 / 请求 / 配置翻译成现有界面结构，纯函数，不持有状态。
@@ -831,34 +895,60 @@ enum T3Mapping {
         summary.running || summary.listStatus == "working" || summary.listStatus == "preparing"
     }
 
+    private static func projectShellRow(
+        _ row: CodeJSONValue, project: CodeJSONValue?, label: String?, driver: String?, archived: Bool
+    ) -> CodeSessionSummary? {
+        let lineage = row.t3Object("lineage")
+        let subagent = lineage["relationshipToParent"]?.stringValue == "subagent"
+        let parentID = lineage["parentThreadId"]?.stringValue ?? ""
+        if subagent ? parentID.isEmpty : isHiddenLineage(row) { return nil }
+        return session(row: row, project: project, providerLabel: label, providerDriver: driver, archived: archived)
+    }
+
     private static func shellThreads(
         shell: CodeJSONValue?,
-        config: CodeJSONValue?
+        config: CodeJSONValue?,
+        rowCache: inout T3ShellRowCache?
     ) -> (sessions: [CodeSessionSummary], subagents: [String: [CodeSessionSummary]]) {
         guard let shell else { return ([], [:]) }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
         let drivers = providerDrivers(config: config)
+        let liveRows = shell.t3Array("threads")
+        let archivedRows = shell.t3Array("archivedThreads")
+        let rowCount = liveRows.count + archivedRows.count
+        let useCache = rowCache != nil && rowCount <= T3ShellRowCache.maximumRows
+        var retained: Set<T3ShellRowCache.Key> = []
+        if useCache { retained.reserveCapacity(rowCount) }
         var primary: [CodeSessionSummary] = []
         var children: [String: [CodeSessionSummary]] = [:]
 
         func collect(_ rows: [CodeJSONValue], archived: Bool) {
             for row in rows {
-                let lineage = row.t3Object("lineage")
-                let subagent = lineage["relationshipToParent"]?.stringValue == "subagent"
-                let parentId = lineage["parentThreadId"]?.stringValue ?? ""
-                if subagent ? parentId.isEmpty : isHiddenLineage(row) { continue }
-                let instanceId = row.t3String("providerInstanceId") ?? ""
-                guard let summary = session(
-                    row: row, project: projects[row.t3String("projectId") ?? ""],
-                    providerLabel: labels[instanceId], providerDriver: drivers[instanceId], archived: archived
-                ) else { continue }
-                if subagent { children[parentId, default: []].append(summary) }
+                let instanceID = row.t3String("providerInstanceId") ?? ""
+                let project = projects[row.t3String("projectId") ?? ""]
+                let label = labels[instanceID]
+                let driver = drivers[instanceID]
+                func build() -> CodeSessionSummary? {
+                    projectShellRow(row, project: project, label: label, driver: driver, archived: archived)
+                }
+                let summary: CodeSessionSummary?
+                if useCache, let id = row.t3String("id") {
+                    let key = T3ShellRowCache.Key(id: id, archived: archived)
+                    retained.insert(key)
+                    summary = rowCache?.read(key, row: row, project: project, label: label, driver: driver, build: build)
+                } else {
+                    summary = build()
+                }
+                guard let summary else { continue }
+                if let parentID = summary.subagentParentId { children[parentID, default: []].append(summary) }
                 else { primary.append(summary) }
             }
         }
-        collect(shell.t3Array("threads"), archived: false)
-        collect(shell.t3Array("archivedThreads"), archived: true)
+        collect(liveRows, archived: false)
+        collect(archivedRows, archived: true)
+        if useCache { rowCache?.retain(retained) }
+        else { rowCache?.removeAll() }
 
         var activeCounts: [String: Int] = [:]
         for (parentId, list) in children {
@@ -879,11 +969,13 @@ enum T3Mapping {
     }
 
     static func subagentsByParent(shell: CodeJSONValue?, config: CodeJSONValue?) -> [String: [CodeSessionSummary]] {
-        shellThreads(shell: shell, config: config).subagents
+        var uncached: T3ShellRowCache?
+        return shellThreads(shell: shell, config: config, rowCache: &uncached).subagents
     }
 
     static func sessions(shell: CodeJSONValue?, config: CodeJSONValue?) -> [CodeSessionSummary] {
-        shellThreads(shell: shell, config: config).sessions
+        var uncached: T3ShellRowCache?
+        return shellThreads(shell: shell, config: config, rowCache: &uncached).sessions
     }
 
     static func shellPresentation(
@@ -891,7 +983,17 @@ enum T3Mapping {
         config: CodeJSONValue?,
         label: String
     ) -> T3ShellPresentation {
-        let threads = shellThreads(shell: shell, config: config)
+        var uncached: T3ShellRowCache?
+        return shellPresentation(shell: shell, config: config, label: label, rowCache: &uncached)
+    }
+
+    fileprivate static func shellPresentation(
+        shell: CodeJSONValue,
+        config: CodeJSONValue?,
+        label: String,
+        rowCache: inout T3ShellRowCache?
+    ) -> T3ShellPresentation {
+        let threads = shellThreads(shell: shell, config: config, rowCache: &rowCache)
         // Same chronological order as the mounted Code store. Pins are rendered by the existing sidebar.
         let visible = threads.sessions.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
