@@ -1213,6 +1213,9 @@ actor T3CodeBackend {
             shellRepairTask = nil
             shellCursor.install(snapshot.t3Int("snapshotSequence") ?? value.t3Int("snapshotSequence"))
             shellBaselineIsAuthoritative = shellCursor.sequence != nil
+            // A genuine replacement has no obligation to match the previous rows.
+            // Start it without a retained previous projection; sparse revisions still reuse rows.
+            shellPresentationCache.reset()
             rows.removeAll()
             archivedRows.removeAll()
             projectsById.removeAll()

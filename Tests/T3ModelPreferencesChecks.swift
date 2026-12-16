@@ -294,7 +294,8 @@ struct T3ModelPreferencesChecks {
         cache.reset()
         precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 0)
         check(get("different Mac"), "different Mac")
-        precondition(cache.cachedRowCount == 1_801 && cache.rowMappingCount == 1_801)
+        precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 1_801,
+                     "first read and a genuine full snapshot project without priming the incremental memo")
 
         // Beyond the row limit, keep the whole result but do not keep row data.
         cache.invalidate()
@@ -303,6 +304,68 @@ struct T3ModelPreferencesChecks {
         precondition(complete.list.sessions.count == 8_193 && complete.activeIDs.count == 8_193)
         precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 1_801)
         print("shell row cache: exact output for runtime, archive, provider/project edits, deletion, new host and cap")
+
+        // byID carries previously derived parent counts. Reuse must discard
+        // those counts when a child stops/disappears, without losing a count
+        // coming from the server's unchanged parent row itself.
+        cache.reset()
+        let parent = row("parent")
+        let serverParent = patch(row("server-parent"), ["runningSubagentCount": .int(3)])
+        let child = patch(row("child", parent: "parent"), [
+            "runtime": .object(["status": .string("running")]),
+        ])
+        let serverChild = patch(row("server-child", parent: "server-parent"), [
+            "runtime": .object(["status": .string("running")]),
+        ])
+        active = [parent, serverParent, child, serverChild]
+        archived = []
+        let originalParents = get()
+        check(originalParents)
+        precondition(originalParents.byID["parent"]?.runningSubagentCount == 1)
+        precondition(originalParents.byID["server-parent"]?.runningSubagentCount == 3)
+        active[2] = row("child", parent: "parent")
+        cache.invalidate()
+        let idleParents = get()
+        check(idleParents)
+        precondition(idleParents.byID["parent"]?.runningSubagentCount == 0)
+        precondition(idleParents.byID["parent"]?.subagentCount == 1)
+        active = [parent, serverParent]
+        cache.invalidate()
+        let noChildren = get()
+        check(noChildren)
+        precondition(noChildren.byID["parent"]?.subagentCount == nil)
+        precondition(noChildren.byID["parent"]?.runningSubagentCount == nil)
+        precondition(noChildren.byID["server-parent"]?.subagentCount == nil)
+        precondition(noChildren.byID["server-parent"]?.runningSubagentCount == 3)
+
+        // Raw rows with a conflicting id are still projected independently.
+        // Removing one duplicate must not leak its archived flag or title.
+        cache.reset()
+        let liveDuplicate = patch(row("duplicate"), ["title": .string("Live")])
+        let newerDuplicate = patch(row("duplicate"), ["title": .string("Newer"), "updatedAt": .string("2027-01-01T00:00:00Z")])
+        let archivedDuplicate = patch(row("duplicate"), ["title": .string("Archive")])
+        let hidden = patch(row("hidden"), ["lineage": .object(["sideChat": .bool(true)])])
+        active = [liveDuplicate, hidden]
+        let unique = get()
+        check(unique)
+        precondition(unique.byID["hidden"] == nil && unique.byID["duplicate"]?.title == "Live")
+        active.append(newerDuplicate)
+        archived = [archivedDuplicate]
+        cache.invalidate()
+        let conflicting = get()
+        check(conflicting)
+        precondition(conflicting.list.sessions.count == 3)
+        active = [liveDuplicate, row("hidden")]
+        archived = []
+        cache.invalidate()
+        let deduplicated = get()
+        check(deduplicated)
+        precondition(deduplicated.byID["duplicate"]?.title == "Live" && deduplicated.byID["duplicate"]?.archived != true)
+        precondition(deduplicated.byID["hidden"] != nil)
+        active = []
+        cache.invalidate()
+        check(get())
+        precondition(cache.cachedRowCount == 0)
     }
 
 }
