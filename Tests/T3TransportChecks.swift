@@ -375,6 +375,25 @@ struct T3TransportChecks {
     }
 
     private static func textDeltaAndHistory() {
+        for (base, suffix) in [
+            ("normal line", "\n- more"),
+            ("用量🧪", "第二行"),
+            ("e", "\u{301}"),
+            ("👩", "\u{200D}💻"),
+            ("🌡", "\u{FE0F}"),
+        ] {
+            let updated = base + suffix
+            let delta = T3ThreadDelta.appendedSuffix(from: base, to: updated)
+            precondition(delta.map { Array($0.utf8) } == Array(suffix.utf8))
+            precondition(Array((base + (delta ?? "")).utf8) == Array(updated.utf8))
+        }
+        precondition(T3ThreadDelta.appendedSuffix(from: "", to: "initial") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "a", to: "a") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "abcdef", to: "abc") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "before", to: "different after") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "Cafe\u{301}", to: "Café!") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "Café", to: "Cafe\u{301}!") == nil)
+
         let stamp = "2026-12-15T00:00:00.000Z"
         var messages: [String: CodeJSONValue] = [
             "message": .object(["id": .string("message"), "text": .string("🧪"),

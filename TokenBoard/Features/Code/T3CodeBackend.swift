@@ -1662,10 +1662,7 @@ actor T3CodeBackend {
                    previousItem.t3String("delivery") == payload.t3String("delivery"),
                    let oldText = previousItem.t3String("text"),
                    let newText = payload.t3String("text"),
-                   !oldText.isEmpty,
-                   newText.count > oldText.count,
-                   newText.hasPrefix(oldText) {
-                    let delta = String(newText.dropFirst(oldText.count))
+                   let delta = T3ThreadDelta.appendedSuffix(from: oldText, to: newText) {
                     pending.append((
                         itemType == "reasoning" ? "thinking_delta" : "text_delta",
                         ["messageId": .string(id), "delta": .string(delta)]

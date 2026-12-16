@@ -202,6 +202,43 @@ struct T3ReconnectChecks {
             print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
             return
         }
+        if mode == "legacyUnicode" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                if let initial = event.timelineSnapshot {
+                    precondition(initial.timeline.map(\.id) == ["answer", "thinking"])
+                    break
+                }
+            }
+            for (kind, id, expected) in [
+                ("text_delta", "answer", "\u{200D}💻"),
+                ("thinking_delta", "thinking", "\u{301}"),
+                ("timeline_item", "thinking", "é!"),
+            ] {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                var received = false
+                while let event = try await iterator.next() {
+                    guard ["text_delta", "thinking_delta", "timeline_item"].contains(event.type) else { continue }
+                    precondition(event.type == kind)
+                    if kind == "timeline_item" {
+                        precondition(event.timelineItem?.id == id)
+                        precondition(event.timelineItem.map { Array($0.thinking.utf8) } == Array(expected.utf8))
+                    } else {
+                        precondition(event.data?.t3String("messageId") == id)
+                        precondition(event.data?.t3String("delta").map { Array($0.utf8) } == Array(expected.utf8))
+                    }
+                    received = true
+                    break
+                }
+                precondition(received)
+            }
+            print("legacy full text: emoji joiner and combining deltas; canonically equivalent rewrite replaced in full")
+            return
+        }
         if mode == "approvalRows" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()
