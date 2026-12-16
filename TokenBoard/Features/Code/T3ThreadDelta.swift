@@ -10,6 +10,20 @@ enum T3ThreadDelta {
         let done: Bool
     }
 
+    private static let legacyItemMetadata = [
+        "id", "type", "ordinal", "status", "phase", "delivery", "runId", "messageId",
+        "startedAt", "completedAt", "streaming", "textOmitted", "attachments", "mediaSizes",
+    ]
+
+    static func legacyItemSuffix(from previous: CodeJSONValue, to current: CodeJSONValue) -> String? {
+        // updatedAt normally advances for every token. Keep the bubble's
+        // established timestamp, but let changes to its start/end, position,
+        // run or attachments go through the full native item event.
+        guard legacyItemMetadata.allSatisfy({ previous.field($0) == current.field($0) }),
+              let oldText = previous.t3String("text"), let newText = current.t3String("text") else { return nil }
+        return appendedSuffix(from: oldText, to: newText)
+    }
+
     /// Old servers may send the full text on every token. Emit a delta
     /// only for a byte-exact append; canonically equivalent rewrites still
     /// need the authoritative replacement. A suffix may extend the preceding

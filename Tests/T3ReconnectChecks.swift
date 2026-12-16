@@ -214,29 +214,37 @@ struct T3ReconnectChecks {
                     break
                 }
             }
-            for (kind, id, expected) in [
-                ("text_delta", "answer", "\u{200D}💻"),
-                ("thinking_delta", "thinking", "\u{301}"),
-                ("timeline_item", "thinking", "é!"),
-            ] {
+            let steps: [(kind: String, id: String, text: String, ordinal: Int?, file: String?)] = [
+                ("text_delta", "answer", "\u{200D}💻", nil, nil),
+                ("thinking_delta", "thinking", "\u{301}", nil, nil),
+                ("timeline_item", "thinking", "é!", 2, nil),
+                ("timeline_item", "answer", "👩‍💻 ready", 1, "fixture.txt"),
+                ("text_delta", "answer", ".", nil, nil),
+                ("timeline_item", "answer", "👩‍💻 ready. Again", 3, "fixture.txt"),
+            ]
+            for step in steps {
                 _ = try await backend.fetchUsageSummary(payload: .object([:]))
                 var received = false
                 while let event = try await iterator.next() {
                     guard ["text_delta", "thinking_delta", "timeline_item"].contains(event.type) else { continue }
-                    precondition(event.type == kind)
-                    if kind == "timeline_item" {
-                        precondition(event.timelineItem?.id == id)
-                        precondition(event.timelineItem.map { Array($0.thinking.utf8) } == Array(expected.utf8))
+                    precondition(event.type == step.kind,
+                                 "legacy \(step.id): expected \(step.kind), received \(event.type)")
+                    if step.kind == "timeline_item" {
+                        guard let item = event.timelineItem else { preconditionFailure("expected a native Code item") }
+                        precondition(item.id == step.id && item.ordinal == step.ordinal)
+                        precondition(item.attachments?.first?.name == step.file)
+                        let text = step.id == "thinking" ? item.thinking : item.text
+                        precondition(Array(text.utf8) == Array(step.text.utf8))
                     } else {
-                        precondition(event.data?.t3String("messageId") == id)
-                        precondition(event.data?.t3String("delta").map { Array($0.utf8) } == Array(expected.utf8))
+                        precondition(event.data?.t3String("messageId") == step.id)
+                        precondition(event.data?.t3String("delta").map { Array($0.utf8) } == Array(step.text.utf8))
                     }
                     received = true
                     break
                 }
                 precondition(received)
             }
-            print("legacy full text: emoji joiner and combining deltas; canonically equivalent rewrite replaced in full")
+            print("legacy full text: Unicode-only deltas; rewritten bytes, new attachments and moved ordinals replaced in full")
             return
         }
         if mode == "approvalRows" {

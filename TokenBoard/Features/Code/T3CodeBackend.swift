@@ -1655,14 +1655,7 @@ actor T3CodeBackend {
                    let id = payload.t3String("id"),
                    let itemType = payload.t3String("type"),
                    (itemType == "assistant_message" || itemType == "reasoning"),
-                   previousItem.t3String("type") == itemType,
-                   previousItem.t3Int("ordinal") == payload.t3Int("ordinal"),
-                   previousItem.t3String("status") == payload.t3String("status"),
-                   previousItem.t3String("phase") == payload.t3String("phase"),
-                   previousItem.t3String("delivery") == payload.t3String("delivery"),
-                   let oldText = previousItem.t3String("text"),
-                   let newText = payload.t3String("text"),
-                   let delta = T3ThreadDelta.appendedSuffix(from: oldText, to: newText) {
+                   let delta = T3ThreadDelta.legacyItemSuffix(from: previousItem, to: payload) {
                     pending.append((
                         itemType == "reasoning" ? "thinking_delta" : "text_delta",
                         ["messageId": .string(id), "delta": .string(delta)]

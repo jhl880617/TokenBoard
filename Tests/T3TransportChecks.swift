@@ -409,6 +409,24 @@ struct T3TransportChecks {
         precondition(T3ThreadDelta.appendedSuffix(from: "Café", to: "Cafe\u{301}!") == nil)
 
         let stamp = "2026-12-15T00:00:00.000Z"
+        let baseItem: [String: CodeJSONValue] = ["id": .string("legacy"), "type": .string("assistant_message"),
+                                                "ordinal": .int(1), "text": .string("partial"), "streaming": .bool(true)]
+        var suffixItem = baseItem
+        suffixItem["text"] = .string("partial answer")
+        suffixItem["updatedAt"] = .string(stamp)
+        precondition(T3ThreadDelta.legacyItemSuffix(from: .object(baseItem), to: .object(suffixItem)) == " answer")
+        for (field, value) in [
+            ("ordinal", CodeJSONValue.int(2)),
+            ("runId", .string("current-run")),
+            ("startedAt", .string(stamp)),
+            ("completedAt", .string(stamp)),
+            ("streaming", .bool(false)),
+            ("attachments", .array([.object(["name": .string("fixture.txt")])])),
+        ] {
+            var replacement = suffixItem
+            replacement[field] = value
+            precondition(T3ThreadDelta.legacyItemSuffix(from: .object(baseItem), to: .object(replacement)) == nil)
+        }
         var messages: [String: CodeJSONValue] = [
             "message": .object(["id": .string("message"), "text": .string("🧪"),
                                  "streaming": .bool(true)]),
