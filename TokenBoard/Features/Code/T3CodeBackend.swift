@@ -1841,15 +1841,16 @@ actor T3CodeBackend {
     }
 
     private func refreshApprovals(_ state: inout ThreadStream, threadId: String) {
+        let pending = state.runtimeRequests.values.compactMap { request -> (String, CodeJSONValue)? in
+            guard request.t3String("status") == "pending", let id = request.t3String("id") else { return nil }
+            return (id, request)
+        }
+        let items = state.runtimeItems.items(for: Set(pending.map { $0.0 }), in: state.items)
         var next: [String: T3Mapping.ApprovalContext] = [:]
-        for request in state.runtimeRequests.values where request.t3String("status") == "pending" {
-            guard let id = request.t3String("id"),
-                  let context = T3Mapping.approval(
-                      request: request,
-                      item: state.runtimeItems.item(for: id, in: state.items),
-                      threadId: threadId
-                  ) else { continue }
-            next[id] = context
+        for (id, request) in pending {
+            if let context = T3Mapping.approval(request: request, item: items[id], threadId: threadId) {
+                next[id] = context
+            }
         }
         for id in state.approvals.keys where next[id] == nil {
             guard let request = state.runtimeRequests[id], request.t3String("status") != "pending" else { continue }

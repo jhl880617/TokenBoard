@@ -161,35 +161,49 @@ struct T3TransportChecks {
             items[id] = current
             index.replace(id: id, previous: previous, current: current)
         }
+        func lookup(_ id: String) -> CodeJSONValue? { index.items(for: [id], in: items)[id] }
         update("noise", item("noise", nil))
         update("one", item("one", "r1", "Old"))
-        precondition(index.item(for: "r1", in: items) == items["one"])
+        precondition(lookup("r1") == items["one"])
         update("one", item("one", "r1", "Fresh"))
-        precondition(index.item(for: "r1", in: items)?.t3String("title") == "Fresh")
+        precondition(lookup("r1")?.t3String("title") == "Fresh")
         update("one", item("one", "r2"))
-        precondition(index.item(for: "r1", in: items) == nil)
+        precondition(lookup("r1") == nil)
         update("two", item("two", "r2"))
-        precondition(index.item(for: "r2", in: items) == reference("r2", items),
+        precondition(lookup("r2") == reference("r2", items),
                      "duplicates use the same canonical selection as an uncached read")
+        update("first-other", item("first-other", "r3"))
+        update("second-other", item("second-other", "r3"))
+        update("single", item("single", "unique"))
+        let contested = index.items(for: ["r2", "r3", "unique", "missing"], in: items)
+        precondition(contested == ["r2": reference("r2", items)!, "r3": reference("r3", items)!,
+                                   "unique": items["single"]!])
         update("two", item("two", nil))
-        precondition(index.item(for: "r2", in: items) == items["one"])
+        precondition(lookup("r2") == items["one"])
         update("one", nil)
-        precondition(index.item(for: "r2", in: items) == nil)
+        precondition(lookup("r2") == nil)
 
         // History can add a relation without touching a more recent item.
         update("older", item("older", "history-request"))
-        precondition(index.item(for: "history-request", in: items) == items["older"])
+        precondition(lookup("history-request") == items["older"])
         for n in 0..<4_100 { update("item-\(n)", item("item-\(n)", "request-\(n)")) }
-        precondition(index.item(for: "request-4099", in: items) == items["item-4099"])
-        precondition(index.item(for: "history-request", in: items) == items["older"])
+        precondition(lookup("request-4099") == items["item-4099"])
+        precondition(lookup("history-request") == items["older"])
+        update("extra", item("extra", "request-4099", "duplicate after the cap"))
+        let pending = Set((4_060..<4_100).map { "request-\($0)" } + ["history-request", "missing"])
+        let expected = Dictionary(uniqueKeysWithValues: pending.compactMap { id in
+            reference(id, items).map { (id, $0) }
+        })
+        precondition(index.items(for: pending, in: items) == expected && expected.count == 41)
+        precondition(index.items(for: [], in: items).isEmpty)
         update("older", nil)
-        precondition(index.item(for: "history-request", in: items) == nil)
+        precondition(lookup("history-request") == nil)
 
         index.reset()
         items.removeAll()
         update("later", item("later", "r2"))
-        precondition(index.item(for: "request-4099", in: items) == nil)
-        precondition(index.item(for: "r2", in: items) == items["later"])
+        precondition(lookup("request-4099") == nil)
+        precondition(lookup("r2") == items["later"])
     }
 
     private static func warmShellReplay() throws {

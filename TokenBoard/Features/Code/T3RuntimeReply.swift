@@ -120,17 +120,31 @@ struct T3RuntimeItemIndex {
         }
     }
 
-    func item(for requestID: String, in items: [String: CodeJSONValue]) -> CodeJSONValue? {
+    func items(for requestIDs: Set<String>, in liveItems: [String: CodeJSONValue]) -> [String: CodeJSONValue] {
+        guard !requestIDs.isEmpty else { return [:] }
+        var result: [String: CodeJSONValue] = [:]
+        var fallback: Set<String> = []
         if let index = itemsByRequest {
-            guard let linked = index[requestID] else { return nil }
-            if linked.count == 1, let id = linked.first, let row = items[id], row.t3String("requestId") == requestID {
-                return row
+            for requestID in requestIDs {
+                guard let linked = index[requestID] else { continue }
+                if linked.count == 1, let id = linked.first,
+                   let row = liveItems[id], row.t3String("requestId") == requestID {
+                    result[requestID] = row
+                } else {
+                    fallback.insert(requestID)
+                }
+            }
+        } else {
+            fallback = requestIDs
+        }
+        if !fallback.isEmpty {
+            // One canonical scan for the whole batch, even at the index cap or
+            // when multiple requests have ambiguous links. Last in the live
+            // dictionary's iteration order wins, just as in the old mapper.
+            for item in liveItems.values {
+                if let id = item.t3String("requestId"), fallback.contains(id) { result[id] = item }
             }
         }
-        // Older projections can carry competing items for the same request.
-        // Preserve the pre-index selection rather than choosing from set order.
-        var result: CodeJSONValue?
-        for item in items.values where item.t3String("requestId") == requestID { result = item }
         return result
     }
 }
