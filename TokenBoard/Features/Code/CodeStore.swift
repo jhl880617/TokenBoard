@@ -12,6 +12,54 @@ final class CodeStore {
     var isRefreshing = false
     var statusError: String?
 
+    /// Mac 端 tbcode 网关探测态与远程启动 T3 状态。
+    var macGatewayState: MacT3GatewayReachability = .unknown
+    var isLaunchingT3 = false
+    var isRepairingT3 = false
+    var t3LaunchError: String?
+    private var macProbeTask: Task<Void, Never>?
+    private var lastMacProbeAt: Date = .distantPast
+
+    var connectionState: CodeConnectionState {
+        if isLaunchingT3 { return .launchingT3 }
+        if linkPhase == .connected { return .connected }
+        if linkPhase == .noNetwork { return .noNetwork }
+
+        if isConfigured, case .failed(let message) = linkPhase, Self.isAuthFailureMessage(message) {
+            return .authInvalid(canAutoRepair: macGatewayState.isOnline, detail: message)
+        }
+        if case .online(let gateway) = macGatewayState {
+            if !gateway.installed { return .t3NotInstalled }
+            if gateway.launching { return .launchingT3 }
+            if !gateway.running {
+                return .macConnectedT3Stopped(
+                    canLaunch: gateway.canLaunch,
+                    quarantined: gateway.quarantined == true
+                )
+            }
+        }
+        if !isConfigured { return .unconfigured }
+        switch linkPhase {
+        case .connected:
+            return .connected
+        case .noNetwork:
+            return .noNetwork
+        case .connecting:
+            return .connecting
+        case .reconnecting(let attempt):
+            if case .unreachable = macGatewayState, attempt >= 2 {
+                return .macOffline
+            }
+            return .reconnecting(attempt: attempt)
+        case .failed, .offline:
+            return .macOffline
+        }
+    }
+
+    private static func isAuthFailureMessage(_ message: String) -> Bool {
+        message.contains("401") || message.contains("403") || message.contains("鉴权") || message.contains("令牌")
+    }
+
     private(set) var indexRevision: UInt64 = 0
     var sessions: [CodeSessionSummary] = [] {
         didSet { indexRevision &+= 1 }
@@ -26,6 +74,18 @@ final class CodeStore {
     var subagentsByParent: [String: [CodeSessionSummary]] = [:]
     /// T3 全局设置：限额重置后自动继续。
     var autoResumeLimitedThreads: Bool = false
+    /// T3 全局设置：建议下一条提示词。
+    var promptSuggestionsEnabled: Bool = false
+    /// 当前会话的建议下一条提示词。
+    var activePromptSuggestion: CodePromptSuggestion?
+    var dismissedPromptSuggestionRunID: String?
+    /// 当前会话是否有可回滚的检查点。
+    var canRollbackActiveSession: Bool = false
+    /// 工作流状态计数与列表。
+    var workflowCounts = CodeWorkflowCounts()
+    var workflowRuns: [CodeWorkflowRun] = []
+    var workflowQuestions: [CodeWorkflowQuestion] = []
+    var workflowError: String?
     var isUpdatingLimitRecovery = false
     var activeSession: CodeSessionSummary?
 
@@ -134,6 +194,8 @@ final class CodeStore {
     #endif
 
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var promptSuggestionTask: Task<Void, Never>?
+    @ObservationIgnored private var workflowCountsTask: Task<Void, Never>?
     @ObservationIgnored private var shellObserverTask: Task<Void, Never>?
     @ObservationIgnored private var linkObserverTask: Task<Void, Never>?
     @ObservationIgnored private var shellSyncTask: Task<Void, Never>?
@@ -588,6 +650,8 @@ final class CodeStore {
         switch phase {
         case .connected:
             statusError = nil
+            t3LaunchError = nil
+            isLaunchingT3 = false
             if !wasConnected {
                 if !pendingSubmissions.isEmpty {
                     schedulePendingFlush()
@@ -614,20 +678,99 @@ final class CodeStore {
             statusError = nil
         case .reconnecting:
             activeRouteLabel = "重连中"
+            scheduleMacGatewayProbe(force: false)
         case .failed(let message):
             hostStatus = nil
             activeRouteLabel = "未连接"
             statusError = message
+            scheduleMacGatewayProbe(force: true)
+        case .noNetwork:
+            hostStatus = nil
+            activeRouteLabel = "无网络"
         case .offline:
             hostStatus = nil
             activeRouteLabel = "未连接"
+            if isConfigured {
+                scheduleMacGatewayProbe(force: false)
+            }
+        }
+    }
+
+    /// 轻量后台探测 Mac 端 tbcode 网关，区分「Mac 离线」与「Mac 在线但 T3 未启动」。
+    func scheduleMacGatewayProbe(force: Bool = false) {
+        guard MacT3GatewayClient.isConfigured else {
+            macGatewayState = .unconfigured
+            return
+        }
+        if !force, Date().timeIntervalSince(lastMacProbeAt) < 4 { return }
+        guard macProbeTask == nil else { return }
+        lastMacProbeAt = Date()
+        macProbeTask = Task { [weak self] in
+            defer { self?.macProbeTask = nil }
+            let result = await MacT3GatewayClient.fetchStatus()
+            guard let self, !Task.isCancelled else { return }
+            self.macGatewayState = result
+        }
+    }
+
+    func probeMacGatewayStatus(force: Bool = false) async {
+        guard MacT3GatewayClient.isConfigured else {
+            macGatewayState = .unconfigured
+            return
+        }
+        if !force, Date().timeIntervalSince(lastMacProbeAt) < 4 { return }
+        lastMacProbeAt = Date()
+        macGatewayState = await MacT3GatewayClient.fetchStatus()
+    }
+
+    /// 通过 Mac 端 tbcode 网关远程启动 T3 Code，并在就绪后自动配对/重连。
+    func launchRemoteT3AndConnect() async {
+        guard !isLaunchingT3 else { return }
+        isLaunchingT3 = true
+        t3LaunchError = nil
+        let result = await MacT3GatewayClient.launchT3()
+        if let st = result.status {
+            macGatewayState = .online(st)
+        }
+        if result.ok {
+            if !T3Settings.isConfigured {
+                let paired = await T3AutoPairing.pairFromGatewayIfNeeded()
+                if paired {
+                    notifyConfigurationChanged()
+                }
+            }
+            isLaunchingT3 = false
+            await forceReconnectNow()
+        } else {
+            t3LaunchError = result.error ?? "启动 Mac 上的 T3 失败，请稍后重试。"
+            isLaunchingT3 = false
+        }
+    }
+
+    /// T3 凭据失效（401/403）或已连接 Mac 且 T3 就绪时，通过 tbcode 网关静默重签配对码。
+    func repairT3FromGateway() async {
+        guard !isRepairingT3 else { return }
+        isRepairingT3 = true
+        t3LaunchError = nil
+        let ok = await MacT3GatewayClient.forcePairFromGateway()
+        isRepairingT3 = false
+        if ok {
+            notifyConfigurationChanged()
+            await forceReconnectNow()
+        } else {
+            t3LaunchError = "自动重新配对失败，请前往连接设置重新扫码。"
         }
     }
 
     /// 用户手动点「重试」时，立刻丢弃旧连接池并重建连接与数据。
     func forceReconnectNow() async {
-        guard isConfigured else { return }
+        guard isConfigured else {
+            await probeMacGatewayStatus(force: true)
+            return
+        }
         statusError = nil
+        t3LaunchError = nil
+        scheduleMacGatewayProbe(force: true)
         // 恢复后由 applyLinkPhase 统一重开当前会话或同步列表。
         stopEventStream()
         startShellObservation()
@@ -665,6 +808,9 @@ final class CodeStore {
         if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
         if autoResumeLimitedThreads != snapshot.autoResumeLimitedThreads {
             autoResumeLimitedThreads = snapshot.autoResumeLimitedThreads
+        }
+        if promptSuggestionsEnabled != snapshot.promptSuggestionsEnabled {
+            promptSuggestionsEnabled = snapshot.promptSuggestionsEnabled
         }
         if let nextProjects = presentation.list.projects, nextProjects != projects {
             projects = nextProjects
@@ -752,8 +898,10 @@ final class CodeStore {
             let nextSubagents = list.subagentsByParent ?? [:]
             if subagentsByParent != nextSubagents { subagentsByParent = nextSubagents }
             let autoResume = await T3CodeBackend.shared.currentAutoResumeLimitedThreads()
+            let promptSug = await T3CodeBackend.shared.currentPromptSuggestionsEnabled()
             guard !Task.isCancelled, refreshGeneration == generation else { return }
             if autoResumeLimitedThreads != autoResume { autoResumeLimitedThreads = autoResume }
+            if promptSuggestionsEnabled != promptSug { promptSuggestionsEnabled = promptSug }
             lastSuccessfulRefreshAt = Date()
             if let projects = list.projects, projects != self.projects { self.projects = projects }
         } catch is CancellationError {
@@ -1006,7 +1154,7 @@ final class CodeStore {
                 ClaudeMarkdownView.prewarm(
                     texts: texts,
                     fileRoot: fileRoot,
-                    bodySize: ClaudeConversationFontSize.current.bodySize
+                    bodySize: ClaudeChatTypography.bodySize
                 )
             }
         }
@@ -1475,6 +1623,8 @@ final class CodeStore {
         hasMoreHistory = false
         isLoadingOlderHistory = false
         stopEventStream()
+        stopPromptSuggestionObservation()
+        canRollbackActiveSession = false
         resourcesTask?.cancel()
         resourcesTask = nil
         activeSession = nil
@@ -2514,6 +2664,228 @@ final class CodeStore {
         }
     }
 
+    // MARK: - 建议下一条提示词
+
+    var visiblePromptSuggestion: CodePromptSuggestion? {
+        guard let sug = activePromptSuggestion else { return nil }
+        if dismissedPromptSuggestionRunID == sug.runId { return nil }
+        return sug
+    }
+
+    func dismissActivePromptSuggestion() {
+        if let sug = activePromptSuggestion {
+            dismissedPromptSuggestionRunID = sug.runId
+        }
+    }
+
+    func setPromptSuggestionsEnabled(_ enabled: Bool) async {
+        let previous = promptSuggestionsEnabled
+        promptSuggestionsEnabled = enabled
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        guard isConfigured else {
+            promptSuggestionsEnabled = previous
+            sessionError = "尚未连接 T3，无法更新设置。"
+            return
+        }
+        do {
+            let confirmed = try await T3CodeBackend.shared.setPromptSuggestionsEnabled(enabled)
+            promptSuggestionsEnabled = confirmed
+            if !confirmed {
+                activePromptSuggestion = nil
+            } else if let sid = activeSession?.id {
+                startPromptSuggestionObservation(for: sid)
+            }
+        } catch {
+            promptSuggestionsEnabled = previous
+            sessionError = "更新建议提示词设置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func stopPromptSuggestionObservation() {
+        promptSuggestionTask?.cancel()
+        promptSuggestionTask = nil
+        activePromptSuggestion = nil
+        dismissedPromptSuggestionRunID = nil
+    }
+
+    private func startPromptSuggestionObservation(for sessionId: String) {
+        promptSuggestionTask?.cancel()
+        promptSuggestionTask = nil
+        activePromptSuggestion = nil
+        dismissedPromptSuggestionRunID = nil
+        guard activeSession?.readOnly != true else { return }
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        let version = configurationVersion
+        promptSuggestionTask = Task { [weak self] in
+            var delay = 1
+            while !Task.isCancelled {
+                guard let self, self.isForeground, self.activeSession?.id == sessionId,
+                      self.configurationVersion == version else { break }
+                do {
+                    let stream = try await T3CodeBackend.shared.promptSuggestionStream(sessionId: sessionId)
+                    delay = 1
+                    for try await suggestion in stream {
+                        guard !Task.isCancelled, self.activeSession?.id == sessionId else { return }
+                        if let suggestion {
+                            if self.activePromptSuggestion?.runId != suggestion.runId {
+                                self.dismissedPromptSuggestionRunID = nil
+                            }
+                            self.activePromptSuggestion = suggestion
+                        } else {
+                            self.activePromptSuggestion = nil
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                }
+                try? await Task.sleep(for: .seconds(delay))
+                delay = min(15, delay * 2)
+            }
+        }
+    }
+
+    // MARK: - 撤销上一轮检查点 & 标签
+
+    func refreshRollbackAvailability(for sessionId: String) {
+        Task { [weak self] in
+            let info = await T3CodeBackend.shared.latestCheckpointInfo(sessionId: sessionId)
+            guard let self, self.activeSession?.id == sessionId else { return }
+            self.canRollbackActiveSession = (info != nil)
+        }
+    }
+
+    func rollbackActiveSessionLatestTurn(restoreFiles: Bool = true) async {
+        guard let sid = activeSession?.id else { return }
+        do {
+            try await T3CodeBackend.shared.rollbackLatestCheckpoint(sessionId: sid, restoreFiles: restoreFiles)
+            refreshRollbackAvailability(for: sid)
+        } catch {
+            sessionError = "撤销上一轮失败：\(error.localizedDescription)"
+        }
+    }
+
+    func setSessionTag(id: String, tag: String, tagged: Bool = true) async {
+        do {
+            try await T3CodeBackend.shared.setThreadTag(sessionId: id, tag: tag, tagged: tagged)
+        } catch {
+            sessionError = "更新标签失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 工作流（Workflows）
+
+    func startWorkflowCountsObservation() {
+        guard isConfigured, workflowCountsTask == nil else { return }
+        #if DEBUG
+        if isDebugDemoMode { return }
+        #endif
+        let version = configurationVersion
+        workflowCountsTask = Task { [weak self] in
+            var delay = 2
+            while !Task.isCancelled {
+                guard let self, self.isConfigured, self.configurationVersion == version else { break }
+                do {
+                    let stream = try await T3CodeBackend.shared.workflowCountsStream()
+                    delay = 2
+                    for try await counts in stream {
+                        guard !Task.isCancelled, self.configurationVersion == version else { return }
+                        if self.workflowCounts != counts { self.workflowCounts = counts }
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                }
+                try? await Task.sleep(for: .seconds(delay))
+                delay = min(30, delay * 2)
+            }
+        }
+    }
+
+    func observeWorkflows() async {
+        let version = configurationVersion
+        var delay = 1
+        var runsById: [String: CodeWorkflowRun] = [:]
+        var questionsById: [String: CodeWorkflowQuestion] = [:]
+        while !Task.isCancelled && version == configurationVersion {
+            do {
+                let stream = try await T3CodeBackend.shared.workflowsStream()
+                for try await value in stream {
+                    guard !Task.isCancelled, version == configurationVersion else { return }
+                    delay = 1
+                    workflowError = nil
+                    if value.t3String("_tag") == "changed" {
+                        for item in value.t3Array("runs") {
+                            if let run = T3CodeBackend.parseWorkflowRun(item) { runsById[run.id] = run }
+                        }
+                        for removed in value.t3Array("removed") {
+                            if let id = removed.stringValue ?? removed.t3String("id") { runsById.removeValue(forKey: id) }
+                        }
+                        for item in value.t3Array("questions") {
+                            if let q = T3CodeBackend.parseWorkflowQuestion(item) { questionsById[q.id] = q }
+                        }
+                        for closed in value.t3Array("closed") {
+                            if let id = closed.stringValue ?? closed.t3String("id") {
+                                questionsById.removeValue(forKey: id)
+                            } else if let runId = closed.t3String("runId"), let name = closed.t3String("name") {
+                                questionsById.removeValue(forKey: "\(runId)::\(name)")
+                            }
+                        }
+                    } else {
+                        runsById.removeAll()
+                        questionsById.removeAll()
+                        for item in value.t3Array("runs") {
+                            if let run = T3CodeBackend.parseWorkflowRun(item) { runsById[run.id] = run }
+                        }
+                        for item in value.t3Array("questions") {
+                            if let q = T3CodeBackend.parseWorkflowQuestion(item) { questionsById[q.id] = q }
+                        }
+                    }
+                    workflowRuns = runsById.values.sorted { ($0.updatedAt ?? $0.createdAt ?? "") > ($1.updatedAt ?? $1.createdAt ?? "") }
+                    workflowQuestions = questionsById.values.sorted { ($0.createdAt ?? "") < ($1.createdAt ?? "") }
+                }
+            } catch {
+                guard !Task.isCancelled, version == configurationVersion else { return }
+                workflowError = error.localizedDescription
+            }
+            try? await Task.sleep(for: .seconds(delay))
+            delay = min(30, delay * 2)
+        }
+    }
+
+    func fetchWorkflowDetail(runId: String) async -> CodeWorkflowDetail? {
+        try? await T3CodeBackend.shared.getWorkflowDetail(runId: runId)
+    }
+
+    func answerWorkflowQuestion(runId: String, name: String, choice: String, reason: String?) async {
+        do {
+            try await T3CodeBackend.shared.answerWorkflowQuestion(runId: runId, name: name, choice: choice, reason: reason)
+            workflowError = nil
+        } catch {
+            workflowError = "提交审批失败：\(error.localizedDescription)"
+        }
+    }
+
+    func resumeWorkflow(runId: String) async {
+        do {
+            try await T3CodeBackend.shared.resumeWorkflow(runId: runId)
+            workflowError = nil
+        } catch {
+            workflowError = "恢复工作流失败：\(error.localizedDescription)"
+        }
+    }
+
+    func cancelWorkflow(runId: String, reason: String? = nil) async {
+        do {
+            try await T3CodeBackend.shared.cancelWorkflow(runId: runId, reason: reason)
+            workflowError = nil
+        } catch {
+            workflowError = "取消工作流失败：\(error.localizedDescription)"
+        }
+    }
+
     func updateRuntimeMode(_ mode: String) async {
         guard let sid = activeSession?.id else { return }
         do {
@@ -2630,6 +3002,8 @@ final class CodeStore {
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
+        startPromptSuggestionObservation(for: sessionId)
+        refreshRollbackAvailability(for: sessionId)
         streamTask = Task { [weak self] in
             var backoffSeconds: Double = 1.0
             while !Task.isCancelled {

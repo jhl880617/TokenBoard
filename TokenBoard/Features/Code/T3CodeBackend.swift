@@ -60,6 +60,7 @@ struct T3RouteState: Sendable, Equatable, Identifiable {
 /// 连接相位：界面只认这个，不再靠缓存快照猜「已连接」。
 enum CodeLinkPhase: Sendable, Equatable {
     case offline
+    case noNetwork
     case connecting
     case connected
     case reconnecting(attempt: Int)
@@ -91,6 +92,20 @@ struct T3ThreadSearchMatch: Sendable, Identifiable, Equatable {
     let messageCreatedAt: String?
 
     var id: String { "\(threadId)|\(source)|\(messageCreatedAt ?? "")" }
+}
+
+/// T3 推送的「建议下一条提示词」。
+struct CodePromptSuggestion: Sendable, Equatable {
+    let runId: String
+    let text: String
+}
+
+/// T3 推送的运行中命令实时输出片段。
+struct CodeCommandOutputChunk: Sendable, Equatable {
+    let kind: String // "replace" | "append"
+    let text: String
+    let truncated: Bool
+    let running: Bool
 }
 
 /// 直接连 T3：把 CodeStore 需要的读写能力全部落到 T3 的 WebSocket 协议上。
@@ -355,8 +370,14 @@ actor T3CodeBackend {
         }
 
         if let current = client {
-            // 5G/隧道 RTT 常在 300~900ms，给足宽限窗口避免误杀健康长连接。
-            let probeTimeout: TimeInterval = isOnCellularOnly ? 1.5 : (awayDuration >= 15 ? 0.9 : 1.2)
+            // 对齐 T3 EnvironmentSupervisor：长后台快收半死连接（LAN 1.5s / 远程 3.0s）；正常切回 LAN 3.0s、隧道/远程 15.0s。
+            let isLocalRoute = activeBaseURL.map { T3Route(url: $0.absoluteString, origin: .discovered).isLAN } ?? false
+            let probeTimeout: TimeInterval
+            if awayDuration >= 30 {
+                probeTimeout = isLocalRoute ? 1.5 : 3.0
+            } else {
+                probeTimeout = (isLocalRoute && !isOnCellularOnly) ? 3.0 : 15.0
+            }
             let alive = await current.probeConnection(timeoutSeconds: probeTimeout)
             if !alive, client === current, !isInBackground {
                 recycleURLSession()
@@ -373,14 +394,16 @@ actor T3CodeBackend {
         presentation: T3ShellPresentation,
         route: String,
         catalog: CodeModelCatalog?,
-        autoResumeLimitedThreads: Bool
+        autoResumeLimitedThreads: Bool,
+        promptSuggestionsEnabled: Bool
     )? {
         guard client != nil, activeHostKey == pairedHostKey, hasShellSnapshot else { return nil }
         return (
             indexedShell(),
             routeLabel,
             catalog,
-            T3Mapping.autoResumeLimitedThreads(config: config)
+            T3Mapping.autoResumeLimitedThreads(config: config),
+            currentPromptSuggestionsEnabled()
         )
     }
 
@@ -450,7 +473,7 @@ actor T3CodeBackend {
         guard previous != signature, T3Settings.isConfigured else { return }
         if !satisfied {
             teardown()
-            setPhase(.offline)
+            setPhase(.noNetwork)
             return
         }
         guard previous != nil, !isInBackground else { return }
@@ -459,7 +482,9 @@ actor T3CodeBackend {
             cancelHandover()
             let expected = generation
             connecting = Task { try await self.runAttempt(expected) }
-            let alive = await current.probeConnection(timeoutSeconds: cellularOnly ? 1.5 : 1.2)
+            // 对齐 T3 EnvironmentSupervisor network-changed 探测：LAN 3.0s，隧道/远程 15.0s。
+            let isLocalRoute = activeBaseURL.map { T3Route(url: $0.absoluteString, origin: .discovered).isLAN } ?? false
+            let alive = await current.probeConnection(timeoutSeconds: (isLocalRoute && !cellularOnly) ? 3.0 : 15.0)
             guard generation == expected, client === current, !isInBackground else { return }
             if alive {
                 cancelHandover()
@@ -489,7 +514,7 @@ actor T3CodeBackend {
         }
         notifyShellObservers()
         guard isNetworkSatisfied, !isInBackground else {
-            setPhase(.offline)
+            setPhase(isNetworkSatisfied ? .offline : .noNetwork)
             return
         }
         scheduleRetry(after: 0)
@@ -578,7 +603,9 @@ actor T3CodeBackend {
             if client != nil, hasShellSnapshot, linkPhase.isConnected { return }
             let failure = mapped(error)
             lastConnectError = failure.localizedDescription
-            if !isNetworkSatisfied || isInBackground {
+            if !isNetworkSatisfied {
+                setPhase(.noNetwork)
+            } else if isInBackground {
                 setPhase(.offline)
             } else if !isRetryableError(failure) {
                 forgetRecentShell()
@@ -608,7 +635,7 @@ actor T3CodeBackend {
             throw T3CodeError.notConfigured
         }
         guard isNetworkSatisfied else {
-            setPhase(.offline)
+            setPhase(.noNetwork)
             throw T3CodeError.disconnected
         }
         let token: String
@@ -720,7 +747,7 @@ actor T3CodeBackend {
                                      focused: String?, attempt: Int, recent: RecentShell?) async throws -> ReadyRoute {
         let start = ContinuousClock.now
         let ticket = try await T3Client.fetchWebSocketTicket(baseURL: url, accessToken: token,
-            session: http, timeoutInterval: attempt == 1 ? 5 : 8)
+            session: http, timeoutInterval: attempt == 1 ? 10 : 15)
         try Task.checkCancellation()
         guard !ticket.isEmpty else { throw T3CodeError.invalidResponse }
         T3Client.logTiming("线路取票", since: start)
@@ -806,7 +833,8 @@ actor T3CodeBackend {
                 throw T3CodeError.disconnected
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(attempt == 1 ? 10 : 14))
+                // 对齐 T3 setup/open timeout（15s），避免 5G/隧道首次拉取完整 shell 快照超时误断。
+                try await Task.sleep(for: .seconds(15))
                 throw T3CodeError.timeout
             }
             defer { group.cancelAll() }
@@ -1011,7 +1039,7 @@ actor T3CodeBackend {
         recycleURLSession()
         routeFailures.removeAll()
         lastConnectError = nil
-        setPhase(isNetworkSatisfied && !isInBackground ? .connecting : .offline)
+        setPhase(!isNetworkSatisfied ? .noNetwork : (isInBackground ? .offline : .connecting))
     }
 
     // 在同一次 actor 调用内撤销所有权，关闭旧套接字时不阻塞下一轮。
@@ -2616,6 +2644,265 @@ actor T3CodeBackend {
 
     func currentAutoResumeLimitedThreads() -> Bool {
         T3Mapping.autoResumeLimitedThreads(config: config)
+    }
+
+    // MARK: - 建议下一条提示词（Prompt Suggestions）
+
+    func currentPromptSuggestionsEnabled() -> Bool {
+        config.flatMap(T3Mapping.settings)?.t3Bool("promptSuggestionsEnabled") ?? false
+    }
+
+    func setPromptSuggestionsEnabled(_ enabled: Bool) async throws -> Bool {
+        try await ensureConnected()
+        await waitForInitialConfig()
+        guard let currentClient = client, config != nil else { throw T3CodeError.disconnected }
+        let response = try await call("server.updateSettings", payload: .object([
+            "patch": .object(["promptSuggestionsEnabled": .bool(enabled)])
+        ]))
+        guard client === currentClient, var current = config?.objectValue else { throw T3CodeError.disconnected }
+        let updatedSettings = response.field("settings") ?? response
+        var fields = config.flatMap(T3Mapping.settings)?.objectValue ?? [:]
+        let resolved = updatedSettings.t3Bool("promptSuggestionsEnabled") ?? enabled
+        fields["promptSuggestionsEnabled"] = .bool(resolved)
+        current["settings"] = .object(fields)
+        config = .object(current)
+        notifyShellObservers()
+        return resolved
+    }
+
+    func promptSuggestionStream(sessionId: String) async throws -> AsyncThrowingStream<CodePromptSuggestion?, Error> {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        let raw = await client.subscribe("orchestration.subscribePromptSuggestion", payload: .object([
+            "threadId": .string(sessionId)
+        ]))
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await value in raw {
+                        let target = value.field("suggestion") ?? value
+                        if case .null = target {
+                            continuation.yield(nil)
+                        } else if let text = target.t3String("text")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !text.isEmpty {
+                            let runId = target.t3String("runId") ?? target.t3String("id") ?? text
+                            continuation.yield(CodePromptSuggestion(runId: runId, text: text))
+                        } else {
+                            continuation.yield(nil)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - 命令实时输出流
+
+    func commandOutputStream(sessionId: String, itemId: String) async throws -> AsyncThrowingStream<CodeCommandOutputChunk, Error> {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        let raw = await client.subscribe("orchestration.subscribeCommandOutput", payload: .object([
+            "threadId": .string(sessionId),
+            "itemId": .string(itemId),
+        ]))
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await value in raw {
+                        let kind = value.t3String("kind") ?? "replace"
+                        let text = value.t3String("text") ?? ""
+                        let truncated = value.t3Bool("truncated") ?? false
+                        let running = value.t3Bool("running") ?? true
+                        continuation.yield(CodeCommandOutputChunk(kind: kind, text: text, truncated: truncated, running: running))
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - 回滚检查点、标签与分组
+
+    func latestCheckpointInfo(sessionId: String) -> (checkpointId: String, scopeId: String)? {
+        let checkpoints = threadStreams[sessionId]?.projection?.t3Array("checkpoints") ?? []
+        guard let latest = checkpoints.last,
+              let checkpointId = latest.t3String("id") ?? latest.t3String("checkpointId") else {
+            return nil
+        }
+        let scopeId = latest.t3String("scopeId") ?? latest.t3String("turnId") ?? sessionId
+        return (checkpointId, scopeId)
+    }
+
+    func rollbackLatestCheckpoint(sessionId: String, restoreFiles: Bool = true) async throws {
+        try await ensureConnected()
+        guard let info = latestCheckpointInfo(sessionId: sessionId) else {
+            throw T3ClientError.serverFailure("当前会话没有可撤销的检查点。")
+        }
+        _ = try await call(
+            "orchestration.dispatchCommand",
+            payload: .object([
+                "commandId": .string(UUID().uuidString),
+                "type": .string("checkpoint.rollback"),
+                "threadId": .string(sessionId),
+                "scopeId": .string(info.scopeId),
+                "checkpointId": .string(info.checkpointId),
+                "restoreFiles": .bool(restoreFiles),
+            ])
+        )
+    }
+
+    func setThreadTag(sessionId: String, tag: String, tagged: Bool) async throws {
+        try await ensureConnected()
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        _ = try await call(
+            "orchestration.dispatchCommand",
+            payload: .object([
+                "commandId": .string(UUID().uuidString),
+                "type": .string("thread.tag.set"),
+                "threadId": .string(sessionId),
+                "tag": .string(clean),
+                "tagged": .bool(tagged),
+            ])
+        )
+    }
+
+    func setThreadGroup(sessionId: String, group: (id: String, name: String, icon: String?)?) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "commandId": .string(UUID().uuidString),
+            "type": .string("thread.group.set"),
+            "threadId": .string(sessionId),
+        ]
+        if let group {
+            var groupObj: [String: CodeJSONValue] = [
+                "id": .string(group.id),
+                "name": .string(group.name),
+            ]
+            if let icon = group.icon { groupObj["icon"] = .string(icon) }
+            payload["group"] = .object(groupObj)
+        } else {
+            payload["group"] = .null
+        }
+        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
+    }
+
+    // MARK: - 工作流（Workflows）
+
+    func workflowCountsStream() async throws -> AsyncThrowingStream<CodeWorkflowCounts, Error> {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        let raw = await client.subscribe("workflows.counts", payload: .object([:]))
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await value in raw {
+                        let counts = CodeWorkflowCounts(
+                            needsYou: value.t3Int("needsYou") ?? 0,
+                            active: value.t3Int("active") ?? 0,
+                            total: value.t3Int("total") ?? 0
+                        )
+                        continuation.yield(counts)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func workflowsStream() async throws -> AsyncThrowingStream<CodeJSONValue, Error> {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        return await client.subscribe("workflows.subscribe", payload: .object(["changes": .bool(true)]))
+    }
+
+    func getWorkflowDetail(runId: String) async throws -> CodeWorkflowDetail {
+        try await ensureConnected()
+        let value = try await call("workflows.get", payload: .object(["runId": .string(runId)]))
+        let runVal = value.field("run") ?? value
+        let run = Self.parseWorkflowRun(runVal) ?? CodeWorkflowRun(
+            id: runId, workflowName: "", title: runId, status: "unknown",
+            summary: nil, currentStep: nil, updatedAt: nil, createdAt: nil
+        )
+        let steps = value.t3Array("steps").enumerated().map { idx, step in
+            CodeWorkflowStep(
+                id: step.t3String("id") ?? "step-\(idx)",
+                name: step.t3String("name") ?? step.t3String("title") ?? "步骤 \(idx + 1)",
+                status: step.t3String("status") ?? "unknown",
+                summary: step.t3String("summary") ?? step.t3String("output")
+            )
+        }
+        let questions = value.t3Array("questions").compactMap(Self.parseWorkflowQuestion)
+        return CodeWorkflowDetail(run: run, steps: steps, questions: questions)
+    }
+
+    func answerWorkflowQuestion(runId: String, name: String, choice: String, reason: String?) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "runId": .string(runId),
+            "name": .string(name),
+            "choice": .string(choice),
+        ]
+        if let reason, !reason.isEmpty { payload["reason"] = .string(reason) }
+        _ = try await call("workflows.answer", payload: .object(payload))
+    }
+
+    func resumeWorkflow(runId: String) async throws {
+        try await ensureConnected()
+        _ = try await call("workflows.resume", payload: .object(["runId": .string(runId)]))
+    }
+
+    func cancelWorkflow(runId: String, reason: String? = nil) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = ["runId": .string(runId)]
+        if let reason, !reason.isEmpty { payload["reason"] = .string(reason) }
+        _ = try await call("workflows.cancel", payload: .object(payload))
+    }
+
+    nonisolated static func parseWorkflowRun(_ value: CodeJSONValue) -> CodeWorkflowRun? {
+        guard let id = value.t3String("id") ?? value.t3String("runId") else { return nil }
+        let workflowName = value.t3String("workflowName") ?? value.t3String("workflowId") ?? value.t3String("workflow") ?? ""
+        let title = value.t3String("title") ?? value.t3String("name") ?? workflowName
+        let status = value.t3String("status") ?? "unknown"
+        return CodeWorkflowRun(
+            id: id,
+            workflowName: workflowName,
+            title: title,
+            status: status,
+            summary: value.t3String("summary") ?? value.t3String("message"),
+            currentStep: value.t3String("currentStep") ?? value.t3String("stepName"),
+            updatedAt: value.t3String("updatedAt"),
+            createdAt: value.t3String("createdAt")
+        )
+    }
+
+    nonisolated static func parseWorkflowQuestion(_ value: CodeJSONValue) -> CodeWorkflowQuestion? {
+        guard let runId = value.t3String("runId"),
+              let name = value.t3String("name") ?? value.t3String("id") else { return nil }
+        let id = value.t3String("id") ?? "\(runId)::\(name)"
+        let choices = value.t3Array("choices").compactMap { item -> String? in
+            if let s = item.stringValue { return s }
+            return item.t3String("value") ?? item.t3String("id") ?? item.t3String("label")
+        }
+        return CodeWorkflowQuestion(
+            id: id,
+            runId: runId,
+            name: name,
+            title: value.t3String("title") ?? value.t3String("label") ?? name,
+            prompt: value.t3String("prompt") ?? value.t3String("question") ?? value.t3String("description") ?? "",
+            choices: choices,
+            createdAt: value.t3String("createdAt")
+        )
     }
 
     func fetchWorkspaces(browse: String?) async throws -> CodeWorkspacesResponse {

@@ -1,13 +1,17 @@
-"""Discover local T3 Code and mint a fresh client pairing credential for TokenBoard."""
+"""Discover local T3 Code, launch it on demand, and mint a fresh client pairing credential for TokenBoard."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
+import sys
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
@@ -21,6 +25,10 @@ HOME = Path.home()
 DEFAULT_PORT = 3773
 DEFAULT_TTL = "10m"
 CLIENT_LABEL = "TokenBoard"
+
+_APP_PATH_RE = re.compile(r'(/[^"\'\n]+\.app)(?:/|\b)')
+_launch_lock = threading.Lock()
+_launching = False
 
 
 def t3_binary() -> Path | None:
@@ -36,6 +44,76 @@ def t3_binary() -> Path | None:
         if path.is_file() and os.access(path, os.X_OK):
             return path
     return None
+
+
+def _extract_app_bundle(path: Path) -> Path | None:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    for candidate in (resolved, *resolved.parents):
+        if candidate.suffix == ".app" and candidate.is_dir():
+            return candidate
+    if path.is_file():
+        try:
+            head = path.read_bytes()[:4096]
+            if b"\x00" not in head:
+                text = head.decode("utf-8", errors="ignore")
+                for match in _APP_PATH_RE.finditer(text):
+                    app = Path(match.group(1))
+                    if app.is_dir():
+                        return app
+        except OSError:
+            pass
+    return None
+
+
+def t3_app_path() -> Path | None:
+    """Locate the T3 Code macOS .app bundle so TokenBoard can launch it remotely."""
+    env_app = os.environ.get("TOKENBOARD_T3_APP", "").strip()
+    if env_app:
+        p = Path(env_app).expanduser()
+        if p.is_dir() and p.suffix == ".app":
+            return p
+
+    binary = t3_binary()
+    if binary is not None:
+        from_bin = _extract_app_bundle(binary)
+        if from_bin is not None:
+            return from_bin
+
+    for directory in (Path("/Applications"), HOME / "Applications"):
+        if not directory.is_dir():
+            continue
+        preferred = [
+            directory / "T3 Code.app",
+            directory / "T3 Code (Nightly).app",
+        ]
+        for app in preferred:
+            if app.is_dir():
+                return app
+        try:
+            for entry in sorted(directory.iterdir(), key=lambda x: x.name.lower()):
+                if entry.is_dir() and entry.suffix == ".app" and entry.name.lower().startswith("t3 code"):
+                    return entry
+        except OSError:
+            continue
+    return None
+
+
+def is_app_quarantined(app_path: Path | None) -> bool:
+    if sys.platform != "darwin" or app_path is None or not app_path.exists():
+        return False
+    try:
+        result = subprocess.run(
+            ["/usr/bin/xattr", "-p", "com.apple.quarantine", str(app_path)],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def t3_port(config: dict[str, Any]) -> int:
@@ -207,16 +285,124 @@ def mint_pairing(ttl: str = DEFAULT_TTL) -> dict[str, Any] | None:
 
 def status() -> dict[str, Any]:
     binary = t3_binary()
+    app = t3_app_path()
     config = DaemonConfigStore().load()
     port = t3_port(config)
-    installed = binary is not None
+    installed = binary is not None or app is not None
     running = installed and _local_t3_alive(port)
+    quarantined = (not running) and is_app_quarantined(app)
     return {
         "installed": installed,
         "running": running,
         "port": port,
         "routes": discover_routes(port, config) if installed else [],
+        "appPath": str(app) if app is not None else None,
+        "canLaunch": bool(app is not None and sys.platform == "darwin"),
+        "launching": _launching,
+        "quarantined": quarantined,
     }
+
+
+def launch_t3(timeout: float = 15.0) -> dict[str, Any]:
+    """Launch the local T3 Code macOS desktop app and wait until its HTTP endpoint is ready."""
+    global _launching
+    config = DaemonConfigStore().load()
+    port = t3_port(config)
+
+    if _local_t3_alive(port):
+        return {
+            "ok": True,
+            "alreadyRunning": True,
+            "status": status(),
+            "pairing": pairing_payload(),
+        }
+
+    if sys.platform != "darwin":
+        return {
+            "ok": False,
+            "error": "仅支持在 macOS 上远程启动 T3 Code",
+            "status": status(),
+        }
+
+    app = t3_app_path()
+    if app is None:
+        return {
+            "ok": False,
+            "error": "未在 Mac 上检测到 T3 Code 应用（/Applications/T3 Code*.app）",
+            "status": status(),
+        }
+
+    acquired = _launch_lock.acquire(blocking=False)
+    if not acquired:
+        deadline = time.monotonic() + max(2.0, min(timeout, 30.0))
+        while time.monotonic() < deadline:
+            if _local_t3_alive(port):
+                return {
+                    "ok": True,
+                    "started": True,
+                    "status": status(),
+                    "pairing": pairing_payload(),
+                }
+            time.sleep(0.4)
+        return {
+            "ok": False,
+            "error": "T3 正在启动中，请稍后重试",
+            "status": status(),
+        }
+
+    try:
+        _launching = True
+        if _local_t3_alive(port):
+            return {
+                "ok": True,
+                "alreadyRunning": True,
+                "status": status(),
+                "pairing": pairing_payload(),
+            }
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/open", "-g", "-a", str(app)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "ok": False,
+                "error": f"启动 T3 失败：{exc}",
+                "status": status(),
+            }
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            return {
+                "ok": False,
+                "error": detail or "无法拉起 T3 Code，请确认 Mac 已登录桌面且 tbcode 运行在图形会话中",
+                "status": status(),
+            }
+
+        deadline = time.monotonic() + max(2.0, min(timeout, 30.0))
+        while time.monotonic() < deadline:
+            if _local_t3_alive(port):
+                return {
+                    "ok": True,
+                    "started": True,
+                    "status": status(),
+                    "pairing": pairing_payload(),
+                }
+            time.sleep(0.4)
+
+        if is_app_quarantined(app):
+            err = "T3 尚未就绪：应用带有 macOS 首次打开隔离标记，请在 Mac 上手动打开一次 T3 Code"
+        else:
+            err = f"已尝试启动 T3，但 {int(timeout)} 秒内未检测到端口 {port} 就绪，请稍后重试"
+        return {
+            "ok": False,
+            "error": err,
+            "status": status(),
+        }
+    finally:
+        _launching = False
+        _launch_lock.release()
 
 
 def pairing_payload() -> dict[str, Any]:

@@ -5,8 +5,13 @@ struct CodeToolCardView: View {
     private enum CopySection { case command, arguments, output }
 
     let tool: CodeToolCall
+    var sessionID: String? = nil
+    var itemID: String? = nil
     @State private var expanded = false
     @State private var copyFeedback: (section: CopySection, id: UUID)?
+    @State private var liveOutput: String = ""
+    @State private var isStreamingLiveOutput = false
+    @State private var liveOutputTruncated = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -101,17 +106,28 @@ struct CodeToolCardView: View {
                         CodeInlineDiffBlock(diff: diff, showsFullPath: false)
                     }
 
-                    if !tool.output.isEmpty {
+                    let displayedOutput = !liveOutput.isEmpty ? liveOutput : tool.output
+                    if !displayedOutput.isEmpty || isStreamingLiveOutput {
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(tool.isError ? "错误输出" : "输出")
+                            HStack(spacing: 6) {
+                                Text(tool.isError ? "错误输出" : (isStreamingLiveOutput ? "实时输出" : "输出"))
                                     .font(BoardFont.sans(11.5, weight: .medium))
                                     .foregroundStyle(tool.isError ? ClaudePalette.destructive : ClaudePalette.secondaryInk)
+                                if isStreamingLiveOutput {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                if liveOutputTruncated {
+                                    Text("已截断旧日志")
+                                        .font(BoardFont.sans(10.5))
+                                        .foregroundStyle(ClaudePalette.secondaryInk)
+                                }
                                 Spacer()
-                                copyButton(.output, text: tool.output, label: "复制输出")
+                                if !displayedOutput.isEmpty {
+                                    copyButton(.output, text: displayedOutput, label: "复制输出")
+                                }
                             }
                             ScrollView(.horizontal, showsIndicators: false) {
-                                Text(tool.output)
+                                Text(displayedOutput.isEmpty ? "正在等待命令输出…" : displayedOutput)
                                     .font(BoardFont.mono(12))
                                     .foregroundStyle(tool.isError ? ClaudePalette.destructive : ClaudePalette.ink)
                                     .textSelection(.enabled)
@@ -126,6 +142,30 @@ struct CodeToolCardView: View {
             }
         }
         .claudeCard()
+        .task(id: liveStreamKey) {
+            guard expanded, tool.status == "running", tool.kind == "bash",
+                  let sessionID, let itemID, !itemID.isEmpty else {
+                isStreamingLiveOutput = false
+                return
+            }
+            isStreamingLiveOutput = true
+            defer { isStreamingLiveOutput = false }
+            do {
+                let stream = try await T3CodeBackend.shared.commandOutputStream(sessionId: sessionID, itemId: itemID)
+                for try await chunk in stream {
+                    if Task.isCancelled { break }
+                    if chunk.kind == "append" {
+                        liveOutput += chunk.text
+                    } else {
+                        liveOutput = chunk.text
+                    }
+                    liveOutputTruncated = chunk.truncated
+                    if !chunk.running { break }
+                }
+            } catch {
+                // 命令已结束或服务端不支持实时流时回退到静态输出。
+            }
+        }
         .task(id: copyFeedback?.id) {
             guard let id = copyFeedback?.id else { return }
             do {
@@ -133,6 +173,10 @@ struct CodeToolCardView: View {
                 if copyFeedback?.id == id { copyFeedback = nil }
             } catch { return }
         }
+    }
+
+    private var liveStreamKey: String {
+        "\(expanded)|\(tool.status)|\(sessionID ?? "")|\(itemID ?? "")"
     }
 
     private var fullCommand: String? {

@@ -43,6 +43,25 @@ def _is_private_ipv4(ip: str) -> bool:
     return False
 
 
+def detect_lan_hostname() -> str | None:
+    """Return macOS Bonjour/mDNS hostname (e.g. 'MyMac.local') for stable LAN discovery."""
+    name = ""
+    try:
+        res = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=1.5)
+        if res.returncode == 0:
+            name = res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not name:
+        raw = socket.gethostname().strip()
+        if raw:
+            name = raw[:-6] if raw.endswith(".local") else raw.split(".")[0]
+    name = name.strip().strip(".")
+    if not name or name.lower() in {"localhost", "mac"}:
+        return None
+    return f"{name}.local"
+
+
 def detect_lan_ipv4() -> str | None:
     """Return local LAN IPv4 (prefers RFC1918 over Tailscale CGNAT)."""
     try:
@@ -135,7 +154,7 @@ class DaemonConfigStore:
         default_host = socket.gethostname().split(".")[0] or "Mac"
         defaults: dict[str, Any] = {
             "deviceName": default_host,
-            "lanEnabled": False,
+            "lanEnabled": True,
             "port": int(os.environ.get("TOKENBOARD_PORT", "8766")),
             "connectionMode": "auto",
             "tailscaleUrl": "",

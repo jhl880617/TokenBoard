@@ -32,6 +32,7 @@ struct CodeSessionComposerHost: View {
     @State private var showsQueuedEditAlert = false
     @State private var showsPromptStash = false
     @State private var attachmentUploadTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var speechDictation = CodeSpeechDictation()
 
     private static let attachmentLimit = 8 * 1024 * 1024
     private static let attachmentCountLimit = 5
@@ -135,6 +136,12 @@ struct CodeSessionComposerHost: View {
                     .padding(.horizontal, 12)
             }
 
+            if !readOnly, !isRunning, draft.isEmpty, let suggestion = store.visiblePromptSuggestion {
+                promptSuggestionPill(suggestion)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if readOnly {
                 Text("T3 历史会话 · 在 T3 中继续对话")
                     .font(BoardFont.sans(13))
@@ -155,6 +162,7 @@ struct CodeSessionComposerHost: View {
         )
         .onAppear { draft = store.draft(for: sessionID) }
         .onChange(of: sessionID) { _, _ in
+            speechDictation.stop()
             cancelAllAttachmentUploads()
             pendingAttachments.removeAll()
             draft = store.draft(for: sessionID)
@@ -168,6 +176,7 @@ struct CodeSessionComposerHost: View {
             store.setDraft(text, for: sessionID)
         }
         .onDisappear {
+            speechDictation.stop()
             cancelAllAttachmentUploads()
             store.commitDraft(for: sessionID)
         }
@@ -253,6 +262,14 @@ struct CodeSessionComposerHost: View {
                 }
                 queuedEditRun = nil
             }
+        }
+        .alert("语音输入", isPresented: Binding(
+            get: { speechDictation.errorMessage != nil },
+            set: { if !$0 { speechDictation.errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { speechDictation.errorMessage = nil }
+        } message: {
+            Text(speechDictation.errorMessage ?? "")
         }
     }
 
@@ -508,6 +525,34 @@ struct CodeSessionComposerHost: View {
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     Spacer(minLength: 4)
+                    if isRunning {
+                        Button {
+                            ClaudeHaptics.impact()
+                            Task { await store.promoteQueuedRun(run) }
+                        } label: {
+                            Text("插话")
+                                .font(BoardFont.sans(11.5, weight: .semibold))
+                                .foregroundStyle(BoardTheme.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(BoardTheme.accent.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        ClaudeHaptics.impact()
+                        queuedEditRun = run
+                        queuedEditDraft = run.editableText ?? run.text
+                        showsQueuedEditAlert = true
+                    } label: {
+                        Text("编辑")
+                            .font(BoardFont.sans(11.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(ClaudePalette.composerPlusFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     queueMenu(for: run)
                 }
                 .padding(.horizontal, 10)
@@ -647,12 +692,95 @@ struct CodeSessionComposerHost: View {
                     ClaudeHaptics.impact()
                     submit(draft, attachments: pendingAttachments, fileQuotes: fileQuotes, mode: "queue")
                 },
-                prefersPendingQueueIcon: isPendingDeliveryMode
+                prefersPendingQueueIcon: isPendingDeliveryMode,
+                voiceAccessory: AnyView(voiceInputButton)
             )
         }
     }
 
+    private var voiceInputButton: some View {
+        Button {
+            ClaudeHaptics.impact()
+            speechDictation.toggle(currentDraft: draft) { updated in
+                draft = updated
+            }
+        } label: {
+            Image(systemName: speechDictation.isRecording ? "waveform" : "mic")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(speechDictation.isRecording ? ClaudePalette.claudeCoral : ClaudePalette.iconInk)
+                .frame(width: 32, height: 32)
+                .background(
+                    speechDictation.isRecording ? ClaudePalette.claudeCoral.opacity(0.14) : Color.clear,
+                    in: Circle()
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSubmit || isSending)
+        .accessibilityLabel(speechDictation.isRecording ? "停止语音输入" : "语音输入")
+    }
+
+    private func promptSuggestionPill(_ suggestion: CodePromptSuggestion) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                ClaudeHaptics.impact()
+                draft = suggestion.text
+                isComposerFocused = true
+            } label: {
+                HStack(spacing: 7) {
+                    ClaudeGlyph.sparkles.sized(13)
+                        .foregroundStyle(BoardTheme.accent)
+                    Text(suggestion.text)
+                        .font(BoardFont.sans(13.5))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                guard canSubmit else { return }
+                ClaudeHaptics.impact()
+                submit(suggestion.text, attachments: [], fileQuotes: [], mode: "prompt")
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.canvas)
+                    .frame(width: 26, height: 26)
+                    .background(BoardTheme.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSubmit)
+            .accessibilityLabel("直接发送建议提示词")
+
+            Button {
+                ClaudeHaptics.impact()
+                store.dismissActivePromptSuggestion()
+            } label: {
+                ClaudeGlyph.close.sized(11)
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("忽略建议")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.6)
+        }
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+    }
+
     private func submit(_ text: String, attachments: [CodeAttachmentUpload], fileQuotes: [CodeFileQuote], mode: String) {
+        speechDictation.stop()
         guard canSubmit else { return }
         let version = store.configurationVersion
         let sentQuoteIDs = Set(fileQuotes.map(\.id))

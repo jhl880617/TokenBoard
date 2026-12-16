@@ -411,7 +411,7 @@ struct ClaudeEmptyStateView: View {
             .accessibilityHidden(true)
 
             Text(title)
-                .font(BoardFont.sans(style == .card ? 16.5 : 17.5, weight: .semibold))
+                .font(BoardFont.sans(17, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
                 .multilineTextAlignment(.center)
                 .padding(.top, 16)
@@ -731,7 +731,7 @@ struct ClaudeSelectionRow<Accessory: View>: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(BoardFont.sans(17))
+                    .font(BoardFont.sans(16))
                     .foregroundStyle(ClaudePalette.ink)
                 accessory()
                 Spacer(minLength: 8)
@@ -1148,7 +1148,7 @@ enum ClaudeLinkOpenMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Chat 与 Code 对话内容字号预设（仅提供「默认」「小」两档，便于维护与保持排版一致）。
+/// 全局字号预设（仅提供「默认」「小」两档：默认主字号 16pt，小号主字号 15pt，标题与辅助文字同步按比例缩放）。
 enum ClaudeConversationFontSize: String, CaseIterable, Identifiable, Sendable {
     case standard = "default"
     case small = "small"
@@ -1171,12 +1171,30 @@ enum ClaudeConversationFontSize: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    nonisolated var sizeDelta: CGFloat {
+        switch self {
+        case .standard: 0
+        case .small: -1
+        }
+    }
+
     nonisolated static func resolved(from raw: String) -> Self {
         Self(rawValue: raw) ?? .standard
     }
 
     nonisolated static var current: Self {
         resolved(from: UserDefaults.standard.string(forKey: preferenceKey) ?? "")
+    }
+}
+
+private struct AppFontSizeEnvironmentKey: EnvironmentKey {
+    static let defaultValue: ClaudeConversationFontSize = .standard
+}
+
+extension EnvironmentValues {
+    var appFontSize: ClaudeConversationFontSize {
+        get { self[AppFontSizeEnvironmentKey.self] }
+        set { self[AppFontSizeEnvironmentKey.self] = newValue }
     }
 }
 

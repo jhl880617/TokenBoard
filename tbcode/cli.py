@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import urllib.error
 from urllib.parse import urlencode
@@ -19,7 +20,7 @@ if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from balance_sources import BalanceSourceStore, probe_source  # noqa: E402
-from daemon_config import DaemonConfigStore, detect_lan_ipv4, detect_tailscale_info  # noqa: E402
+from daemon_config import DaemonConfigStore, detect_lan_hostname, detect_lan_ipv4, detect_tailscale_info  # noqa: E402
 import native_server  # noqa: E402
 import pair_qr  # noqa: E402
 from remote_prices import RemotePriceCatalog  # noqa: E402
@@ -114,6 +115,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     cfg = store.save(updates) if updates else store.load()
     port = int(cfg.get("port") or 8766)
     lan_ip = detect_lan_ipv4()
+    lan_host = detect_lan_hostname()
     ts_info = detect_tailscale_info(port)
 
     print(_color("1", "TokenBoard 守护配置"))
@@ -122,6 +124,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     print(f"  监听地址: {'0.0.0.0' if cfg.get('lanEnabled') else '127.0.0.1'}:{port}")
     print(f"  选路策略: {cfg.get('connectionMode')}")
     print(f"  局域网 IP: {lan_ip or '未检测到'}")
+    print(f"  局域网域名: {f'http://{lan_host}:{port}' if lan_host else '未检测到'}")
     print(
         f"  Tailscale: {'已连接 ' + (ts_info.get('suggestedUrl') or ts_info.get('ip') or '') if ts_info.get('online') else '未连接/未启用'}"
     )
@@ -168,14 +171,15 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         persisted = {}
     except (ValueError, OSError):
         persisted = None
-    has_remote = bool(cfg.get("tailscaleUrl") or cfg.get("tunnelUrl"))
-    if isinstance(persisted, dict) and "lanEnabled" not in persisted and not has_remote:
+    if isinstance(persisted, dict) and "lanEnabled" not in persisted:
         cfg = store.save({"lanEnabled": True})
     port = int(cfg.get("port") or 8766)
     lan_ip = detect_lan_ipv4()
+    lan_host = detect_lan_hostname()
     ts_info = detect_tailscale_info(port)
 
     lan_url = f"http://{lan_ip}:{port}" if (cfg.get("lanEnabled") and lan_ip) else ""
+    lan_host_url = f"http://{lan_host}:{port}" if (cfg.get("lanEnabled") and lan_host) else ""
     ts_url = (cfg.get("tailscaleUrl") or "").strip() or (ts_info.get("suggestedUrl") or "")
     tunnel_url = (cfg.get("tunnelUrl") or "").strip()
 
@@ -191,6 +195,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         "deviceName": cfg.get("deviceName") or "Mac",
         "mode": cfg.get("connectionMode") or "auto",
         "lanUrl": lan_url,
+        "lanHostUrl": lan_host_url,
         "tailscaleUrl": ts_url,
         "tailscaleHostname": ts_info.get("dnsName") or "",
         "tunnelUrl": tunnel_url,
@@ -205,6 +210,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         "device": payload["deviceName"],
         "mode": payload["mode"],
         "lan": lan_url,
+        "lanHost": lan_host_url,
         "tailscale": ts_url,
         "tsHost": payload["tailscaleHostname"],
         "tunnel": tunnel_url,
@@ -218,15 +224,38 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     print(_color("1", "TokenBoard 一键配对信息"))
     print(f"  设备名称 : {payload['deviceName']}")
     print(f"  局域网   : {lan_url or '未开启（可用 tbcode config --lan on 打开）'}")
+    if lan_host_url:
+        print(f"  局域网域名: {lan_host_url}")
     print(f"  Tailscale: {ts_url or '未检测到（建议开 tailscale serve --bg http://127.0.0.1:8766）'}")
     print(f"  隧道域名 : {tunnel_url or '未配置（可用 tbcode config --tunnel-url https://... 写入）'}")
     t3 = t3_pairing.status()
     if t3.get("running"):
         print(f"  T3 Code  : 已运行，扫码后 App 自动配对（{len(t3.get('routes') or [])} 条线路：{'、'.join(t3.get('routes') or [])}）")
     elif t3.get("installed"):
-        print("  T3 Code  : 已安装但未运行，扫码后仅连接 TokenBoard 网关")
+        if t3.get("canLaunch"):
+            print("  T3 Code  : 已安装但未运行（已支持在手机端一键启动 T3）")
+        else:
+            print("  T3 Code  : 已安装但未运行，扫码后仅连接 TokenBoard 网关")
     else:
         print("  T3 Code  : 未检测到，扫码后仅连接 TokenBoard 网关")
+
+    # macOS 首次配对前置检查：图形会话服务注册与 Gatekeeper 隔离标记
+    if sys.platform == "darwin":
+        if t3.get("quarantined") and t3.get("appPath"):
+            print(_color("33", f"  权限提示 : 检测到 T3 带有 macOS 首次打开隔离标记，远程启动可能被拦截；建议先打开一次 T3 或执行："))
+            print(f'             xattr -dr com.apple.quarantine "{t3["appPath"]}"')
+        try:
+            uid = os.getuid()
+            probe = subprocess.run(
+                ["/bin/launchctl", "print", f"gui/{uid}/{SERVICE_LABEL}"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if probe.returncode != 0:
+                print(_color("33", "  后台服务 : 尚未注册到当前图形会话，建议执行 `tbcode service install` 以支持后台常驻与远程启动 T3"))
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     show_qr = bool(getattr(args, "qr", False) or (not getattr(args, "no_qr", False) and (args.show_token or sys.stdout.isatty())))
     if show_qr:
@@ -349,20 +378,25 @@ def _cmd_prices(args: argparse.Namespace) -> int:
     return 1
 
 
-def _cmd_service(args: argparse.Namespace) -> int:
-    if args.service_action == "print-plist":
-        exe = shutil.which("tbcode")
-        script_path = _PKG_ROOT / "scripts" / "tbcode.py"
-        if exe:
-            prog_args = [exe, "serve"]
-        elif script_path.is_file():
-            prog_args = [sys.executable, str(script_path), "serve"]
-        else:
-            prog_args = [sys.executable, "-m", "tbcode.cli", "serve"]
-        conf = _conf_dir()
-        path_env = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:/usr/bin:/bin:/usr/sbin:/sbin"
-        items = "\n".join(f"    <string>{html.escape(arg)}</string>" for arg in prog_args)
-        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+def _render_service_plist() -> tuple[str, Path]:
+    exe = shutil.which("tbcode")
+    script_path = _PKG_ROOT / "scripts" / "tbcode.py"
+    local_bin = Path.home() / ".local/bin/tbcode"
+    if exe:
+        prog_args = [exe, "serve"]
+    elif local_bin.is_file() and os.access(local_bin, os.X_OK):
+        prog_args = [str(local_bin), "serve"]
+    elif script_path.is_file():
+        prog_args = [sys.executable, str(script_path), "serve"]
+    else:
+        prog_args = [sys.executable, "-m", "tbcode.cli", "serve"]
+    conf = _conf_dir()
+    path_env = (
+        f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:"
+        f"{Path.home() / '.t3/bin'}:/usr/bin:/bin:/usr/sbin:/sbin"
+    )
+    items = "\n".join(f"    <string>{html.escape(arg)}</string>" for arg in prog_args)
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -397,6 +431,12 @@ def _cmd_service(args: argparse.Namespace) -> int:
   <string>{html.escape(str(HOME / "Library/Logs/TokenBoard/agent.err.log"))}</string>
 </dict>
 </plist>"""
+    return plist, script_path
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    if args.service_action == "print-plist":
+        plist, script_path = _render_service_plist()
         print(plist)
         step1 = (
             f'mkdir -p ~/Library/Logs/TokenBoard ~/.local/bin && ln -sf "{script_path}" ~/.local/bin/tbcode'
@@ -404,12 +444,49 @@ def _cmd_service(args: argparse.Namespace) -> int:
             else "mkdir -p ~/Library/Logs/TokenBoard ~/.local/bin"
         )
         print(
-            f'\n# 免 pip / PEP 668 安装并切换后台服务（复制到终端运行）：\n'
+            f'\n# 免 pip / PEP 668 安装并切换后台服务（复制到终端运行，或直接运行 tbcode service install）：\n'
             f'# 1) {step1}\n'
             f'# 2) 保存上方 plist 到 ~/Library/LaunchAgents/{SERVICE_LABEL}.plist\n'
             f'# 3) launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/{SERVICE_LABEL}.plist"',
             file=sys.stderr,
         )
+        return 0
+    if args.service_action == "install":
+        if sys.platform != "darwin":
+            print(_color("31", "仅 macOS 支持 LaunchAgent 安装。"), file=sys.stderr)
+            return 1
+        logs_dir = HOME / "Library/Logs/TokenBoard"
+        agents_dir = HOME / "Library/LaunchAgents"
+        local_bin_dir = HOME / ".local/bin"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        local_bin_dir.mkdir(parents=True, exist_ok=True)
+        script_path = _PKG_ROOT / "scripts" / "tbcode.py"
+        tbcode_link = local_bin_dir / "tbcode"
+        if script_path.is_file() and not tbcode_link.exists():
+            tbcode_link.symlink_to(script_path)
+        plist, _ = _render_service_plist()
+        plist_path = agents_dir / f"{SERVICE_LABEL}.plist"
+        plist_path.write_text(plist + "\n", encoding="utf-8")
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{SERVICE_LABEL}"], capture_output=True)
+        boot = subprocess.run(
+            ["/bin/launchctl", "bootstrap", domain, str(plist_path)],
+            capture_output=True,
+            text=True,
+        )
+        if boot.returncode != 0:
+            detail = (boot.stderr or boot.stdout or "").strip()
+            print(_color("31", f"注册 LaunchAgent 失败：{detail}"), file=sys.stderr)
+            return 1
+        subprocess.run(["/bin/launchctl", "kickstart", "-k", f"{domain}/{SERVICE_LABEL}"], capture_output=True)
+        print(_color("32", f"已安装并启动后台服务：{SERVICE_LABEL}（{domain}）"))
+        print(f"  plist : {plist_path}")
+        print(f"  logs  : {logs_dir}")
+        t3 = t3_pairing.status()
+        if t3.get("quarantined") and t3.get("appPath"):
+            print(_color("33", f'提示：T3 应用带有隔离标记，建议执行 xattr -dr com.apple.quarantine "{t3["appPath"]}"'))
         return 0
     return 1
 
@@ -491,6 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
     svc_sub = svc_p.add_subparsers(dest="service_action", required=True)
     svc_plist = svc_sub.add_parser("print-plist", help="打印通用 LaunchAgent plist（local.tokenboard.agent）")
     svc_plist.set_defaults(func=_cmd_service)
+    svc_install = svc_sub.add_parser("install", help="写入 LaunchAgent plist 并在当前图形会话注册后台服务")
+    svc_install.set_defaults(func=_cmd_service)
 
     return p
 

@@ -42,6 +42,7 @@ struct ConnectionPairingPayload: Codable, Sendable {
     var deviceName: String?
     var mode: String?
     var lanUrl: String?
+    var lanHostUrl: String?
     var tailscaleUrl: String?
     var tailscaleHostname: String?
     var tunnelUrl: String?
@@ -58,6 +59,7 @@ enum ConnectionSettings {
     private static let tailscaleAccount = "auth-key"
     private static let urlKey = "snapshotURL"
     private static let lanURLKey = "connection.lanURL"
+    private static let lanHostURLKey = "connection.lanHostURL"
     private static let tailscaleURLKey = "connection.tailscaleURL"
     private static let tailscaleHostKey = "connection.tailscaleHost"
     private static let tunnelURLKey = "connection.tunnelURL"
@@ -77,6 +79,14 @@ enum ConnectionSettings {
         return SharedStorage.readSettings().lanURL
         #else
         return SharedStorage.preferences.string(forKey: lanURLKey) ?? ""
+        #endif
+    }
+
+    static var lanHostURLText: String {
+        #if WIDGET_EXTENSION
+        return ""
+        #else
+        return SharedStorage.preferences.string(forKey: lanHostURLKey) ?? ""
         #endif
     }
 
@@ -172,17 +182,17 @@ enum ConnectionSettings {
     }
 
     static func resolvedCandidateURLs() -> [String] {
+        let lanHost = cleanValidURL(lanHostURLText)
         let lan = cleanValidURL(lanURLText)
         let tailscale = cleanValidURL(tailscaleURLText)
         let tunnel = cleanValidURL(tunnelURLText)
         let primary = cleanValidURL(urlText)
 
-        // 不再让用户选路：一律自动——局域网 → Tailscale → 隧道 → 旧地址。
-        let rawList: [String?] = [lan, tailscale, tunnel, primary]
+        // 一律自动优选：局域网（.local 与局域网 IP 并行探测）→ Tailscale → 隧道 → 旧地址。
+        let rawList: [String?] = [lanHost, lan, tailscale, tunnel, primary]
 
         var seen = Set<String>()
-        let ordered = rawList
-        return ordered.compactMap { candidate in
+        return rawList.compactMap { candidate in
             guard let candidate, !candidate.isEmpty, seen.insert(candidate).inserted else { return nil }
             return candidate
         }
@@ -190,7 +200,7 @@ enum ConnectionSettings {
 
     static func routeLabel(for urlString: String) -> String {
         let trimmed = cleanValidURL(urlString) ?? urlString
-        if trimmed == cleanValidURL(lanURLText) { return "局域网" }
+        if trimmed == cleanValidURL(lanURLText) || trimmed == cleanValidURL(lanHostURLText) { return "局域网" }
         if trimmed == cleanValidURL(tailscaleURLText) { return "Tailscale" }
         if trimmed == cleanValidURL(tunnelURLText) { return "隧道" }
         if let parsed = URLComponents(string: trimmed), let host = parsed.host?.lowercased() {
@@ -254,6 +264,7 @@ enum ConnectionSettings {
         mode: ConnectionRouteMode,
         primaryURL: String,
         lanURL: String,
+        lanHostURL: String = "",
         tailscaleURL: String,
         tunnelURL: String,
         tailscaleHostname: String = "",
@@ -261,11 +272,12 @@ enum ConnectionSettings {
         tailscaleAuthKey: String? = nil
     ) throws {
         let normalizedLAN = lanURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedLANHost = lanHostURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTS = tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTunnel = tunnelURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPrimary = primaryURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        for nonEmpty in [normalizedLAN, normalizedTS, normalizedTunnel, normalizedPrimary] where !nonEmpty.isEmpty {
+        for nonEmpty in [normalizedLAN, normalizedLANHost, normalizedTS, normalizedTunnel, normalizedPrimary] where !nonEmpty.isEmpty {
             guard let parsed = URLComponents(string: nonEmpty), allowed(parsed) else {
                 throw ConnectionError.invalid
             }
@@ -273,13 +285,13 @@ enum ConnectionSettings {
 
         let chosenPrimary: String? = switch mode {
         case .auto:
-            [normalizedTunnel, normalizedTS, normalizedLAN, normalizedPrimary].first { !$0.isEmpty }
+            [normalizedTunnel, normalizedTS, normalizedLAN, normalizedLANHost, normalizedPrimary].first { !$0.isEmpty }
         case .lan:
-            [normalizedLAN, normalizedPrimary, normalizedTS, normalizedTunnel].first { !$0.isEmpty }
+            [normalizedLANHost, normalizedLAN, normalizedPrimary, normalizedTS, normalizedTunnel].first { !$0.isEmpty }
         case .tailscale:
-            [normalizedTS, normalizedPrimary, normalizedTunnel, normalizedLAN].first { !$0.isEmpty }
+            [normalizedTS, normalizedPrimary, normalizedTunnel, normalizedLAN, normalizedLANHost].first { !$0.isEmpty }
         case .tunnel:
-            [normalizedTunnel, normalizedPrimary, normalizedTS, normalizedLAN].first { !$0.isEmpty }
+            [normalizedTunnel, normalizedPrimary, normalizedTS, normalizedLAN, normalizedLANHost].first { !$0.isEmpty }
         }
 
         guard let targetPrimary = chosenPrimary else {
@@ -289,6 +301,7 @@ enum ConnectionSettings {
         try save(url: targetPrimary, token: token)
         SharedStorage.preferences.set(mode.rawValue, forKey: routeModeKey)
         SharedStorage.preferences.set(normalizedLAN, forKey: lanURLKey)
+        SharedStorage.preferences.set(normalizedLANHost, forKey: lanHostURLKey)
         SharedStorage.preferences.set(normalizedTS, forKey: tailscaleURLKey)
         SharedStorage.preferences.set(tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines), forKey: tailscaleHostKey)
         SharedStorage.preferences.set(normalizedTunnel, forKey: tunnelURLKey)
@@ -325,6 +338,7 @@ enum ConnectionSettings {
                 deviceName: dict["device"],
                 mode: dict["mode"],
                 lanUrl: dict["lan"],
+                lanHostUrl: dict["lanHost"],
                 tailscaleUrl: dict["tailscale"],
                 tailscaleHostname: dict["tsHost"],
                 tunnelUrl: dict["tunnel"],
@@ -342,14 +356,16 @@ enum ConnectionSettings {
         guard resolvedToken.count >= 32 else { throw ConnectionError.invalid }
         let mode = payload.mode.flatMap(ConnectionRouteMode.init(rawValue:)) ?? .auto
         let lan = payload.lanUrl ?? ""
+        let lanHost = payload.lanHostUrl ?? ""
         let ts = payload.tailscaleUrl ?? ""
         let tunnel = payload.tunnelUrl ?? ""
-        let fallbackPrimary = [tunnel, ts, lan].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let fallbackPrimary = [tunnel, ts, lan, lanHost].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
 
         try saveRoutes(
             mode: mode,
             primaryURL: fallbackPrimary,
             lanURL: lan,
+            lanHostURL: lanHost,
             tailscaleURL: ts,
             tunnelURL: tunnel,
             tailscaleHostname: payload.tailscaleHostname ?? "",
@@ -551,7 +567,7 @@ actor ConnectionRouter {
 
     struct Selection: Equatable, Sendable {
         let urls: [String]
-        let lan: String?
+        let lanURLs: Set<String>
         let mode: ConnectionRouteMode
         let preferLAN: Bool
     }
@@ -637,9 +653,9 @@ actor ConnectionRouter {
 
     nonisolated static func selection(urls: [String], lanURLs: Set<String>, cellularOnly: Bool,
                                       mode: ConnectionRouteMode, preferLAN: Bool) -> Selection {
-        Selection(urls: cellularOnly ? urls.filter { !lanURLs.contains($0) } : urls,
-                  lan: cellularOnly ? nil : urls.first(where: { lanURLs.contains($0) }),
-                  mode: mode, preferLAN: preferLAN)
+        let filtered = cellularOnly ? urls.filter { !lanURLs.contains($0) } : urls
+        let activeLAN = cellularOnly ? Set<String>() : Set(filtered.filter { lanURLs.contains($0) })
+        return Selection(urls: filtered, lanURLs: activeLAN, mode: mode, preferLAN: preferLAN)
     }
 
     nonisolated static func probe(_ selection: Selection, using check: @escaping @Sendable (String, TimeInterval) async -> Bool) async -> [String] {
@@ -647,14 +663,14 @@ actor ConnectionRouter {
         guard selection.urls.count > 1 else { return selection.urls }
         return await withTaskGroup(of: (String, Bool).self) { group in
             for base in selection.urls {
-                group.addTask { (base, await check(base, base == selection.lan ? 0.75 : 2.5)) }
+                group.addTask { (base, await check(base, selection.lanURLs.contains(base) ? 0.75 : 2.5)) }
             }
             let preferLAN = selection.preferLAN || selection.mode == .lan
-            let remote = selection.urls.filter { $0 != selection.lan }
-            let primary = preferLAN ? selection.lan : nil
-            let groups = ([primary].compactMap { $0 }.map { [$0] })
-                + (selection.mode == .auto ? [remote] : remote.map { [$0] })
-                + (primary == nil ? [selection.lan].compactMap { $0 }.map { [$0] } : [])
+            let lanGroup = selection.urls.filter { selection.lanURLs.contains($0) }
+            let remote = selection.urls.filter { !selection.lanURLs.contains($0) }
+            let lanBucket = lanGroup.isEmpty ? [] : [lanGroup]
+            let remoteBuckets = selection.mode == .auto ? (remote.isEmpty ? [] : [remote]) : remote.map { [$0] }
+            let groups = (preferLAN ? lanBucket : []) + remoteBuckets + (preferLAN ? [] : lanBucket)
             var completed: Set<String> = []
             var healthy: [String] = []
             for await (base, reachable) in group {

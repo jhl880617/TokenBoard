@@ -70,14 +70,25 @@ enum BoardFont {
         return base
     }
 
+    /// 全局应用字号缩放（默认主字号 16pt，小号 15pt；>= 13pt 缩 1pt，11..<13pt 缩 0.5pt，< 11pt 保持不动）。
+    /// 直接读 UserDefaults，不依赖 App 专属类型，确保小组件 target 也能安全编译。
+    nonisolated static func adjustedSize(_ size: CGFloat) -> CGFloat {
+        let isSmall = UserDefaults.standard.string(forKey: "claudeConversationFontSize") == "small"
+        guard isSmall else { return size }
+        if size >= 13 { return size - 1 }
+        if size >= 11 { return size - 0.5 }
+        return size
+    }
+
     static func uiFont(_ size: CGFloat, weight: UIFont.Weight = .regular, family: Family = .serif) -> UIFont {
+        let adjusted = adjustedSize(size)
         let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
-        let key = "\(family == .sans ? "sans" : "serif"):\(weight.rawValue):\(size):\(category)" as NSString
+        let key = "\(family == .sans ? "sans" : "serif"):\(weight.rawValue):\(adjusted):\(category)" as NSString
         if let cachedScaled = scaledFontCache.object(forKey: key) {
             return cachedScaled
         }
         // 先按 Dynamic Type 缩放字号再构造变体描述符，避免 scaledFont(for:) 抹掉 kCTFontVariationAttribute。
-        let scaledSize = UIFontMetrics.default.scaledValue(for: size)
+        let scaledSize = UIFontMetrics.default.scaledValue(for: adjusted)
         let font = makeBaseFont(scaledSize, weight: weight, family: family)
         scaledFontCache.setObject(font, forKey: key)
         return font
@@ -128,12 +139,13 @@ enum BoardFont {
     }
 
     static func mono(_ size: CGFloat, weight: UIFont.Weight = .regular) -> Font {
+        let adjusted = adjustedSize(size)
         let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
-        let key = "\(weight.rawValue):\(size):\(category)" as NSString
+        let key = "\(weight.rawValue):\(adjusted):\(category)" as NSString
         if let cached = monoFontCache.object(forKey: key) {
             return Font(cached)
         }
-        let base = UIFont.monospacedSystemFont(ofSize: size, weight: weight)
+        let base = UIFont.monospacedSystemFont(ofSize: adjusted, weight: weight)
         let scaled = UIFontMetrics.default.scaledFont(for: base)
         monoFontCache.setObject(scaled, forKey: key)
         return Font(scaled)
@@ -146,13 +158,14 @@ enum BoardFont {
     }
 
     static func mixedSans(_ text: String, size: CGFloat, weight: UIFont.Weight = .regular) -> AttributedString {
+        let adjusted = adjustedSize(size)
         let category = UITraitCollection.current.preferredContentSizeCategory.rawValue
-        let cacheKey: NSString? = text.count <= 160 ? "\(size):\(weight.rawValue):\(category):\(text)" as NSString : nil
+        let cacheKey: NSString? = text.count <= 160 ? "\(adjusted):\(weight.rawValue):\(category):\(text)" as NSString : nil
         if let cacheKey, let cached = mixedSansCache.object(forKey: cacheKey) {
             return cached.value
         }
         var result = isolatingFallbacks(text)
-        let scaled = UIFontMetrics.default.scaledValue(for: size)
+        let scaled = UIFontMetrics.default.scaledValue(for: adjusted)
         guard let chinese = UIFont(name: chineseFontName(weight), size: scaled) else { return result }
         let chineseFont = Font(chinese)
         var index = result.startIndex
@@ -244,14 +257,14 @@ enum BoardTheme {
 }
 
 enum BoardType {
-    static let pageTitle = BoardFont.font(32, weight: .semibold)
+    static var pageTitle: Font { BoardFont.font(32, weight: .semibold) }
     static let chinesePageTitle = Font(chinesePageTitleUIFont)
     static let chinesePageTitleUIFont = UIFont(name: "PingFangSC-Semibold", size: 34) ?? BoardFont.uiFont(34, weight: .semibold, family: .sans)
-    static let cardTitle = BoardFont.font(17, weight: .semibold)
-    static let section = BoardFont.sans(14)
-    static let body = BoardFont.sans(15)
-    static let caption = BoardFont.sans(13)
-    static let small = BoardFont.sans(12)
+    static var cardTitle: Font { BoardFont.font(17, weight: .semibold) }
+    static var section: Font { BoardFont.sans(14) }
+    static var body: Font { BoardFont.sans(16) }
+    static var caption: Font { BoardFont.sans(13) }
+    static var small: Font { BoardFont.sans(12) }
 }
 
 /// 英文页面大标题（如「TokenBoard」），和「用量」「设置」这类中文大标题占同样的高度，标题下方的第一张卡片才会在同一位置。

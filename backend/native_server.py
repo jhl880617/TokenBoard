@@ -1222,6 +1222,7 @@ def make_handler(source, secret, chat_store=None):
                 "/api/v1/prices",
                 "/api/v1/sources",
                 "/api/v1/t3/pairing",
+                "/api/v1/t3/status",
                 "/api/v1/chat/health",
                 "/api/v1/chat/models",
                 "/api/v1/chat/profile",
@@ -1282,6 +1283,8 @@ def make_handler(source, secret, chat_store=None):
                 )
             if path == "/api/v1/t3/pairing":
                 return self._send_json(200, t3_pairing.pairing_payload())
+            if path == "/api/v1/t3/status":
+                return self._send_json(200, t3_pairing.status())
             if path == "/api/v1/chat/health":
                 qs = parse_qs(parts.query)
                 force_raw = (qs.get("force") or [""])[0].strip().lower()
@@ -1511,6 +1514,11 @@ def make_handler(source, secret, chat_store=None):
                 if not hasattr(source, "sync_remote_prices"):
                     return self._send_json(501, {"error": "价格同步不可用"})
                 return self._send_json(200, source.sync_remote_prices())
+            if path == "/api/v1/t3/launch":
+                if not self._authorized():
+                    return self._send(401, b"{}")
+                res = t3_pairing.launch_t3(timeout=15.0)
+                return self._send_json(200 if res.get("ok") else 503, res)
             if path == "/api/v1/sources/probe":
                 if not self._authorized():
                     return self._send(401, b"{}")

@@ -426,7 +426,7 @@ struct ClaudeBrowseView: View {
                     .frame(width: 24, height: 24)
                     .accessibilityHidden(true)
                 Text(BoardFont.isolatingFallbacks(project.title))
-                    .font(BoardFont.sans(17))
+                    .font(BoardFont.sans(16))
                     .foregroundStyle(ClaudePalette.ink)
                     .lineLimit(1)
                 Spacer(minLength: 12)
@@ -463,7 +463,7 @@ struct ClaudeBrowseView: View {
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(BoardFont.isolatingFallbacks(title))
-                    .font(BoardFont.sans(17))
+                    .font(BoardFont.sans(16))
                     .foregroundStyle(ClaudePalette.ink)
                     .lineLimit(1)
                 Text(subtitle)

@@ -4,6 +4,7 @@ struct CodeNewSessionSheet: View {
     @Bindable var store: CodeStore
     var initialEngine: String? = nil
     var initialCwd: String? = nil
+    var initialProjectID: String? = nil
     let onCreated: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -158,11 +159,18 @@ struct CodeNewSessionSheet: View {
         }
         .task {
             if selectedCwd.isEmpty {
-                let preferred = initialCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let preferred, !preferred.isEmpty, projectChoices.contains(where: { $0.cwd == preferred }) {
-                    selectedCwd = preferred
+                if let initialProjectID, !initialProjectID.isEmpty,
+                   let matched = projectChoices.first(where: {
+                       $0.id == initialProjectID || (initialProjectID == CodeProject.noProjectFilterID && $0.isNoProject)
+                   }) {
+                    selectedCwd = matched.cwd
                 } else {
-                    selectedCwd = projectChoices.first?.cwd ?? ""
+                    let preferred = initialCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let preferred, !preferred.isEmpty, projectChoices.contains(where: { $0.cwd == preferred }) {
+                        selectedCwd = preferred
+                    } else {
+                        selectedCwd = projectChoices.first?.cwd ?? ""
+                    }
                 }
             }
             await store.loadFavoriteModels()

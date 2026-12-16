@@ -35,6 +35,9 @@ struct ClaudeCodeModeView: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var showsArchived = false
     @State private var showsScheduledTasks = false
+    @State private var showsWorkflows = false
+    @State private var sessionToTag: CodeSessionSummary?
+    @State private var tagDraft = ""
     @State private var projectFilter: String?
     @State private var showsEmptyProjects = false
     @State private var showsProjects = false
@@ -399,6 +402,7 @@ struct ClaudeCodeModeView: View {
         .task {
             await codeStore.refreshAllIfAuto()
             codeStore.refreshWorkingTreeStats(for: codeStore.sessions)
+            codeStore.startWorkflowCountsObservation()
             #if DEBUG
             if CommandLine.arguments.contains("--debug-scheduled") { showsScheduledTasks = true }
             if CommandLine.arguments.contains("--debug-archived") { showsArchived = true }
@@ -408,7 +412,10 @@ struct ClaudeCodeModeView: View {
             codeStore.refreshWorkingTreeStats(for: codeStore.sessions)
         }
         .onChange(of: codeStore.linkPhase) { _, phase in
-            if phase.isConnected { codeStore.refreshWorkingTreeStats(for: codeStore.sessions) }
+            if phase.isConnected {
+                codeStore.refreshWorkingTreeStats(for: codeStore.sessions)
+                codeStore.startWorkflowCountsObservation()
+            }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             header
@@ -476,6 +483,24 @@ struct ClaudeCodeModeView: View {
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
+        .sheet(isPresented: $showsWorkflows) {
+            CodeWorkflowsSheet(store: codeStore)
+                .presentationDetents([.large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.hidden)
+                .presentationBackground(ClaudePalette.canvas)
+        }
+        .alert("添加标签", isPresented: Binding(
+            get: { sessionToTag != nil }, set: { if !$0 { sessionToTag = nil } }
+        ), presenting: sessionToTag) { session in
+            TextField("标签名称", text: $tagDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let clean = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                performSessionAction { try await codeStore.setSessionTag(id: session.id, tag: clean, tagged: true) }
+            }
+        }
         .sheet(isPresented: $showsProjects) {
             CodeProjectsSheet(store: codeStore)
                 .presentationDetents([.large])
@@ -488,7 +513,11 @@ struct ClaudeCodeModeView: View {
             createdSessionID = nil
             onOpenSession(id)
         }) {
-            CodeNewSessionSheet(store: codeStore, initialEngine: nil) { createdSessionID = $0 }
+            CodeNewSessionSheet(
+                store: codeStore,
+                initialEngine: nil,
+                initialProjectID: projectFilter
+            ) { createdSessionID = $0 }
             .presentationDetents([.large])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
@@ -527,6 +556,12 @@ struct ClaudeCodeModeView: View {
                             .multilineTextAlignment(.center)
                             .lineSpacing(3.5)
                             .padding(.horizontal, 12)
+                    }
+
+                    if MacT3GatewayClient.isConfigured, case .online(let gateway) = codeStore.macGatewayState {
+                        macGatewayQuickActionCard(gateway)
+                            .frame(maxWidth: 320)
+                            .padding(.top, 20)
                     }
 
                     VStack(alignment: .leading, spacing: 14) {
@@ -588,6 +623,11 @@ struct ClaudeCodeModeView: View {
                 .padding(.horizontal, 24)
             }
         }
+        .task {
+            if MacT3GatewayClient.isConfigured {
+                await codeStore.probeMacGatewayStatus(force: true)
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(title: "Code", leading: .menu(onOpenSidebar)) {
                 ClaudeCircleIconButton(accessibilityLabel: "打开设置与连接") {
@@ -598,6 +638,155 @@ struct ClaudeCodeModeView: View {
                         .foregroundStyle(ClaudePalette.iconInk)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func deviceActionControl(for state: CodeConnectionState) -> some View {
+        switch state {
+        case .macConnectedT3Stopped(let canLaunch, _) where canLaunch:
+            Button {
+                ClaudeHaptics.impact()
+                Task { await codeStore.launchRemoteT3AndConnect() }
+            } label: {
+                Text("启动 T3")
+                    .font(BoardFont.sans(12.5, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.canvas)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5.5)
+                    .background(ClaudePalette.ink, in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+        case .launchingT3:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(BoardTheme.accent)
+                Text("启动中")
+                    .font(BoardFont.sans(12.5, weight: .medium))
+                    .foregroundStyle(BoardTheme.accent)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(BoardTheme.accent.opacity(0.10), in: Capsule())
+
+        case .authInvalid(let canAutoRepair, _):
+            Button {
+                ClaudeHaptics.impact()
+                if canAutoRepair {
+                    Task { await codeStore.repairT3FromGateway() }
+                } else {
+                    openConnectors()
+                }
+            } label: {
+                Text(codeStore.isRepairingT3 ? "配对中" : (canAutoRepair ? "重新配对" : "去配对"))
+                    .font(BoardFont.sans(12.5, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.canvas)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5.5)
+                    .background(ClaudePalette.ink, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(codeStore.isRepairingT3)
+
+        case .noNetwork:
+            EmptyView()
+
+        case .connected:
+            if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
+                statusPill("\(pending) 待审批", tint: ClaudePalette.claudeCoral)
+            } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
+                statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)
+            }
+
+        case .macOffline, .t3NotInstalled, .macConnectedT3Stopped, .connecting, .reconnecting, .unconfigured:
+            if codeStore.isConfigured {
+                Button {
+                    ClaudeHaptics.impact()
+                    Task { await codeStore.forceReconnectNow() }
+                } label: {
+                    Text("重试")
+                        .font(BoardFont.sans(12.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(ClaudePalette.surface, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(ClaudePalette.border.opacity(0.55), lineWidth: 0.5)
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func deviceInlineHint(for state: CodeConnectionState) -> String? {
+        if let err = codeStore.t3LaunchError, !err.isEmpty {
+            return err
+        }
+        if case .macConnectedT3Stopped(_, let quarantined) = state, quarantined {
+            return "检测到 T3 带有 macOS 首次打开隔离标记，若远程启动无响应请先在 Mac 上打开一次 T3。"
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func macGatewayQuickActionCard(_ gateway: MacT3GatewayStatus) -> some View {
+        let canLaunch = !gateway.running && gateway.canLaunch
+        if gateway.running || canLaunch {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(gateway.running ? ClaudePalette.statusGreen : BoardTheme.accent)
+                        .frame(width: 8, height: 8)
+                    Text(gateway.running ? "Mac 上的 T3 已就绪" : "Mac 已连接，T3 未启动")
+                        .font(BoardFont.sans(15, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.ink)
+                }
+                Text(gateway.running ? "已检测到本机 T3 运行中，可直接通过 tbcode 自动完成配对。" : "Mac 端 tbcode 在线，点击下方按钮可远程启动 T3 并自动配对。")
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineSpacing(2.5)
+                if let err = codeStore.t3LaunchError, !err.isEmpty {
+                    Text(err)
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.destructive)
+                }
+                Button {
+                    ClaudeHaptics.impact()
+                    Task {
+                        if gateway.running {
+                            await codeStore.repairT3FromGateway()
+                        } else {
+                            await codeStore.launchRemoteT3AndConnect()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if codeStore.isLaunchingT3 || codeStore.isRepairingT3 {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(ClaudePalette.canvas)
+                        }
+                        Text(codeStore.isLaunchingT3 ? "正在启动 T3…" : (gateway.running ? "一键自动配对" : "启动 T3 并配对"))
+                            .font(BoardFont.sans(14, weight: .semibold))
+                    }
+                    .foregroundStyle(ClaudePalette.canvas)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(ClaudePalette.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(codeStore.isLaunchingT3 || codeStore.isRepairingT3)
+            }
+            .padding(16)
+            .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(ClaudePalette.border, lineWidth: 0.6)
+            )
         }
     }
 
@@ -708,6 +897,16 @@ struct ClaudeCodeModeView: View {
         }
         Button {
             ClaudeHaptics.impact()
+            showsWorkflows = true
+        } label: {
+            let badge = codeStore.workflowCounts.badgeCount
+            Label(
+                badge > 0 ? "工作流（\(badge)）" : "工作流",
+                systemImage: "point.3.connected.trianglepath.dotted"
+            )
+        }
+        Button {
+            ClaudeHaptics.impact()
             showsProjects = true
         } label: {
             Label("管理项目", image: "ClaudeIconFolder")
@@ -747,52 +946,33 @@ struct ClaudeCodeModeView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 10)
 
+        let state = codeStore.connectionState
         let row = HStack(spacing: 12) {
             ZStack(alignment: .topTrailing) {
                 ClaudeGlyph.laptop.sized(ClaudeGlyph.Size.emphasis)
                     .foregroundStyle(ClaudePalette.mutedInk)
                     .frame(width: 24, height: 24)
-                CodeLinkDot(phase: codeStore.linkPhase)
+                CodeLinkDot(phase: codeStore.linkPhase, connectionState: state)
                     .offset(x: 2, y: 1)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(deviceDisplayName)
-                    .font(BoardFont.sans(17))
+                    .font(BoardFont.sans(16))
                     .foregroundStyle(ClaudePalette.ink)
                 CodeLinkStatusText(
                     phase: codeStore.linkPhase,
                     hostStatus: codeStore.hostStatus,
                     isConfigured: codeStore.isConfigured,
-                    hasCachedSessions: !codeStore.sessions.isEmpty
+                    hasCachedSessions: !codeStore.sessions.isEmpty,
+                    connectionState: state
                 )
             }
 
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
-                if !codeStore.linkPhase.isConnected && codeStore.isConfigured {
-                    Button {
-                        ClaudeHaptics.impact()
-                        Task { await codeStore.forceReconnectNow() }
-                    } label: {
-                        Text("重试")
-                            .font(BoardFont.sans(12.5, weight: .medium))
-                            .foregroundStyle(ClaudePalette.ink)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(ClaudePalette.surface, in: Capsule())
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(ClaudePalette.border.opacity(0.55), lineWidth: 0.5)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                } else if let pending = codeStore.hostStatus?.pendingApprovals, pending > 0 {
-                    statusPill("\(pending) 待审批", tint: ClaudePalette.claudeCoral)
-                } else if let running = codeStore.hostStatus?.runningSessions, running > 0 {
-                    statusPill("\(running) 运行中", tint: ClaudePalette.statusGreen)
-                }
+                deviceActionControl(for: state)
             }
         }
         .padding(.horizontal, 24)
@@ -809,6 +989,15 @@ struct ClaudeCodeModeView: View {
             .buttonStyle(.plain)
         } else {
             row
+        }
+
+        if let hint = deviceInlineHint(for: state) {
+            Text(hint)
+                .font(BoardFont.sans(12))
+                .foregroundStyle(codeStore.t3LaunchError != nil ? ClaudePalette.destructive : ClaudePalette.secondaryInk)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1373,6 +1562,12 @@ struct ClaudeCodeModeView: View {
             performSessionAction { try await codeStore.organizeSession(id: session.id, action: "mark_unread") }
         } label: {
             Label("标为未读", image: "ClaudeIconNotifications")
+        }
+        Button {
+            tagDraft = ""
+            sessionToTag = session
+        } label: {
+            Label("添加标签", systemImage: "tag")
         }
         Button {
             performSessionAction {

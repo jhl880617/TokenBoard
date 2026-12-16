@@ -53,7 +53,7 @@ struct ClaudeSettingsSheet: View {
                     case .privacy:
                         ClaudePrivacyPage(store: store)
                     case .features:
-                        ClaudeFeaturesPage(store: store)
+                        ClaudeFeaturesPage(store: store, codeStore: codeStore)
                     case .connectors:
                         ClaudeConnectorsPage(store: store, dashboardStore: dashboardStore, codeStore: codeStore,
                                              prioritizeRoutes: initialRoute == .connectors,
@@ -131,7 +131,7 @@ struct ClaudeSettingsSheet: View {
                 appearanceCard
                 fontSizeCard
                     .padding(.top, 12)
-                Text("仅作用于 Chat 与 Code 对话中的回复正文与用户消息气泡。")
+                Text("全局调整应用字号（默认正文 16pt，小号 15pt），标题与辅助文字同步按比例缩放。")
                     .font(BoardFont.sans(12))
                     .foregroundStyle(ClaudePalette.mutedInk)
                     .padding(.horizontal, 20)
@@ -170,7 +170,7 @@ struct ClaudeSettingsSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     let primaryName = store.personalProfile.fullName.isEmpty ? "个人" : store.personalProfile.fullName
                     Text(primaryName)
-                        .font(BoardFont.sans(17))
+                        .font(BoardFont.sans(16, weight: .medium))
                         .foregroundStyle(ClaudePalette.ink)
                     if !store.personalProfile.nickname.isEmpty && store.personalProfile.nickname != primaryName {
                         Text(store.personalProfile.nickname)
@@ -303,8 +303,8 @@ struct ClaudeSettingsSheet: View {
 
     private var fontSizeCard: some View {
         HStack(spacing: 12) {
-            Text("对话字体大小")
-                .font(BoardFont.sans(16.5))
+            Text("字体大小")
+                .font(BoardFont.sans(16))
                 .foregroundStyle(ClaudePalette.ink)
             Spacer(minLength: 8)
             ClaudeSegmentedPicker(
@@ -537,6 +537,7 @@ struct ClaudePrivacyPage: View {
 
 struct ClaudeFeaturesPage: View {
     @Bindable var store: ClaudeChatStore
+    var codeStore: CodeStore? = nil
     @Environment(\.dismiss) private var dismiss
     @AppStorage(ClaudeFeaturePreference.startPageKey) private var startPageRaw = ClaudeStartPage.chat.rawValue
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
@@ -566,7 +567,7 @@ struct ClaudeFeaturesPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 14) {
                     Text("起始页面")
-                        .font(BoardFont.sans(16.5))
+                        .font(BoardFont.sans(16))
                         .foregroundStyle(ClaudePalette.ink)
                     Spacer(minLength: 10)
                     Menu {
@@ -631,7 +632,7 @@ struct ClaudeFeaturesPage: View {
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("默认思考深度")
-                                .font(BoardFont.sans(16.5))
+                                .font(BoardFont.sans(16))
                                 .foregroundStyle(ClaudePalette.ink)
                             Text("新建对话时默认使用的模型思考档位。")
                                 .font(BoardFont.sans(13))
@@ -676,6 +677,18 @@ struct ClaudeFeaturesPage: View {
                         subtitle: "进入 Code 页或下拉刷新时自动检测远端设备在线状态。",
                         isOn: $codeAutoHealth
                     )
+                    if let codeStore {
+                        ClaudeDivider(leading: 58, trailing: 20)
+                        featureToggleRow(
+                            icon: ClaudeGlyph.sparkles.image,
+                            title: "建议下一条提示词",
+                            subtitle: "对于支持的提供方，每轮回复完成后在空输入框上方预测下一条消息，轻点填入或直接发送。每次预测都会在你的套餐上产生一次额外的缓存请求，已打开的会话可能需要重启才能应用更改。",
+                            isOn: Binding(
+                                get: { codeStore.promptSuggestionsEnabled },
+                                set: { enabled in Task { await codeStore.setPromptSuggestionsEnabled(enabled) } }
+                            )
+                        )
+                    }
                 }
                 .claudeCard()
 
@@ -690,7 +703,7 @@ struct ClaudeFeaturesPage: View {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(mode.rawValue)
-                                            .font(BoardFont.sans(16.5))
+                                            .font(BoardFont.sans(16))
                                             .foregroundStyle(ClaudePalette.ink)
                                         Text(mode.subtitle)
                                             .font(BoardFont.sans(13))
@@ -752,7 +765,7 @@ struct ClaudeFeaturesPage: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(title)
-                        .font(BoardFont.sans(16.5))
+                        .font(BoardFont.sans(16))
                         .foregroundStyle(ClaudePalette.ink)
                     if let badge {
                         Text(badge)
@@ -831,7 +844,7 @@ private struct ClaudeDockTabsPage: View {
                 .frame(width: 22, height: 22)
                 .foregroundStyle(isVisible ? ClaudePalette.mutedInk : ClaudePalette.placeholderInk.opacity(0.55))
             Text(tab.title)
-                .font(BoardFont.sans(16.5))
+                .font(BoardFont.sans(16))
                 .foregroundStyle(isVisible ? ClaudePalette.ink : ClaudePalette.secondaryInk)
             Spacer(minLength: 8)
             if tab.canHide {
@@ -1731,7 +1744,7 @@ private struct ClaudeSettingsRowContent<Trailing: View>: View {
                 .frame(width: 24)
                 .accessibilityHidden(true)
             Text(title)
-                .font(BoardFont.sans(17))
+                .font(BoardFont.sans(16))
                 .foregroundStyle(tint ?? ClaudePalette.ink)
             Spacer(minLength: 8)
             trailing

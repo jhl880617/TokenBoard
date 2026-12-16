@@ -62,8 +62,8 @@ struct CodeSessionTranscriptContent: View {
     @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var conversationBodySize: CGFloat {
-        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    private var conversationFontScale: String {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).rawValue
     }
 
     private var groups: [CodeTimelineGroup] { store.timelineGroups }
@@ -250,7 +250,8 @@ struct CodeSessionTranscriptContent: View {
                         group: group,
                         running: isRunning && lastGroupID == group.id,
                         fileRoot: fileRoot,
-                        bodySize: conversationBodySize,
+                        bodySize: ClaudeChatTypography.bodySize,
+                        fontScale: conversationFontScale,
                         copiedItemIDInGroup: copiedInGroup,
                         onOpenActivity: { activityID = group.id },
                         onCopy: { item in
@@ -324,7 +325,7 @@ struct CodeSessionTranscriptContent: View {
                             Spacer(minLength: 42)
                             ClaudeUserBubble(
                                 text: item.text,
-                                fontSize: conversationBodySize
+                                fontSize: ClaudeChatTypography.bodySize
                             )
                             .contentShape(.contextMenuPreview, ClaudeUserBubble.shape)
                             .contextMenu {
@@ -469,6 +470,7 @@ private struct CodeResponseGroupRow: View, Equatable {
     let running: Bool
     let fileRoot: String?
     let bodySize: CGFloat
+    let fontScale: String
     let copiedItemIDInGroup: String?
     let onOpenActivity: () -> Void
     let onCopy: (CodeTimelineItem) -> Void
@@ -480,6 +482,7 @@ private struct CodeResponseGroupRow: View, Equatable {
             && lhs.running == rhs.running
             && lhs.fileRoot == rhs.fileRoot
             && lhs.bodySize == rhs.bodySize
+            && lhs.fontScale == rhs.fontScale
             && lhs.copiedItemIDInGroup == rhs.copiedItemIDInGroup
     }
 
@@ -527,7 +530,7 @@ private struct CodeResponseGroupRow: View, Equatable {
             ForEach(group.items) { item in
                 if visibleIDs.contains(item.id) {
                     VStack(alignment: .leading, spacing: 6) {
-                        ClaudeMarkdownView(text: item.text, bodySize: bodySize, fileRoot: fileRoot).equatable()
+                        ClaudeMarkdownView(text: item.text, bodySize: bodySize, fileRoot: fileRoot, fontScale: fontScale).equatable()
                         if !running && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             assistantActionRow(item)
                         }
@@ -586,6 +589,8 @@ private struct CodeResponseGroupRow: View, Equatable {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("分享回复")
+
+            CodeReadAloudButton(itemID: item.id, text: item.text)
 
             Spacer(minLength: 4)
 
@@ -692,5 +697,29 @@ private struct CodeResponseGroupRow: View, Equatable {
     private func activityTitle(tools: [CodeToolCall], isThinking: Bool, running: Bool, elapsed: String?) -> String {
         if let elapsed { return "工作了 \(elapsed)\(tools.isEmpty ? "" : " · \(tools.count) 步")" }
         return tools.isEmpty ? "思考过程" : "\(tools.count) 个步骤"
+    }
+}
+
+/// 独立朗读按钮视图：只在本按钮内部观察全局朗读状态，不破坏 CodeResponseGroupRow 的 Equatable 快路径。
+private struct CodeReadAloudButton: View {
+    let itemID: String
+    let text: String
+
+    private var speaker: CodeSpeechSpeaker { CodeSpeechSpeaker.shared }
+
+    var body: some View {
+        let isSpeaking = speaker.speakingItemID == itemID
+        Button {
+            ClaudeHaptics.impact()
+            speaker.toggle(itemID: itemID, text: text)
+        } label: {
+            Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(isSpeaking ? BoardTheme.accent : ClaudePalette.secondaryInk)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isSpeaking ? "停止朗读" : "朗读回复")
     }
 }

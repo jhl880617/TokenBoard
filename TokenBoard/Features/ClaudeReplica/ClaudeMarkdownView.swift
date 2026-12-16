@@ -7,9 +7,11 @@ struct ClaudeMarkdownView: View, Equatable {
     var bodySize: CGFloat = ClaudeChatTypography.bodySize
     /// 会话项目根目录：相对路径（`TokenBoard/App/App.swift:12`）靠它解析成绝对路径。
     var fileRoot: String? = nil
+    /// 全局字号档位令牌：参与 Equatable 比较，切换字号时确保视图立即重绘。
+    var fontScale: String = ClaudeConversationFontSize.current.rawValue
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.text == rhs.text && lhs.bodySize == rhs.bodySize && lhs.fileRoot == rhs.fileRoot
+        lhs.text == rhs.text && lhs.bodySize == rhs.bodySize && lhs.fileRoot == rhs.fileRoot && lhs.fontScale == rhs.fontScale
     }
 
     /// 后台预热路径链接、Markdown 分块、行内富文本与代码高亮缓存，避免进页首帧卡在主线程。
@@ -157,8 +159,9 @@ private enum ClaudeInlineMarkdown {
     }
 
     nonisolated private static func attributed(_ s: String, baseSize: CGFloat, defaultWeight: UIFont.Weight) -> AttributedString? {
+        let fontScale = ClaudeConversationFontSize.current.rawValue
         let key: NSString? = s.utf16.count <= 4000
-            ? "\(Int((baseSize * 10).rounded()))|\(defaultWeight.rawValue)|\(s)" as NSString
+            ? "\(fontScale)|\(Int((baseSize * 10).rounded()))|\(defaultWeight.rawValue)|\(s)" as NSString
             : nil
         if let key, let cached = cache.object(forKey: key) {
             return cached.value

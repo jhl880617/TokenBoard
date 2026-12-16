@@ -34,6 +34,7 @@ struct TokenBoardApp: App {
     @AppStorage(BoardPreference.showUsedQuota, store: SharedStorage.preferences) private var showUsedQuota = false
     @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     @AppStorage(BoardPreference.currency, store: SharedStorage.preferences) private var currency = "USD"
+    @AppStorage(ClaudeConversationFontSize.preferenceKey) private var appFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var splashVisible = true
@@ -97,9 +98,13 @@ struct TokenBoardApp: App {
                 }
             }
                 .environment(\.claudeSplashVisible, splashVisible)
-                .font(BoardFont.sans(17))
+                .environment(\.appFontSize, ClaudeConversationFontSize.resolved(from: appFontSizeRaw))
+                .font(BoardFont.sans(16))
                 .preferredColorScheme(selectedAppearance)
                 .environment(\.locale, Locale(identifier: "zh_CN"))
+                .onChange(of: appFontSizeRaw) { _, _ in
+                    UINavigationBar.appearance().titleTextAttributes = [.font: BoardFont.uiFont(17, weight: .semibold, family: .sans)]
+                }
                 .onChange(of: showUsedQuota) { _, _ in try? SharedStorage.publishSettings(); WidgetCenter.shared.reloadAllTimelines() }
                 .onChange(of: hideAmounts) { _, _ in try? SharedStorage.publishSettings(); WidgetCenter.shared.reloadAllTimelines() }
                 .onChange(of: appearance) { _, _ in try? SharedStorage.publishSettings(); WidgetCenter.shared.reloadAllTimelines() }

@@ -24,6 +24,8 @@ struct ClaudeComposerView: View {
     var onQueueSend: (() -> Void)? = nil
     /// 未连接、断网或附件尚未上传完成时，把发送按钮图标切换为等待发送（archive-arrow-up）。
     var prefersPendingQueueIcon = false
+    /// 发送按钮左侧的可选辅助按钮（如语音输入麦克风）。
+    var voiceAccessory: AnyView? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -87,6 +89,9 @@ struct ClaudeComposerView: View {
                         .accessibilityHidden(!isExpanded)
                     Spacer(minLength: 0)
                     ClaudeContextUsageLabel(tokens: contextTokens, window: contextWindow)
+                    if let voiceAccessory {
+                        voiceAccessory
+                    }
                     sendOrStopButton
                 }
                 .padding(controlInset)

@@ -184,7 +184,7 @@ struct ClaudeSidebarView: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 22)
             Text(title)
-                .font(BoardFont.sans(17))
+                .font(BoardFont.sans(16))
                 .foregroundStyle(ClaudePalette.ink)
             Spacer()
         }
@@ -320,7 +320,7 @@ struct ClaudeSidebarView: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 22)
             Text(BoardFont.isolatingFallbacks(title))
-                .font(BoardFont.sans(17))
+                .font(BoardFont.sans(16))
                 .foregroundStyle(ClaudePalette.ink)
                 .lineLimit(1)
             Spacer(minLength: 4)

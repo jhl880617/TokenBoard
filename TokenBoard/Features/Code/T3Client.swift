@@ -189,6 +189,10 @@ actor T3Client {
     private var socket: (any T3WebSocket)?
     private var frameBuffer = Data()
     private static let frameByteLimit = 32 * 1024 * 1024
+    /// 对齐 T3 客户端 RpcSessionFactory 心跳参数（pingInterval=5s, pingTimeout=15s, minGrace=5s）。
+    private static let pingIntervalSeconds: TimeInterval = 5.0
+    private static let pingTimeoutSeconds: TimeInterval = 15.0
+    private static let pingMinGraceSeconds: TimeInterval = 5.0
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var nextRequestId = 1
@@ -377,7 +381,7 @@ actor T3Client {
             let id = UUID()
             probeID = id
             probeStarted = .now
-            let deadline = max(timeoutSeconds, min(3, estimatedRTT * 3))
+            let deadline = max(timeoutSeconds, min(6.0, estimatedRTT * 4))
             probeTimer = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(deadline)) }
                 catch { return }
@@ -401,7 +405,7 @@ actor T3Client {
         if alive, let probeStarted {
             let elapsed = probeStarted.duration(to: .now).components
             let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-            estimatedRTT = 0.7 * estimatedRTT + 0.3 * min(seconds, 3)
+            estimatedRTT = 0.7 * estimatedRTT + 0.3 * min(seconds, 6.0)
         }
         probeStarted = nil
         probeID = nil
@@ -563,22 +567,50 @@ actor T3Client {
         }
     }
 
-    /// 有业务帧时无需发心跳。两次独立超时才断开，计时覆盖发送本身卡住的情况。
+    /// 与 T3 客户端（RpcSessionFactory：`pingInterval=5s, pingTimeout=15s`）完全对齐：
+    /// 静默 5s 发一次 Ping，期间每 5s 补发；任意入站帧（含 0x1e 分片与服务端 20s 主动 Pong）都会重置窗口，
+    /// 只有连续 15s（且距首次 Ping 至少 5s）无任何入站帧才判定断线。
     private func pingLoop() async {
+        let interval = Duration.seconds(Self.pingIntervalSeconds)
+        let timeout = Duration.seconds(Self.pingTimeoutSeconds)
+        let minGrace = Duration.seconds(Self.pingMinGraceSeconds)
+        var firstPingAt: ContinuousClock.Instant?
+        var lastPingAt: ContinuousClock.Instant?
+
         while !Task.isCancelled, let current = socket {
-            let idle = min(8.0, max(4.0, estimatedRTT * 8))
-            do { try await Task.sleep(until: lastActivity + .seconds(idle), clock: .continuous) }
-            catch { return }
-            guard socket === current, !Task.isCancelled else { return }
-            if lastActivity.duration(to: .now) < .seconds(idle) { continue }
-            let timeout = frameBuffer.isEmpty ? min(4.0, max(1.0, estimatedRTT * 4)) : 15.0
-            if await probeConnection(timeoutSeconds: timeout) { continue }
-            guard !Task.isCancelled, socket === current else { return }
-            if await probeConnection(timeoutSeconds: timeout * 1.5) { continue }
-            guard !Task.isCancelled, socket === current else { return }
-            disconnect()
-            reportDrop()
-            return
+            let now = ContinuousClock.now
+            if let first = firstPingAt, lastActivity > first {
+                firstPingAt = nil
+                lastPingAt = nil
+            }
+            if let first = firstPingAt {
+                let deadline = max(lastActivity + timeout, first + minGrace)
+                if now >= deadline {
+                    guard !Task.isCancelled, socket === current else { return }
+                    disconnect()
+                    reportDrop()
+                    return
+                }
+                let nextPing = (lastPingAt ?? first) + interval
+                if now >= nextPing {
+                    lastPingAt = now
+                    sendRaw(#"{"_tag":"Ping"}"#)
+                    continue
+                }
+                let wakeAt = min(deadline, nextPing)
+                do { try await Task.sleep(until: wakeAt, clock: .continuous) }
+                catch { return }
+            } else {
+                let nextPing = lastActivity + interval
+                if now < nextPing {
+                    do { try await Task.sleep(until: nextPing, clock: .continuous) }
+                    catch { return }
+                } else {
+                    firstPingAt = now
+                    lastPingAt = now
+                    sendRaw(#"{"_tag":"Ping"}"#)
+                }
+            }
         }
     }
 

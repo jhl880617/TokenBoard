@@ -14,8 +14,8 @@ struct CodeSessionView: View {
     @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @FocusState private var isComposerFocused: Bool
 
-    private var conversationBodySize: CGFloat {
-        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).bodySize
+    private var conversationFontScale: String {
+        ClaudeConversationFontSize.resolved(from: conversationFontSizeRaw).rawValue
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsDiff = false
@@ -23,6 +23,9 @@ struct CodeSessionView: View {
     @State private var createdSessionID: String?
     @State private var showsRenameAlert = false
     @State private var renameDraft = ""
+    @State private var showsRollbackConfirm = false
+    @State private var showsTagAlert = false
+    @State private var tagDraft = ""
     @State private var activityID: String?
     @State private var showsModelPicker = false
     @State private var modelPickerRequiresImages = false
@@ -613,10 +616,10 @@ struct CodeSessionView: View {
                                     Text("任务清单")
                                         .font(BoardFont.sans(12, weight: .semibold))
                                         .foregroundStyle(ClaudePalette.secondaryInk)
-                                    ClaudeMarkdownView(text: item.thinking, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
+                                    ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
                                 }
                             } else {
-                                ClaudeMarkdownView(text: item.thinking, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
+                                ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
                             }
                         }
                         if item.role == "assistant",
@@ -626,10 +629,10 @@ struct CodeSessionView: View {
                                 Text("过程播报")
                                     .font(BoardFont.sans(12, weight: .semibold))
                                     .foregroundStyle(ClaudePalette.secondaryInk)
-                                ClaudeMarkdownView(text: item.text, bodySize: conversationBodySize, fileRoot: session?.cwd).equatable()
+                                ClaudeMarkdownView(text: item.text, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
                             }
                         }
-                        if let tool = item.toolCall { CodeToolCardView(tool: tool) }
+                        if let tool = item.toolCall { CodeToolCardView(tool: tool, sessionID: sessionID, itemID: item.id) }
                     }
                 } else {
                     Text("正在处理…")
@@ -711,12 +714,29 @@ struct CodeSessionView: View {
                 updateSessionConfig(title: clean)
             }
         }
+        .alert("撤销上一轮改动？", isPresented: $showsRollbackConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("撤销改动", role: .destructive) {
+                Task { await store.rollbackActiveSessionLatestTurn(restoreFiles: true) }
+            }
+        } message: {
+            Text("将回退到上一轮之前的检查点，并恢复工作区文件改动。")
+        }
+        .alert("添加会话标签", isPresented: $showsTagAlert) {
+            TextField("标签名称", text: $tagDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let clean = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                Task { try? await store.setSessionTag(id: sessionID, tag: clean, tagged: true) }
+            }
+        }
         .sheet(item: $sharingText) { target in
             ClaudeMessageShare(text: target.text)
         }
         .sheet(item: $selectingText) { target in
             NavigationStack {
-                ClaudeSelectableMessage(text: target.text, fontSize: conversationBodySize)
+                ClaudeSelectableMessage(text: target.text, fontSize: ClaudeChatTypography.bodySize)
                     .background(ClaudePalette.canvas)
                     .navigationTitle("选择文本")
                     .navigationBarTitleDisplayMode(.inline)
@@ -925,6 +945,30 @@ struct CodeSessionView: View {
                     session?.settled == true ? "取消已处理" : "标记已处理",
                     image: "ClaudeIconCheck"
                 )
+            }
+
+            Button {
+                ClaudeHaptics.impact()
+                Task { try? await store.organizeSession(id: sessionID, action: "mark_unread") }
+            } label: {
+                Label("标为未读", image: "ClaudeIconNotifications")
+            }
+
+            Button {
+                ClaudeHaptics.impact()
+                tagDraft = ""
+                showsTagAlert = true
+            } label: {
+                Label("添加标签", systemImage: "tag")
+            }
+
+            if store.canRollbackActiveSession, session?.running != true {
+                Button(role: .destructive) {
+                    ClaudeHaptics.impact()
+                    showsRollbackConfirm = true
+                } label: {
+                    Label("撤销上一轮改动", systemImage: "arrow.uturn.backward")
+                }
             }
         }
 
