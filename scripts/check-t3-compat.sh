@@ -12,6 +12,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     TokenBoard/Core/DashboardSnapshot.swift "$code"/{CodeModels,T3Mapping,T3ScheduledTaskEdit}.swift \
     Tests/T3ModelPreferencesChecks.swift -o "$out/model-preferences"
   "$out/model-preferences"
+  bash scripts/check-t3-disk-cache.sh
 fi
 "$out/transport"
 TZ=Asia/Shanghai PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Tests -p 'test_*.py'

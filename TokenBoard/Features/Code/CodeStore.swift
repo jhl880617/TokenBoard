@@ -1250,48 +1250,47 @@ final class CodeStore {
         preloadTask = nil
     }
 
+    private func canApplyPreload(from source: CodeDiskCache, configuration version: Int) -> Bool {
+        !Task.isCancelled && source === diskCache && configurationVersion == version
+            && isForeground && activeSession == nil && isConfigured
+    }
+
     private func schedulePreload() {
         guard isForeground, activeSession == nil else { return }
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
         cancelPreload()
+        let source = diskCache
+        let version = configurationVersion
         preloadTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled, let candidates = self?.prioritizedPreloadCandidates() else { return }
             for (index, session) in candidates.enumerated() {
-                guard let self,
-                      !Task.isCancelled,
-                      self.isForeground,
-                      self.activeSession == nil,
-                      self.isConfigured else { return }
-
+                guard let self, self.canApplyPreload(from: source, configuration: version) else { return }
                 let prewarmTail = index < 6 ? 6 : 0
-                let freshOnDisk = await diskCache.isSessionFresh(
-                    id: session.id,
-                    updatedAt: session.updatedAt
-                )
+                let freshOnDisk = await source.isSessionFresh(id: session.id, updatedAt: session.updatedAt)
+                guard self.canApplyPreload(from: source, configuration: version) else { return }
                 if freshOnDisk {
-                    if (self.cachedTimelines[session.id] == nil || self.cachedTimelineGroups[session.id] == nil),
-                       let disk = await diskCache.loadSession(id: session.id),
-                       !Task.isCancelled,
-                       self.activeSession == nil,
-                       !disk.timeline.isEmpty {
+                    if self.cachedTimelines[session.id] != nil && self.cachedTimelineGroups[session.id] != nil { continue }
+                    let disk = await source.loadSession(id: session.id)
+                    guard self.canApplyPreload(from: source, configuration: version) else { return }
+                    if let disk, !disk.timeline.isEmpty, disk.updatedAt >= session.updatedAt {
                         let capped = disk.timeline.count > 500 ? Array(disk.timeline.suffix(500)) : disk.timeline
                         let fileRoot = session.cwd
                         let groups = await Task.detached(priority: .utility) {
                             Self.buildAndPrewarmGroups(items: capped, fileRoot: fileRoot, prewarmTailGroups: prewarmTail)
                         }.value
-                        guard !Task.isCancelled, self.activeSession == nil else { return }
+                        guard self.canApplyPreload(from: source, configuration: version) else { return }
                         self.storeInRAMCache(id: session.id, items: capped, groups: groups, hasMore: disk.hasMoreHistory)
+                        continue
                     }
-                    continue
+                    // A manifest hit is not a decoded hit. Recover via the
+                    // same lightweight remote preview if the file cannot load.
                 }
 
                 guard let items = try? await T3CodeBackend.shared.fetchPreviewTimeline(id: session.id),
-                      !Task.isCancelled,
-                      self.isForeground,
-                      self.activeSession == nil else {
+                      self.canApplyPreload(from: source, configuration: version) else {
                     continue
                 }
                 if !items.isEmpty {
@@ -1300,7 +1299,7 @@ final class CodeStore {
                     let groups = await Task.detached(priority: .utility) {
                         Self.buildAndPrewarmGroups(items: capped, fileRoot: fileRoot, prewarmTailGroups: prewarmTail)
                     }.value
-                    guard !Task.isCancelled, self.activeSession == nil else { return }
+                    guard self.canApplyPreload(from: source, configuration: version) else { return }
                     self.storeInRAMCache(id: session.id, items: capped, groups: groups, hasMore: false)
                     self.persistSessionRecord(id: session.id, session: session, timeline: items, hasMore: false)
                 }
