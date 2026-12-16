@@ -660,6 +660,17 @@ struct T3TransportChecks {
         }
         precondition(payload(.settle)?.t3String("type") == "thread.settle")
         precondition(payload(.settle, ["activeRunId": .string("busy")]) == nil)
+        let nestedRunning: [String: CodeJSONValue] = ["runtime": .object(["status": .string("running")])]
+        precondition(payload(.settle, nestedRunning) == nil)
+        let running: CodeJSONValue = .object(row.merging(nestedRunning) { _, actual in actual })
+        precondition(T3ShellRuntime.effectiveStatus(row: running) == "running")
+        precondition(T3ShellRuntime.isRunning(row: running))
+        var blocked = running.objectValue ?? [:]
+        blocked["blockedOnThreadWait"] = .bool(true)
+        precondition(!T3ShellRuntime.isRunning(row: .object(blocked)))
+        blocked["blockedOnThreadWait"] = .bool(false)
+        blocked["pendingRuntimeRequest"] = .object(["kind": .string("user_input")])
+        precondition(!T3ShellRuntime.isRunning(row: .object(blocked)))
         precondition(payload(.settle, ["pendingBackgroundTasks": .array([.object(["id": .string("busy")])])]) == nil)
         precondition(payload(.snooze(now.addingTimeInterval(3600)), ["group": .object(["id": .string("other")])]) == nil)
         precondition(payload(.snooze(now)) == nil)
