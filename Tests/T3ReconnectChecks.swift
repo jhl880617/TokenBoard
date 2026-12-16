@@ -202,6 +202,40 @@ struct T3ReconnectChecks {
             print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
             return
         }
+        if mode == "approvalRows" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                if event.timelineSnapshot != nil { break }
+            }
+            for expected in [["拒绝"], ["本会话允许"], []] {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                var options: [String]?
+                while let event = try await iterator.next() {
+                    guard event.type == "approval_request",
+                          let request = event.data?.field("request")?.decode(as: CodeApprovalRequest.self)
+                    else { continue }
+                    precondition(request.id == "pending" && request.sessionId == "focused")
+                    options = request.options
+                    break
+                }
+                precondition(options == expected)
+            }
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            var resolved = false
+            while let event = try await iterator.next() {
+                if event.type == "approval_resolved" && event.data?.t3String("requestId") == "pending" {
+                    resolved = true
+                    break
+                }
+            }
+            precondition(resolved)
+            print("runtime item index: late item, same-item replacement, request reassignment and resolution passed")
+            return
+        }
         if mode == "queue" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()

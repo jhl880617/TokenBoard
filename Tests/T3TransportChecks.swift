@@ -113,6 +113,7 @@ struct T3TransportChecks {
         bulkTriagePolicy()
         fileScopeBoundaries()
         try modelWirePolicy()
+        runtimeItemIndexPolicy()
         try approvalReplyPolicy()
         try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
@@ -141,6 +142,54 @@ struct T3TransportChecks {
         precondition(policy.decide(now: at(34), lastActivity: birth) == .sleep(until: at(35)))
         precondition(policy.decide(now: at(35), lastActivity: birth) == .close,
                      "slow scheduling must still give the first ping its minimum grace")
+    }
+
+    private static func runtimeItemIndexPolicy() {
+        func item(_ id: String, _ request: String?, _ title: String = "") -> CodeJSONValue {
+            .object(["id": .string(id), "requestId": request.map(CodeJSONValue.string) ?? .null,
+                     "title": .string(title)])
+        }
+        func reference(_ request: String, _ items: [String: CodeJSONValue]) -> CodeJSONValue? {
+            items.values.reduce(nil) { previous, candidate in
+                candidate.t3String("requestId") == request ? candidate : previous
+            }
+        }
+        var index = T3RuntimeItemIndex()
+        var items: [String: CodeJSONValue] = [:]
+        func update(_ id: String, _ current: CodeJSONValue?) {
+            let previous = items[id]
+            items[id] = current
+            index.replace(id: id, previous: previous, current: current)
+        }
+        update("noise", item("noise", nil))
+        update("one", item("one", "r1", "Old"))
+        precondition(index.item(for: "r1", in: items) == items["one"])
+        update("one", item("one", "r1", "Fresh"))
+        precondition(index.item(for: "r1", in: items)?.t3String("title") == "Fresh")
+        update("one", item("one", "r2"))
+        precondition(index.item(for: "r1", in: items) == nil)
+        update("two", item("two", "r2"))
+        precondition(index.item(for: "r2", in: items) == reference("r2", items),
+                     "duplicates use the same canonical selection as an uncached read")
+        update("two", item("two", nil))
+        precondition(index.item(for: "r2", in: items) == items["one"])
+        update("one", nil)
+        precondition(index.item(for: "r2", in: items) == nil)
+
+        // History can add a relation without touching a more recent item.
+        update("older", item("older", "history-request"))
+        precondition(index.item(for: "history-request", in: items) == items["older"])
+        for n in 0..<4_100 { update("item-\(n)", item("item-\(n)", "request-\(n)")) }
+        precondition(index.item(for: "request-4099", in: items) == items["item-4099"])
+        precondition(index.item(for: "history-request", in: items) == items["older"])
+        update("older", nil)
+        precondition(index.item(for: "history-request", in: items) == nil)
+
+        index.reset()
+        items.removeAll()
+        update("later", item("later", "r2"))
+        precondition(index.item(for: "request-4099", in: items) == nil)
+        precondition(index.item(for: "r2", in: items) == items["later"])
     }
 
     private static func warmShellReplay() throws {

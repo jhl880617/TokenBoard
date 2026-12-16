@@ -89,3 +89,48 @@ struct T3RuntimeReplyBook: Sendable {
         return .object(payload)
     }
 }
+
+/// The server links approval/question turn items to runtime requests by requestId.
+/// On duplicate relations or an oversized index, consult the live canonical
+/// items using the same iteration rule as the original full projection.
+struct T3RuntimeItemIndex {
+    private static let limit = 4_096
+    private var itemsByRequest: [String: Set<String>]? = [:]
+    private var indexedLinks = 0
+
+    mutating func reset() { self = Self() }
+
+    mutating func replace(id: String, previous: CodeJSONValue?, current: CodeJSONValue?) {
+        guard itemsByRequest != nil else { return }
+        let old = previous?.t3String("requestId")
+        let new = current?.t3String("requestId")
+        guard old != new else { return }
+
+        if let old, itemsByRequest?[old]?.remove(id) != nil {
+            indexedLinks -= 1
+            if itemsByRequest?[old]?.isEmpty == true { itemsByRequest?[old] = nil }
+        }
+        if let new {
+            if indexedLinks == Self.limit {
+                itemsByRequest = nil
+                indexedLinks = 0
+                return
+            }
+            if itemsByRequest?[new, default: []].insert(id).inserted == true { indexedLinks += 1 }
+        }
+    }
+
+    func item(for requestID: String, in items: [String: CodeJSONValue]) -> CodeJSONValue? {
+        if let index = itemsByRequest {
+            guard let linked = index[requestID] else { return nil }
+            if linked.count == 1, let id = linked.first, let row = items[id], row.t3String("requestId") == requestID {
+                return row
+            }
+        }
+        // Older projections can carry competing items for the same request.
+        // Preserve the pre-index selection rather than choosing from set order.
+        var result: CodeJSONValue?
+        for item in items.values where item.t3String("requestId") == requestID { result = item }
+        return result
+    }
+}
