@@ -74,8 +74,8 @@ final class CodeStore {
     var subagentsByParent: [String: [CodeSessionSummary]] = [:]
     /// T3 全局设置：限额重置后自动继续。
     var autoResumeLimitedThreads: Bool = false
-    /// T3 全局设置：建议下一条提示词。
-    var promptSuggestionsEnabled: Bool = false
+    /// T3 全局设置：建议下一条提示词（对齐 T3 默认值 true）。
+    var promptSuggestionsEnabled: Bool = true
     /// 当前会话的建议下一条提示词。
     var activePromptSuggestion: CodePromptSuggestion?
     var dismissedPromptSuggestionRunID: String?
@@ -811,6 +811,11 @@ final class CodeStore {
         }
         if promptSuggestionsEnabled != snapshot.promptSuggestionsEnabled {
             promptSuggestionsEnabled = snapshot.promptSuggestionsEnabled
+            if !promptSuggestionsEnabled {
+                stopPromptSuggestionObservation()
+            } else if let sid = activeSession?.id, promptSuggestionTask == nil {
+                startPromptSuggestionObservation(for: sid)
+            }
         }
         if let nextProjects = presentation.list.projects, nextProjects != projects {
             projects = nextProjects
@@ -2715,7 +2720,8 @@ final class CodeStore {
         promptSuggestionTask = nil
         activePromptSuggestion = nil
         dismissedPromptSuggestionRunID = nil
-        guard activeSession?.readOnly != true else { return }
+        // 对齐 T3 ChatView：仅在 promptSuggestionsEnabled 开启且非只读时才建立订阅。
+        guard promptSuggestionsEnabled, activeSession?.readOnly != true else { return }
         #if DEBUG
         if isDebugDemoMode { return }
         #endif

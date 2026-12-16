@@ -1352,18 +1352,43 @@ actor T3CodeBackend {
             return
         }
         guard let payload = value.field("payload") else { return }
-        if value.t3String("type") == "usageLimitSourcesUpdated",
+        let eventType = value.t3String("type")
+        if eventType == "usageLimitSourcesUpdated",
            let sources = payload.field("sources")?.arrayValue, var fields = config?.objectValue {
             fields["usageLimitSources"] = .array(sources)
             config = .object(fields)
             notifyUsageAccountsObservers()
             return
         }
+        if eventType == "settingsPatched", var fields = config?.objectValue {
+            // 对齐 T3 PVe / EPe：{ set: {...}, reset?: [...] }
+            var currentSettings = config.flatMap(T3Mapping.settings)?.objectValue ?? [:]
+            if let setMap = payload.field("set")?.objectValue {
+                for (key, val) in setMap { currentSettings[key] = val }
+            }
+            for key in payload.t3Array("reset").compactMap(\.stringValue) {
+                currentSettings.removeValue(forKey: key)
+            }
+            fields["settings"] = .object(currentSettings)
+            config = .object(fields)
+            notifyShellObservers()
+            notifyUsageAccountsObservers()
+            return
+        }
+        if eventType == "discoveryUpdated", var fields = config?.objectValue {
+            // 对齐 T3 VVe / BVe：局域网或 Tailscale 端点变更时实时持久化线路
+            if let endpoints = payload.field("directEndpoints")?.arrayValue {
+                fields["directEndpoints"] = .array(endpoints)
+                config = .object(fields)
+                persistRoutes()
+            }
+            return
+        }
         // 时间戳补丁只有本轮检查过的实例，不能作为完整列表。
-        if value.t3String("type") == "checkStampsUpdated" { return }
+        if eventType == "checkStampsUpdated" { return }
         guard config != nil, payload.field("settings") != nil || payload.field("sparseSettings") != nil
                 || payload.field("providers") != nil else { return }
-        config = T3Mapping.configuration(payload, previous: config, delta: value.t3String("type") == "providerStatusDeltas")
+        config = T3Mapping.configuration(payload, previous: config, delta: eventType == "providerStatusDeltas")
         notifyShellObservers()
         notifyUsageAccountsObservers()
     }
@@ -1706,14 +1731,32 @@ actor T3CodeBackend {
                 }
             case "provider-turn.updated":
                 if let payload, let id = payload.t3String("id"),
-                   let index = state.projection?.t3Array("providerTurns").firstIndex(where: { $0.t3String("id") == id }),
                    var projection = state.projection?.objectValue {
                     var turns = projection["providerTurns"]?.arrayValue ?? []
-                    if index < turns.count {
+                    if let index = turns.firstIndex(where: { $0.t3String("id") == id }) {
                         turns[index] = payload
-                        projection["providerTurns"] = .array(turns)
-                        state.projection = .object(projection)
+                    } else {
+                        turns.append(payload)
                     }
+                    projection["providerTurns"] = .array(turns)
+                    state.projection = .object(projection)
+                }
+                let next = statusSnapshot(threadId: threadId, state: state)
+                if next != state.status {
+                    state.status = next
+                    pending.append(("status_changed", statusPayload(next)))
+                }
+            case "provider-thread.updated":
+                if let payload, let id = payload.t3String("id"),
+                   var projection = state.projection?.objectValue {
+                    var threads = projection["providerThreads"]?.arrayValue ?? []
+                    if let index = threads.firstIndex(where: { $0.t3String("id") == id }) {
+                        threads[index] = payload
+                    } else {
+                        threads.append(payload)
+                    }
+                    projection["providerThreads"] = .array(threads)
+                    state.projection = .object(projection)
                 }
                 let next = statusSnapshot(threadId: threadId, state: state)
                 if next != state.status {
@@ -1746,8 +1789,15 @@ actor T3CodeBackend {
                     projection["checkpoints"] = .array(checkpoints)
                     state.projection = .object(projection)
                 }
-            case "thread.updated", "thread.metadata-updated", "thread.model-selection-updated",
-                 "thread.provider-switched", "thread.runtime-mode-updated", "thread.interaction-mode-updated":
+            case "thread.created", "thread.updated", "thread.metadata-updated", "thread.model-selection-updated",
+                 "thread.provider-switched", "thread.runtime-mode-updated", "thread.interaction-mode-updated",
+                 "thread.tags-updated", "thread.tool-overrides-updated",
+                 "thread.archived", "thread.unarchived", "thread.deleted",
+                 "thread.settled", "thread.unsettled", "thread.snoozed", "thread.unsnoozed",
+                 "thread.pinned", "thread.unpinned", "thread.auto-settle-set",
+                 "thread.pin-reordered", "thread.active-reordered",
+                 "thread.visited", "thread.marked-unread",
+                 "thread.pull-request-synced", "thread.issue-synced", "thread.guest-share-updated":
                 if let payload, var projection = state.projection?.objectValue {
                     projection["thread"] = payload
                     state.projection = .object(projection)
@@ -2649,7 +2699,8 @@ actor T3CodeBackend {
     // MARK: - 建议下一条提示词（Prompt Suggestions）
 
     func currentPromptSuggestionsEnabled() -> Bool {
-        config.flatMap(T3Mapping.settings)?.t3Bool("promptSuggestionsEnabled") ?? false
+        // 对齐 T3 settings schema：promptSuggestionsEnabled 默认值为 true。
+        config.flatMap(T3Mapping.settings)?.t3Bool("promptSuggestionsEnabled") ?? true
     }
 
     func setPromptSuggestionsEnabled(_ enabled: Bool) async throws -> Bool {
@@ -2731,13 +2782,20 @@ actor T3CodeBackend {
     // MARK: - 回滚检查点、标签与分组
 
     func latestCheckpointInfo(sessionId: String) -> (checkpointId: String, scopeId: String)? {
+        // 对齐 T3 checkpoint schema（xE）：必须取 status == "ready" 且具备真实 scopeId 的最新检查点。
         let checkpoints = threadStreams[sessionId]?.projection?.t3Array("checkpoints") ?? []
-        guard let latest = checkpoints.last,
-              let checkpointId = latest.t3String("id") ?? latest.t3String("checkpointId") else {
-            return nil
+        for checkpoint in checkpoints.reversed() {
+            let status = checkpoint.t3String("status")
+            guard status == nil || status == "ready" else { continue }
+            guard let checkpointId = checkpoint.t3String("id") ?? checkpoint.t3String("checkpointId"),
+                  !checkpointId.isEmpty,
+                  let scopeId = checkpoint.t3String("scopeId"),
+                  !scopeId.isEmpty else {
+                continue
+            }
+            return (checkpointId, scopeId)
         }
-        let scopeId = latest.t3String("scopeId") ?? latest.t3String("turnId") ?? sessionId
-        return (checkpointId, scopeId)
+        return nil
     }
 
     func rollbackLatestCheckpoint(sessionId: String, restoreFiles: Bool = true) async throws {
@@ -2760,7 +2818,9 @@ actor T3CodeBackend {
 
     func setThreadTag(sessionId: String, tag: String, tagged: Bool) async throws {
         try await ensureConnected()
-        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 对齐 T3 AHe schema：<= 64 字符且不含控制字符（\p{Cc}）。
+        let stripped = String(tag.unicodeScalars.filter { $0.properties.generalCategory != .control })
+        let clean = String(stripped.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
         guard !clean.isEmpty else { return }
         _ = try await call(
             "orchestration.dispatchCommand",
@@ -2782,11 +2842,31 @@ actor T3CodeBackend {
             "threadId": .string(sessionId),
         ]
         if let group {
+            // 对齐 T3 YT schema：id 仅允许 [a-zA-Z0-9_-] 且 <= 64 字符；name 不含控制字符且 <= 80 字符。
+            let sanitizedId = String(
+                group.id.unicodeScalars
+                    .filter { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-") }
+                    .prefix(64)
+            )
+            let cleanName = String(
+                group.name.unicodeScalars
+                    .filter { $0.properties.generalCategory != .control }
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let boundedName = String(cleanName.prefix(80))
+            guard !sanitizedId.isEmpty, !boundedName.isEmpty else {
+                throw T3CodeError.invalidResponse
+            }
             var groupObj: [String: CodeJSONValue] = [
-                "id": .string(group.id),
-                "name": .string(group.name),
+                "id": .string(sanitizedId),
+                "name": .string(boundedName),
             ]
-            if let icon = group.icon { groupObj["icon"] = .string(icon) }
+            // 对齐 T3 thread.group icon schema（vS）：必须是带 kind 的对象，不能传裸字符串。
+            if let icon = group.icon?.trimmingCharacters(in: .whitespacesAndNewlines), !icon.isEmpty {
+                groupObj["icon"] = .object([
+                    "kind": .string("emoji"),
+                    "emoji": .string(icon),
+                ])
+            }
             payload["group"] = .object(groupObj)
         } else {
             payload["group"] = .null
@@ -2834,12 +2914,15 @@ actor T3CodeBackend {
             id: runId, workflowName: "", title: runId, status: "unknown",
             summary: nil, currentStep: nil, updatedAt: nil, createdAt: nil
         )
+        // 对齐 T3 WorkflowStep schema（Frt）：name / kind / status / detail / said。
         let steps = value.t3Array("steps").enumerated().map { idx, step in
-            CodeWorkflowStep(
-                id: step.t3String("id") ?? "step-\(idx)",
-                name: step.t3String("name") ?? step.t3String("title") ?? "步骤 \(idx + 1)",
+            let name = step.t3String("name") ?? step.t3String("title") ?? "步骤 \(idx + 1)"
+            let detailText = step.t3String("detail") ?? step.t3String("said") ?? step.t3String("summary") ?? step.t3String("output")
+            return CodeWorkflowStep(
+                id: "\(name)-\(idx)",
+                name: name,
                 status: step.t3String("status") ?? "unknown",
-                summary: step.t3String("summary") ?? step.t3String("output")
+                summary: detailText
             )
         }
         let questions = value.t3Array("questions").compactMap(Self.parseWorkflowQuestion)
@@ -2870,38 +2953,50 @@ actor T3CodeBackend {
     }
 
     nonisolated static func parseWorkflowRun(_ value: CodeJSONValue) -> CodeWorkflowRun? {
-        guard let id = value.t3String("id") ?? value.t3String("runId") else { return nil }
-        let workflowName = value.t3String("workflowName") ?? value.t3String("workflowId") ?? value.t3String("workflow") ?? ""
-        let title = value.t3String("title") ?? value.t3String("name") ?? workflowName
+        // 对齐 T3 WorkflowRun schema（BO）：runId / workflow / title / status / detail / progress.step.name / startedAt / updatedAt。
+        guard let id = value.t3String("runId") ?? value.t3String("id") else { return nil }
+        let workflowName = value.t3String("workflow") ?? value.t3String("workflowName") ?? ""
+        let title = value.t3String("title") ?? workflowName
         let status = value.t3String("status") ?? "unknown"
+        let progressStep = value.field("progress")?.field("step")?.t3String("name")
         return CodeWorkflowRun(
             id: id,
             workflowName: workflowName,
             title: title,
             status: status,
-            summary: value.t3String("summary") ?? value.t3String("message"),
-            currentStep: value.t3String("currentStep") ?? value.t3String("stepName"),
+            summary: value.t3String("detail") ?? value.t3String("summary"),
+            currentStep: progressStep ?? value.t3String("currentStep"),
             updatedAt: value.t3String("updatedAt"),
-            createdAt: value.t3String("createdAt")
+            createdAt: value.t3String("startedAt") ?? value.t3String("createdAt")
         )
     }
 
     nonisolated static func parseWorkflowQuestion(_ value: CodeJSONValue) -> CodeWorkflowQuestion? {
+        // 对齐 T3 WorkflowQuestion schema（VO + n5t）：title / choices / data.body 全部位于 request 字段内。
         guard let runId = value.t3String("runId"),
-              let name = value.t3String("name") ?? value.t3String("id") else { return nil }
-        let id = value.t3String("id") ?? "\(runId)::\(name)"
-        let choices = value.t3Array("choices").compactMap { item -> String? in
+              let name = value.t3String("name") else { return nil }
+        let id = "\(runId)::\(name)"
+        let request = value.field("request")
+        let rawChoices = request?.t3Array("choices") ?? []
+        let fallbackChoices = rawChoices.isEmpty ? value.t3Array("choices") : rawChoices
+        let choices = fallbackChoices.compactMap { item -> String? in
             if let s = item.stringValue { return s }
-            return item.t3String("value") ?? item.t3String("id") ?? item.t3String("label")
+            return item.t3String("value") ?? item.t3String("label")
         }
+        let title = request?.t3String("title") ?? value.t3String("title") ?? name
+        let prompt = request?.field("data")?.t3String("body")
+            ?? request?.t3String("body")
+            ?? request?.t3String("prompt")
+            ?? value.t3String("prompt")
+            ?? ""
         return CodeWorkflowQuestion(
             id: id,
             runId: runId,
             name: name,
-            title: value.t3String("title") ?? value.t3String("label") ?? name,
-            prompt: value.t3String("prompt") ?? value.t3String("question") ?? value.t3String("description") ?? "",
+            title: title,
+            prompt: prompt,
             choices: choices,
-            createdAt: value.t3String("createdAt")
+            createdAt: value.t3String("askedAt") ?? value.t3String("createdAt")
         )
     }
 
@@ -3301,7 +3396,6 @@ actor T3CodeBackend {
                 "review.getDiffPreview",
                 payload: .object([
                     "cwd": .string(cwd),
-                    "sourceKind": .string("branch-range"),
                 ])
             )
             return T3Mapping.reviewDiffResponse(branch: branch, value: result, path: path)
@@ -3727,13 +3821,24 @@ actor T3CodeBackend {
     }
     #endif
 
+    private func activeRunId(for sessionId: String) -> String? {
+        if let active = threadRow(sessionId)?.t3String("activeRunId"), !active.isEmpty {
+            return active
+        }
+        let activeRunStatuses: Set<String> = ["preparing", "starting", "running", "waiting"]
+        return threadStreams[sessionId]?.runs.values
+            .filter { activeRunStatuses.contains($0.t3String("status") ?? "") }
+            .max { ($0.t3Int("ordinal") ?? 0) < ($1.t3Int("ordinal") ?? 0) }?
+            .t3String("id")
+    }
+
     func forceStop(sessionId: String) async throws {
         try await ensureConnected()
-        let row = threadRow(sessionId)
         var payload: [String: CodeJSONValue] = [
             "threadId": .string(sessionId),
         ]
-        if let runId = row?.t3String("activeRunId") ?? row?.t3String("latestRunId") {
+        // 对齐 T3 dqe schema：仅传入仍在运行的 runId，避免误传已结束的 latestRunId。
+        if let runId = activeRunId(for: sessionId) {
             payload["runId"] = .string(runId)
         }
         _ = try await call("orchestration.forceStopThread", payload: .object(payload))
@@ -3741,8 +3846,9 @@ actor T3CodeBackend {
 
     func abort(sessionId: String) async throws {
         try await ensureConnected()
-        let row = threadRow(sessionId)
-        if let runId = row?.t3String("activeRunId") ?? row?.t3String("latestRunId") {
+        // 对齐 T3 Kzt（EnvironmentCommands.interruptThreadTurn）：
+        // 有活跃 run 时派发 run.interrupt 并附带 holdQueue: true（防止排队消息立即自动补跑）；否则派发 thread.stop。
+        if let runId = activeRunId(for: sessionId) {
             _ = try await call(
                 "orchestration.dispatchCommand",
                 payload: .object([
@@ -3750,6 +3856,7 @@ actor T3CodeBackend {
                     "type": .string("run.interrupt"),
                     "threadId": .string(sessionId),
                     "runId": .string(runId),
+                    "holdQueue": .bool(true),
                 ])
             )
         } else {

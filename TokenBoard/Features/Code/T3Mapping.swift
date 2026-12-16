@@ -374,13 +374,15 @@ enum T3Mapping {
             )
 
         case "assistant_message":
+            let attachments = item.t3Array("attachments").compactMap(attachment)
             var text = item.t3String("text") ?? ""
             if text.isEmpty, item.t3Bool("textOmitted") == true { text = "（内容已省略）" }
             let streaming = item.t3Bool("streaming") ?? false
-            if text.isEmpty, status == "completed", !streaming { return nil }
+            if text.isEmpty, attachments.isEmpty, status == "completed", !streaming { return nil }
             return make(
                 role: "assistant",
                 text: text,
+                attachments: attachments.isEmpty ? nil : attachments,
                 model: model,
                 durationMs: duration,
                 itemKind: "assistant_message",
@@ -416,17 +418,27 @@ enum T3Mapping {
             let failed = status == "failed"
                 || (item.t3Int("exitCode").map { $0 != 0 } ?? false)
                 || (item.t3Bool("outputIndicatesFailure") ?? false)
+            var output = item.t3String("output") ?? ""
+            if output.isEmpty, item.t3Bool("outputOmitted") == true { output = "（输出已省略）" }
             return tool(
                 name: title ?? "bash",
                 kind: "bash",
                 summary: firstLine(command),
                 arguments: command.isEmpty ? nil : ["command": .string(command)],
-                output: item.t3String("output") ?? "",
+                output: output,
                 isError: failed
             )
 
         case "file_change":
-            let fileName = item.t3String("fileName") ?? ""
+            let rawFileName = item.t3String("fileName") ?? ""
+            let changePaths = item.t3Array("changes").compactMap { $0.t3String("path") }.filter { !$0.isEmpty }
+            let fileName = rawFileName.isEmpty ? (changePaths.first ?? "") : rawFileName
+            let summary: String
+            if changePaths.count > 1 {
+                summary = "\(fileName) 等 \(changePaths.count) 个文件"
+            } else {
+                summary = fileName
+            }
             let diffText = item.t3String("diffStr") ?? ""
             let additions = item.t3Int("additions") ?? 0
             let deletions = item.t3Int("deletions") ?? 0
@@ -436,7 +448,7 @@ enum T3Mapping {
             return tool(
                 name: title ?? "edit",
                 kind: title == "write" ? "write" : "edit",
-                summary: fileName,
+                summary: summary,
                 arguments: fileName.isEmpty ? nil : ["path": .string(fileName)],
                 output: "",
                 isError: status == "failed",
@@ -486,12 +498,22 @@ enum T3Mapping {
 
         case "subagent":
             let name = title ?? "subagent"
+            var output = item.t3String("result") ?? ""
+            if output.isEmpty, let progress = item.t3String("progress"), !progress.isEmpty {
+                output = progress
+            } else if output.isEmpty, item.t3Bool("resultOmitted") == true {
+                output = "（结果已省略）"
+            }
+            var promptSummary = firstLine(item.t3String("prompt") ?? "")
+            if promptSummary.isEmpty, item.t3Bool("promptOmitted") == true {
+                promptSummary = "（提示词已省略）"
+            }
             return tool(
                 name: name,
                 kind: "tool",
-                summary: firstLine(item.t3String("prompt") ?? ""),
+                summary: promptSummary,
                 arguments: nil,
-                output: item.t3String("result") ?? "",
+                output: output,
                 isError: status == "failed"
             )
 
@@ -578,13 +600,43 @@ enum T3Mapping {
         return nil
     }
 
-    /// 与 T3 的 resolveThreadListStatus 同优先级：审批 > 提问 > 访客请求 > 连接 > 运行 > 失败 > 就绪。
+    /// 对齐 T3 `nOt` + `gR` + `jI`：从原始 Shell 行 `OE` 派生有效运行时状态（无 active/latestRun 且无待等后台任务时返回 nil）。
+    private static func effectiveRuntimeStatus(row: CodeJSONValue) -> String? {
+        if let explicit = row.field("runtime")?.t3String("status") {
+            return explicit
+        }
+        let status = row.t3String("status") ?? "idle"
+        let bgTasks = row.t3Array("pendingBackgroundTasks")
+        let hasAwaitedBg = bgTasks.contains { task in
+            if task.t3Bool("awaited") == true { return true }
+            let kind = task.t3String("kind") ?? ""
+            return kind == "subagent" || kind == "background_task"
+        }
+        let isWaitingBg = hasAwaitedBg && status != "failed"
+        let activityRunStatus = row.t3String("activityRunStatus")
+        if row.t3String("latestRunId") == nil && !isWaitingBg && activityRunStatus == nil {
+            return nil
+        }
+        return isWaitingBg ? "idle" : (activityRunStatus ?? status)
+    }
+
+    /// 与 T3 的 `nOt` + `Yse` + `JK`（resolveThreadListStatus）同优先级：审批 > 提问 > 访客请求 > 运行/等待 > 失败/限额 > 就绪。
     static func listStatus(row: CodeJSONValue, pending: Bool) -> String {
-        if row.t3Bool("hasPendingApprovals") == true { return "approval" }
-        if row.t3Bool("hasPendingUserInput") == true { return "input" }
+        let req = row.field("pendingRuntimeRequest")
+        let reqKind = req?.t3String("kind")
+        let hasPendingApprovals = row.t3Bool("hasPendingApprovals") == true
+            || (req != nil && reqKind != "user_input" && reqKind != "auth_refresh")
+        let hasBgUserAction = row.t3Array("pendingBackgroundTasks").contains { $0.t3Bool("needsUserAction") == true }
+        let hasPendingUserInput = row.t3Bool("hasPendingUserInput") == true
+            || reqKind == "user_input"
+            || hasBgUserAction
+        if hasPendingApprovals { return "approval" }
+        if hasPendingUserInput { return "input" }
         if (row.t3Int("pendingGuestMessageCount") ?? 0) > 0 { return "request" }
-        let runtime = row.field("runtime")
-        let runtimeStatus = runtime?.t3String("status") ?? row.t3String("status") ?? ""
+
+        guard let runtimeStatus = effectiveRuntimeStatus(row: row) else {
+            return pending ? "approval" : "ready"
+        }
         if runtimeStatus == "running", row.t3Bool("blockedOnThreadWait") == true { return "waiting" }
         if runtimeStatus == "preparing" { return "preparing" }
         if ["queued", "starting", "running", "waiting"].contains(runtimeStatus) { return "working" }
@@ -596,11 +648,15 @@ enum T3Mapping {
         return "ready"
     }
 
+    /// 对齐 T3 `eOt` / `pR(gR(row))`：运行态需结合 `activityRunStatus` 与 `blockedOnThreadWait`，并在等待审批时让位给审批态。
     static func isRunning(row: CodeJSONValue) -> Bool {
-        let status = row.t3String("status") ?? ""
-        if activeStatuses.contains(status) { return true }
         if row.field("pendingRuntimeRequest") != nil { return false }
-        return row.t3String("activeRunId") != nil && status != "waiting"
+        if row.t3Bool("blockedOnThreadWait") == true { return false }
+        if let runtimeStatus = effectiveRuntimeStatus(row: row) {
+            if activeStatuses.contains(runtimeStatus) || runtimeStatus == "queued" { return true }
+            if runtimeStatus == "waiting" { return row.t3String("activeRunId") != nil }
+        }
+        return false
     }
 
     static func session(
@@ -658,6 +714,7 @@ enum T3Mapping {
         summary.listStatus = T3Mapping.listStatus(row: row, pending: pending)
         summary.lastError = row.t3String("lastError")
         summary.activityStartedAt = row.t3String("activityRunStartedAt")
+            ?? row.t3String("latestRunStartedAt")
             ?? row.field("latestRun")?.t3String("startedAt")
         let lineage = row.t3Object("lineage")
         if lineage["relationshipToParent"]?.stringValue == "fork" {
@@ -774,9 +831,11 @@ enum T3Mapping {
         }
     }
 
-    /// T3 用「上次看过的时间」判断未读：最近一轮结束时间比它新就是未读。
+    /// 对齐 T3 `KK(e)`：中断/取消或静默轮次不标未读；其余按最近一轮结束时间晚于 `lastVisitedAt` 判定。
     private static func isUnread(row: CodeJSONValue) -> Bool {
-        guard row.t3Bool("latestRunQuiet") != true,
+        let status = row.field("latestRun")?.t3String("status") ?? row.t3String("status")
+        guard status != "interrupted", status != "cancelled",
+              row.t3Bool("latestRunQuiet") != true,
               let completed = row.t3String("latestRunCompletedAt") ?? row.field("latestRun")?.t3String("completedAt") else { return false }
         // T3 的 isUnread：没访问记录就算已读，否则从未点开过的线程会全部亮未读。
         guard let visited = row.t3String("lastVisitedAt") else { return false }
@@ -1554,10 +1613,23 @@ enum T3Mapping {
 
     // MARK: - Diff
 
-    /// 解析 T3 原生 `review.getDiffPreview` 返回的实时 Git 差异（与 T3 App / 桌面端一致，默认取 `branch-range`）。
+    /// 解析 T3 原生 `review.getDiffPreview` 返回的实时 Git 差异（对齐 T3 `bO` changeType 枚举与双源回退）。
     static func reviewDiffResponse(branch: String?, value: CodeJSONValue, path: String?) -> CodeDiffResponse {
         let sources = value.t3Array("sources")
-        guard let source = sources.first(where: { $0.t3String("kind") == "branch-range" }) ?? sources.first else {
+        func hasChanges(_ source: CodeJSONValue) -> Bool {
+            !source.t3Array("files").isEmpty || !(source.t3String("diff") ?? "").isEmpty
+        }
+        let branchSource = sources.first { $0.t3String("kind") == "branch-range" }
+        let workingTreeSource = sources.first { $0.t3String("kind") == "working-tree" }
+        let chosen: CodeJSONValue?
+        if let branchSource, hasChanges(branchSource) {
+            chosen = branchSource
+        } else if let workingTreeSource, hasChanges(workingTreeSource) {
+            chosen = workingTreeSource
+        } else {
+            chosen = branchSource ?? workingTreeSource ?? sources.first
+        }
+        guard let source = chosen else {
             return CodeDiffResponse(
                 isGitRepo: true,
                 branch: branch,
@@ -1578,10 +1650,11 @@ enum T3Mapping {
             files = rawFiles.compactMap { entry in
                 guard let filePath = entry.t3String("path"), !filePath.isEmpty else { return nil }
                 let status: String
+                // 对齐 T3 bO = ["change", "rename-pure", "rename-changed", "new", "deleted"]
                 switch (entry.t3String("changeType") ?? "").lowercased() {
-                case "added", "untracked": status = "A"
+                case "new", "added", "untracked": status = "A"
                 case "deleted": status = "D"
-                case "renamed": status = "R"
+                case "rename-pure", "rename-changed", "renamed": status = "R"
                 default: status = "M"
                 }
                 return CodeGitFileChange(

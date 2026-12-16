@@ -1212,9 +1212,10 @@ private struct CodeSubagentsSheet: View {
 
     private func subagentRow(_ subagent: CodeSessionSummary) -> some View {
         let isRunning = subagent.running || subagent.listStatus == "working" || subagent.listStatus == "preparing"
-        let isError = subagent.listStatus == "error" || subagent.listStatus == "limited"
+        let isFailed = subagent.listStatus == "failed" || subagent.listStatus == "error"
+        let isError = isFailed || subagent.listStatus == "limited"
         let statusTint: Color = isRunning ? BoardTheme.accent : (isError ? ClaudePalette.claudeCoral : ClaudePalette.statusGreen)
-        let statusText: String = isRunning ? "运行中" : (subagent.listStatus == "limited" ? "已达限额" : (subagent.listStatus == "error" ? "异常" : "已完成"))
+        let statusText: String = isRunning ? "运行中" : (subagent.listStatus == "limited" ? "已达限额" : (isFailed ? "异常" : "已完成"))
 
         return HStack(spacing: 12) {
             CodeHarnessIcon(engine: subagent.engine, driver: subagent.engineDriver)

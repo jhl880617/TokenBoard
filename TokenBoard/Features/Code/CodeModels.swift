@@ -973,11 +973,15 @@ enum CodeBulkTriage: Sendable {
     func payload(for row: CodeJSONValue, id: String, now: Date, commandID: UUID = UUID()) -> CodeJSONValue? {
         guard row.t3String("id") == id, row.t3String("archivedAt") == nil,
               row.t3String("deletedAt") == nil, row.t3Bool("readOnly") != true else { return nil }
-        let status = row.field("runtime")?.t3String("status") ?? row.t3String("status") ?? ""
-        let waitingForInput = row.field("pendingRuntimeRequest") != nil || row.t3Bool("hasPendingApprovals") == true
-            || row.t3Bool("hasPendingUserInput") == true
-        let busy = waitingForInput || row.t3String("activeRunId") != nil ||
-            ["working", "queued", "preparing", "starting", "running", "waiting"].contains(status)
+        // 对齐 T3 原始 Shell 行 OE：检查 pendingRuntimeRequest、activeRunId、activityRunStatus、blockedOnThreadWait 与 runningSubagentCount。
+        let status = row.t3String("activityRunStatus") ?? row.t3String("status") ?? ""
+        let waitingForInput = row.field("pendingRuntimeRequest") != nil
+        let busy = waitingForInput
+            || T3Mapping.isRunning(row: row)
+            || row.t3String("activeRunId") != nil
+            || row.t3Bool("blockedOnThreadWait") == true
+            || (row.t3Int("runningSubagentCount") ?? 0) > 0
+            || ["working", "queued", "preparing", "starting", "running", "waiting"].contains(status)
         let settled = row.t3String("settledOverride").map { $0 == "settled" } ?? (row.t3String("settledAt") != nil)
         let snoozed = row.t3String("snoozedUntil").flatMap { ClaudeDateParser.parse($0) }.map { $0 > now } ?? false
         var fields: [String: CodeJSONValue] = ["commandId": .string(commandID.uuidString), "threadId": .string(id)]
@@ -1000,7 +1004,7 @@ enum CodeBulkTriage: Sendable {
             fields["reason"] = .string("user")
         case .markUnread:
             guard !busy, row.t3Bool("latestRunQuiet") != true,
-                  row.t3String("latestRunCompletedAt") != nil || row.field("latestRun")?.t3String("completedAt") != nil else { return nil }
+                  row.t3String("latestRunCompletedAt") != nil else { return nil }
             fields["type"] = .string("thread.mark-unread")
         }
         return .object(fields)

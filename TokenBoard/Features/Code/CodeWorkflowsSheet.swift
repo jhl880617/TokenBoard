@@ -33,39 +33,40 @@ struct CodeWorkflowRun: Identifiable, Sendable, Equatable {
     let createdAt: String?
 
     var isActive: Bool {
-        ["running", "pending", "starting", "waiting", "queued", "paused"].contains(status.lowercased())
+        ["running", "waiting", "paused"].contains(status.lowercased())
     }
 
     var needsAttention: Bool {
-        ["waiting", "waiting_for_user", "needs_input", "paused", "blocked"].contains(status.lowercased())
+        ["waiting", "paused"].contains(status.lowercased())
     }
 
     var canResume: Bool {
-        ["paused", "waiting", "failed", "interrupted", "blocked"].contains(status.lowercased())
+        ["paused", "stopped"].contains(status.lowercased())
     }
 
     var canCancel: Bool {
-        ["running", "pending", "starting", "waiting", "queued", "paused", "blocked"].contains(status.lowercased())
+        ["running", "waiting", "paused"].contains(status.lowercased())
     }
 
     var statusLabel: String {
         switch status.lowercased() {
-        case "running", "starting": return "运行中"
-        case "waiting", "waiting_for_user", "needs_input": return "等待你"
-        case "paused", "blocked": return "已暂停"
-        case "completed", "succeeded", "done": return "已完成"
-        case "failed", "error": return "已失败"
-        case "cancelled", "canceled": return "已取消"
+        case "running": return "运行中"
+        case "waiting": return "等待你"
+        case "paused": return "已暂停"
+        case "completed": return "已完成"
+        case "stopped": return "已中止"
+        case "skipped": return "已跳过"
+        case "cancelled": return "已取消"
         default: return status.isEmpty ? "未知" : status
         }
     }
 
     var statusColor: Color {
         switch status.lowercased() {
-        case "running", "starting": return BoardTheme.accent
-        case "waiting", "waiting_for_user", "needs_input": return ClaudePalette.claudeCoral
-        case "completed", "succeeded", "done": return ClaudePalette.statusGreen
-        case "failed", "error": return ClaudePalette.destructive
+        case "running": return BoardTheme.accent
+        case "waiting": return ClaudePalette.claudeCoral
+        case "completed": return ClaudePalette.statusGreen
+        case "stopped": return ClaudePalette.destructive
         default: return ClaudePalette.secondaryInk
         }
     }
