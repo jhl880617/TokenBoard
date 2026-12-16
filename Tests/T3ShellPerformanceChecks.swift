@@ -199,9 +199,8 @@ struct T3ShellPerformanceChecks {
                 ? { let updated = cached(broad); return (uncached(broad), updated) }() : (uncached(broad), cached(broad))
             requireEqual(plainBroad.0, cachedBroad.0)
             broadFull.append(plainBroad.1); broadCached.append(cachedBroad.1)
-            precondition(cache.rowMappingCount == rowCount + broad.t3Array("threads").enumerated().filter {
-                !$0.offset.isMultiple(of: 5)
-            }.count)
+            precondition(cache.rowMappingCount == rowCount * 2 && cache.cachedRowCount == 0,
+                         "most rows changed: use the complete mapper without priming or retaining the memo")
         }
         print("shell snapshots: rows=\(rowCount) distinct-date-fixture=\(uniqueDates) cold + 80% row replacement all matched")
         print(String(format: "median cold %.2f → %.2f ms; broad %.2f → %.2f ms",

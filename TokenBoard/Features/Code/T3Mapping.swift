@@ -12,7 +12,7 @@ struct T3ShellPresentation {
 struct T3ShellPresentationCache {
     private var entry: (label: String, value: T3ShellPresentation)?
     private var previousByID: [String: CodeSessionSummary]?
-    private var unprimed: (shell: CodeJSONValue, config: CodeJSONValue?)?
+    private var lastInput: (shell: CodeJSONValue, config: CodeJSONValue?, primed: Bool)?
     private var rows: T3ShellRowCache? = T3ShellRowCache()
     #if TOKENBOARD_SNAPSHOT_CHECKS
     private var coldMappings = 0
@@ -21,7 +21,7 @@ struct T3ShellPresentationCache {
     /// On invalidation keep only the old lookup table (copy-on-write), not the
     /// status or sorted lists. The row memo never stores a second full summary.
     mutating func invalidate() {
-        if (unprimed != nil || rows?.hasEntries == true), let entry { previousByID = entry.value.byID }
+        if lastInput != nil, let entry { previousByID = entry.value.byID }
         entry = nil
     }
 
@@ -29,7 +29,7 @@ struct T3ShellPresentationCache {
     mutating func reset() {
         entry = nil
         previousByID = nil
-        unprimed = nil
+        lastInput = nil
         rows = T3ShellRowCache()
         #if TOKENBOARD_SNAPSHOT_CHECKS
         coldMappings = 0
@@ -42,31 +42,66 @@ struct T3ShellPresentationCache {
         let count = input.t3Array("threads").count + input.t3Array("archivedThreads").count
         let previous = previousByID ?? entry?.value.byID
         let value: T3ShellPresentation
-        if count <= T3ShellRowCache.maximumRows, let previous, unprimed != nil || rows?.hasEntries == true {
-            if let seed = unprimed {
+        let eligible = count > 0 && count <= T3ShellRowCache.maximumRows
+        if eligible, let previous, let lastInput,
+           Self.likelySparse(previous: lastInput.shell, next: input) {
+            if !lastInput.primed {
                 // The initial projection only takes a reference to the source.
                 // Build the memo at the first incremental read, not on startup.
-                T3Mapping.primeShellRowCache(shell: seed.shell, config: seed.config, previous: previous, cache: &rows)
-                unprimed = nil
+                T3Mapping.primeShellRowCache(shell: lastInput.shell, config: lastInput.config, previous: previous, cache: &rows)
             }
             value = T3Mapping.shellPresentation(
                 shell: input, config: config, label: label, previous: previous, rowCache: &rows
             )
+            self.lastInput = (input, config, true)
         } else {
             value = T3Mapping.shellPresentation(shell: input, config: config, label: label)
             rows?.removeAll()
-            if count > 0 && count <= T3ShellRowCache.maximumRows {
-                unprimed = (input, config)
-                #if TOKENBOARD_SNAPSHOT_CHECKS
-                coldMappings += count
-                #endif
-            } else {
-                unprimed = nil
-            }
+            lastInput = eligible ? (input, config, false) : nil
+            #if TOKENBOARD_SNAPSHOT_CHECKS
+            if eligible { coldMappings += count }
+            #endif
         }
         previousByID = nil
         entry = (label, value)
         return value
+    }
+
+    /// A few raw slots can decide which implementation to use, never what the
+    /// user sees. Heavy replacement/reordering is cheaper through the original
+    /// complete mapper; real cache hits below still require exact input equality.
+    private static func likelySparse(previous: CodeJSONValue, next: CodeJSONValue) -> Bool {
+        var estimate = 0
+        var total = 0
+        for key in ["threads", "archivedThreads"] {
+            let before = previous.t3Array(key)
+            let after = next.t3Array(key)
+            let count = max(before.count, after.count)
+            guard count > 0 else { continue }
+            total += count
+            let samples = min(count, 17)
+            var matching = 0
+            for step in 0..<samples {
+                let index = step * count / samples
+                guard index < after.count else { continue }
+                let nextRow = after[index]
+                if index < before.count, before[index] == nextRow {
+                    matching += 1
+                    continue
+                }
+                // A single insertion or move shifts stable neighbors by a slot.
+                // Probe nearby ids before calling it a large replacement.
+                let lower = max(0, index - 2), upper = min(before.count, index + 3)
+                if lower < upper, let id = nextRow.t3String("id"),
+                   (lower..<upper).contains(where: {
+                       $0 != index && before[$0].t3String("id") == id && before[$0] == nextRow
+                   }) {
+                    matching += 1
+                }
+            }
+            estimate += count * matching / samples
+        }
+        return total < 64 || estimate * 2 >= total
     }
 
     #if TOKENBOARD_SNAPSHOT_CHECKS
@@ -95,7 +130,6 @@ fileprivate struct T3ShellRowCache {
 
     private var entries: [Key: Entry] = [:]
     private var duplicateIDs: Set<String> = []
-    var hasEntries: Bool { !entries.isEmpty }
 
     #if TOKENBOARD_SNAPSHOT_CHECKS
     private(set) var mappingCount = 0
