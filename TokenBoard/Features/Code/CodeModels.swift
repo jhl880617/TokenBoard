@@ -472,6 +472,29 @@ struct CodeToolOutputImage: Codable, Identifiable, Hashable, Sendable {
     var label: String? = nil
 }
 
+/// Older cached Code records predate the server's opt-in omission marker.
+@propertyWrapper
+struct CodeDefaultFalse: Codable, Hashable, Sendable {
+    var wrappedValue: Bool
+
+    init(wrappedValue: Bool) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        wrappedValue = try decoder.singleValueContainer().decode(Bool.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wrappedValue)
+    }
+}
+
+extension KeyedDecodingContainer {
+    fileprivate func decode(_ type: CodeDefaultFalse.Type, forKey key: Key) throws -> CodeDefaultFalse {
+        try decodeIfPresent(type, forKey: key) ?? .init(wrappedValue: false)
+    }
+}
+
 struct CodeToolCall: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var name: String
@@ -483,7 +506,7 @@ struct CodeToolCall: Codable, Identifiable, Hashable, Sendable {
     var status: String
     var durationMs: Double?
     var diff: CodeToolDiff?
-    var isContentOmitted: Bool = false
+    @CodeDefaultFalse var isContentOmitted = false
     var outputImages: [CodeToolOutputImage]? = nil
     var childThreadId: String? = nil
     var childThreadTitle: String? = nil
@@ -827,7 +850,7 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var ordinal: Int? = nil
     /// Stable v2 message identity: a raw message and its turn item represent the same input.
     var originMessageID: String? = nil
-    var isContentOmitted: Bool = false
+    @CodeDefaultFalse var isContentOmitted = false
     var viewedImages: [CodeToolOutputImage]? = nil
     var mcpApp: CodeMcpAppRender? = nil
     var homeWidget: CodeHomeWidgetRef? = nil

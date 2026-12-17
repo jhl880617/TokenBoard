@@ -6,6 +6,7 @@ struct T3DiskCacheChecks {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("t3-cache-\(UUID().uuidString)", isDirectory: true)
         defer { try? files.removeItem(at: root) }
+        try await verifyOlderRecord(root: root)
         let a = CodeDiskCache(host: "fixture-a", storageRoot: root)
         let b = CodeDiskCache(host: "fixture-b", storageRoot: root)
         let id = "one"
@@ -60,6 +61,36 @@ struct T3DiskCacheChecks {
         await final.removeSession(id: id)
         check(await final.loadSession(id: id) == nil)
         print("Code disk cache: scope, cap, no redundant manifest write, failed writes, corrupt entries, repair and reopen passed")
+    }
+
+    private static func verifyOlderRecord(root: URL) async throws {
+        let cache = CodeDiskCache(host: "fixture-before-omission-flags", storageRoot: root)
+        var event = record("cached-before-update", time: "2026-12-16T09:00:00.000Z", count: 1)
+        event.timeline[0].toolCall = .init(id: "tool", name: "ordinary fixture", kind: "command", summary: "",
+                                          arguments: nil, output: "available offline", isError: false,
+                                          status: "done", durationMs: nil)
+        await cache.saveSession(event)
+        let directory = root.appendingPathComponent("TokenBoardCodeCache").appendingPathComponent(cache.scope)
+            .appendingPathComponent("sessions")
+        let file = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first!
+        var old = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        var timeline = old["timeline"] as! [[String: Any]]
+        timeline[0]["isContentOmitted"] = nil
+        var tool = timeline[0]["toolCall"] as! [String: Any]
+        tool["isContentOmitted"] = nil
+        timeline[0]["toolCall"] = tool
+        old["timeline"] = timeline
+        try JSONSerialization.data(withJSONObject: old).write(to: file, options: .atomic)
+        let reloaded = await cache.loadSession(id: event.sessionId)?.timeline.first
+        check(reloaded?.text == event.timeline[0].text && reloaded?.toolCall?.output == "available offline",
+              "the app update must not invalidate a previously readable offline conversation")
+        check(reloaded?.isContentOmitted == false && reloaded?.toolCall?.isContentOmitted == false)
+
+        event.timeline[0].isContentOmitted = true
+        event.timeline[0].toolCall?.isContentOmitted = true
+        await cache.saveSession(event)
+        let updated = await cache.loadSession(id: event.sessionId)?.timeline.first
+        check(updated?.isContentOmitted == true && updated?.toolCall?.isContentOmitted == true)
     }
 
     private static func record(_ id: String, time: String, count: Int) -> CodeCachedSessionRecord {
