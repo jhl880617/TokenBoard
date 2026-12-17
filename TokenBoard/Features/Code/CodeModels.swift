@@ -863,70 +863,77 @@ extension CodeTimelineItem {
             || !(viewedImages?.isEmpty ?? true)
     }
 
+    private static let bodyWhitespace = CharacterSet.whitespacesAndNewlines
+
+    var hasVisibleText: Bool {
+        text.unicodeScalars.contains { !Self.bodyWhitespace.contains($0) }
+    }
+
     /// 是否适合作为对话流主文案或会话摘要（排除 todo_list 与 commentary 过程播报）。
     var isPrimaryAssistantText: Bool {
-        role == "assistant"
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments)
-            && !isTodoListItem
-            && !isCommentaryItem
+        role == "assistant" && (hasAttachments || hasVisibleText) && !isTodoListItem && !isCommentaryItem
+    }
+
+    private struct ResponseSegment {
+        struct Choice {
+            let id: String
+            let offset: Int
+        }
+
+        // IDs are kept to reproduce the same result even if a projected feed
+        // briefly contains repeated IDs across different runs.
+        var ids: [String] = []
+        var lastNonCommentary: Choice?
+        var lastSynchronous: Choice?
+
+        mutating func add(_ item: CodeTimelineItem, offset: Int) {
+            ids.append(item.id)
+            guard !item.isCommentaryItem else { return }
+            let choice = Choice(id: item.id, offset: offset)
+            lastNonCommentary = choice
+            if item.delivery != "async" { lastSynchronous = choice }
+        }
     }
 
     /// 计算一轮回复中应在主对话流展示的助手消息 ID；其余中间播报与任务清单折叠进思考过程。
     static func visibleResponseItemIDs(in items: [CodeTimelineItem], isRunning: Bool) -> Set<String> {
         var visible = Set<String>()
-        for item in items where item.hasAlwaysVisibleCard {
-            visible.insert(item.id)
-        }
-        let candidates: [(offset: Int, item: CodeTimelineItem)] = items.enumerated().compactMap { offset, item in
-            let hasBody = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || item.hasAttachments
-            guard item.role == "assistant",
-                  !item.hasAlwaysVisibleCard,
-                  hasBody,
-                  !item.isTodoListItem else {
-                return nil
-            }
-            return (offset, item)
-        }
-        guard !candidates.isEmpty else { return visible }
-
-        for (_, item) in candidates where item.isFinalAnswerItem || item.itemKind == "proposed_plan" || item.hasAttachments {
-            visible.insert(item.id)
-        }
-
         var segmentKeys: [String] = []
-        var segments: [String: [(offset: Int, item: CodeTimelineItem)]] = [:]
-        for entry in candidates {
-            let key = entry.item.runId ?? "__default__"
+        var segments: [String: ResponseSegment] = [:]
+        var lastCandidateID: String?
+        var latestToolOffset = -1
+
+        for (offset, item) in items.enumerated() {
+            if isRunning, item.toolCall != nil || item.role == "tool" { latestToolOffset = offset }
+            if item.hasAlwaysVisibleCard {
+                visible.insert(item.id)
+                continue
+            }
+            guard item.role == "assistant", !item.isTodoListItem,
+                  item.hasAttachments || item.hasVisibleText else { continue }
+            lastCandidateID = item.id
+            if item.isFinalAnswerItem || item.itemKind == "proposed_plan" || item.hasAttachments {
+                visible.insert(item.id)
+            }
+            let key = item.runId ?? "__default__"
             if segments[key] == nil {
                 segmentKeys.append(key)
-                segments[key] = []
+                segments[key] = ResponseSegment()
             }
-            segments[key]?.append(entry)
+            segments[key]?.add(item, offset: offset)
         }
 
         for key in segmentKeys {
             guard let segment = segments[key],
-                  !segment.contains(where: { visible.contains($0.item.id) }) else {
-                continue
-            }
-            let nonCommentary = segment.filter { !$0.item.isCommentaryItem }
-            guard let chosen = nonCommentary.last(where: { $0.item.delivery != "async" }) ?? nonCommentary.last else {
-                continue
-            }
-            if isRunning {
-                let hasSubsequentTool = items[(chosen.offset + 1)...].contains {
-                    $0.toolCall != nil || $0.role == "tool"
-                }
-                if hasSubsequentTool {
-                    continue
-                }
-            }
-            visible.insert(chosen.item.id)
+                  !segment.ids.contains(where: visible.contains),
+                  let chosen = segment.lastSynchronous ?? segment.lastNonCommentary else { continue }
+            // A later tool suppresses this running draft. Scan once for the
+            // last tool, not once per run across the rest of a long response.
+            if latestToolOffset > chosen.offset { continue }
+            visible.insert(chosen.id)
         }
 
-        if !isRunning, visible.isEmpty, let lastCandidate = candidates.last {
-            visible.insert(lastCandidate.item.id)
-        }
+        if !isRunning, visible.isEmpty, let lastCandidateID { visible.insert(lastCandidateID) }
         return visible
     }
 
@@ -949,7 +956,7 @@ extension CodeTimelineItem {
                 pendingRun.append(item)
             } else {
                 flushRun()
-                if item.role == "user", !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if item.role == "user", item.hasVisibleText {
                     result.append(item)
                 }
             }
@@ -1008,7 +1015,7 @@ struct CodeTimelineGroup: Identifiable, Equatable, Sendable {
         let hasFolded = items.contains { item in
             !item.thinking.isEmpty || (
                 item.role == "assistant"
-                    && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && item.hasVisibleText
                     && !visibleIDs.contains(item.id)
             )
         }
@@ -1122,22 +1129,14 @@ struct CodeTimelineGroupIndex: Sendable {
     }
 
     static func sameSummaryInputs(_ a: CodeTimelineItem, _ b: CodeTimelineItem) -> Bool {
+        // The actual item is still replaced, including card bodies and
+        // references. Only inputs to tools, visibility, folding and elapsed
+        // time can invalidate the summary of the full group.
         a.id == b.id && a.role == b.role && a.itemKind == b.itemKind &&
         a.phase == b.phase && a.delivery == b.delivery && a.runId == b.runId &&
         a.timestamp == b.timestamp && a.durationMs == b.durationMs && a.toolCall == b.toolCall &&
-        a.attachments == b.attachments && a.htmlRender == b.htmlRender &&
-        a.mcpApp == b.mcpApp && a.homeWidget == b.homeWidget &&
-        a.viewedImages == b.viewedImages && a.isContentOmitted == b.isContentOmitted &&
-        a.todoSteps == b.todoSteps && a.secretRequest == b.secretRequest &&
-        a.feedbackRequest == b.feedbackRequest && a.linkRequest == b.linkRequest &&
-        a.handoffRequest == b.handoffRequest && a.threadEvent == b.threadEvent &&
-        a.errorDetail == b.errorDetail && a.mcpSignIn == b.mcpSignIn &&
-        a.compactionSummary == b.compactionSummary && a.contextRecords == b.contextRecords &&
-        a.thinking.isEmpty == b.thinking.isEmpty && hasText(a.text) == hasText(b.text)
-    }
-
-    private static func hasText(_ text: String) -> Bool {
-        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        a.hasAttachments == b.hasAttachments && a.hasAlwaysVisibleCard == b.hasAlwaysVisibleCard &&
+        a.thinking.isEmpty == b.thinking.isEmpty && a.hasVisibleText == b.hasVisibleText
     }
 }
 
