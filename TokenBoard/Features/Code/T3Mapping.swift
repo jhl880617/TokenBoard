@@ -1001,23 +1001,27 @@ enum T3Mapping {
             }
             let questions = item.t3Array("questions")
             let qTextById = answerObj.field("questionTextById")?.objectValue ?? [:]
+            func display(_ answer: CodeJSONValue, question: CodeJSONValue? = nil) -> String? {
+                guard !answer.isNull else { return nil }
+                let formatted = formatAnswerValue(answer)
+                if !formatted.isEmpty { return formatted }
+                if answer.stringValue != nil {
+                    return question?.t3Array("options").first(where: { $0.t3String("value") == "" })?.t3String("label")
+                        ?? "（空值）"
+                }
+                return "（未选择）"
+            }
             var pairs: [CodeAnsweredQA] = []
             for q in questions {
-                guard let qid = q.t3String("id") else { continue }
+                guard let qid = q.t3String("id"), let answer = answersMap[qid],
+                      let value = display(answer, question: q) else { continue }
                 let label = q.t3String("header") ?? q.t3String("question") ?? qTextById[qid]?.stringValue ?? qid
-                if let ans = answersMap[qid] {
-                    let formatted = formatAnswerValue(ans)
-                    if !formatted.isEmpty {
-                        pairs.append(CodeAnsweredQA(question: label, answer: formatted))
-                    }
-                }
+                pairs.append(CodeAnsweredQA(question: label, answer: value))
             }
             if pairs.isEmpty {
-                for (qid, ans) in answersMap.sorted(by: { $0.key < $1.key }) {
-                    let label = qTextById[qid]?.stringValue ?? qid
-                    let formatted = formatAnswerValue(ans)
-                    if !formatted.isEmpty {
-                        pairs.append(CodeAnsweredQA(question: label, answer: formatted))
+                for (qid, answer) in answersMap.sorted(by: { $0.key < $1.key }) {
+                    if let value = display(answer) {
+                        pairs.append(CodeAnsweredQA(question: qTextById[qid]?.stringValue ?? qid, answer: value))
                     }
                 }
             }

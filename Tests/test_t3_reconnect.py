@@ -13,6 +13,18 @@ from contextlib import ExitStack
 import unittest
 
 
+def answered_question(key, run, ordinal):
+    return {"id": f"card-{key}", "type": "user_input_request", "ordinal": ordinal,
+            "status": "completed", "runId": run, "requestId": key,
+            "questions": [{"id": "kind", "question": "Which fixture?"}],
+            "questionAnswer": {"requestId": key, "answers": {"kind": "sample"}}}
+
+
+def answer_bubble(key, run, ordinal):
+    return {"id": f"bubble-{key}", "type": "user_message", "ordinal": ordinal,
+            "status": "completed", "runId": run, "messageId": f"async-answer:{key}", "text": "sample"}
+
+
 class Host(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -52,6 +64,18 @@ class Host(BaseHTTPRequestHandler):
     def do_GET(self):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
+            if self.server.mode == "asyncAnswers" and self.path.startswith("/api/orchestration/threads/focused/history?"):
+                assert self.path.endswith("cursor=before-cards")
+                assert self.headers.get("Authorization") == "Bearer test"
+                self.server.history_reads += 1
+                body = json.dumps({"items": [{"item": answered_question("older", "run-5", 0)}],
+                                   "hasMoreHistory": False, "nextCursor": None}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.server.mode == "protocol" and self.path.startswith("/api/orchestration/threads/focused/history?"):
                 assert self.path.endswith("cursor=before-answer")
                 if self.headers.get("Authorization") != "Bearer test":
@@ -264,6 +288,37 @@ class Host(BaseHTTPRequestHandler):
                             positions = (2, 1) if expected == "a" else (1, 2)
                             event("run.updated", run("a", positions[0]))
                             event("run.updated", run("b", positions[1]))
+                    continue
+                if mode == "asyncAnswers" and msg.get("_tag") == "Request":
+                    tag, req = msg["tag"], msg["id"]
+                    thread = {"id": "focused", "status": "idle"}
+                    def report(sub, value):
+                        self.send_frame({"_tag": "Chunk", "requestId": sub, "values": [value]})
+                    if tag == "orchestration.subscribeShell":
+                        report(req, {"kind": "snapshot", "snapshot": {"threads": [thread], "projects": []}})
+                    elif tag == "subscribeServerConfig":
+                        report(req, {"config": {"providers": []}})
+                    elif tag == "orchestration.subscribeThread":
+                        subscriptions["thread"] = req
+                        rows = [
+                            answered_question("same", "run-1", 1), answer_bubble("same", "run-1", 2),
+                            answered_question("later", "run-2", 3), answer_bubble("later", "run-3", 4),
+                            answered_question("unbound", None, 5), answer_bubble("unbound", None, 6),
+                            answer_bubble("late", "run-4", 8), answer_bubble("older", "run-5", 9),
+                        ]
+                        report(req, {"kind": "snapshot", "snapshotSequence": 1, "historyCursor": "before-cards",
+                                     "hasMoreHistory": True, "projection": {"thread": thread, "turnItems": rows}})
+                    elif tag == "server.getUsageSummary":
+                        self.server.async_answer_stage += 1
+                        stage = self.server.async_answer_stage
+                        item = [answered_question("late", "run-4", 7), answered_question("late", "run-6", 7),
+                                answer_bubble("late", "run-6", 8)][stage - 1]
+                        report(subscriptions["thread"], {"kind": "event", "sequence": stage + 1,
+                               "event": {"type": "turn-item.updated", "payload": item}})
+                        self.send_frame({"_tag": "Exit", "requestId": str(req),
+                                         "exit": {"_tag": "Success", "value": {"result": "ok"}}})
+                    elif tag == "orchestration.dispatchCommand":
+                        self.server.mutations.append(msg)
                     continue
                 if mode == "legacyUnicode" and msg.get("_tag") == "Request":
                     tag, req = msg["tag"], msg["id"]
@@ -516,7 +571,7 @@ class ReconnectChecks(unittest.TestCase):
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "raceLate", "parallel", "protocol", "legacyUnicode", "controls", "approvalRows", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
+            for mode in ("race", "raceLate", "parallel", "protocol", "legacyUnicode", "asyncAnswers", "controls", "approvalRows", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
                          "warmShellNoReceipt", "warmShellRejected", "warmShellCredential", "warmShellOld",
                          "warmShellPermission", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
@@ -543,6 +598,7 @@ class ReconnectChecks(unittest.TestCase):
                 host.projection_reads = []
                 host.approval_stage = 0
                 host.legacy_unicode_stage = 0
+                host.async_answer_stage = 0
                 host.resume_cursors = []
                 host.resume_marker_requests = []
                 host.silent_pings = 0
@@ -571,6 +627,10 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "bulk":
                 self.assertEqual(servers[0].projection_reads, ["ready", "held"])
                 self.assertEqual(len(servers[0].mutations), 1)
+            if mode == "asyncAnswers":
+                self.assertEqual(servers[0].async_answer_stage, 3)
+                self.assertEqual(servers[0].history_reads, 1)
+                self.assertEqual(servers[0].mutations, [])
             if mode == "legacyUnicode":
                 self.assertEqual(servers[0].legacy_unicode_stage, 8)
                 self.assertEqual(servers[0].mutations, [])
@@ -592,7 +652,7 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(hedge_requested.is_set(), mode == "raceLate")
                 self.assertEqual([s.attempts for s in servers], [2 if mode == "raceLate" else 1, 2])
             elif mode != "healthy" and not mode.startswith("warmShell"):
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "legacyUnicode": 1, "controls": 1, "approvalRows": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "legacyUnicode": 1, "asyncAnswers": 1, "controls": 1, "approvalRows": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 

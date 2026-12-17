@@ -266,6 +266,8 @@ struct T3ModelPreferencesChecks {
         // P1-8: 已回答 user_input_request & 已处理 approval_request
         let qa = try map(#"{"id":"ui-1","type":"user_input_request","status":"completed","questions":[{"id":"q1","header":"部署环境","question":"发哪里？","options":[]}],"questionAnswer":{"requestId":"req-1","answers":{"q1":"staging"}}}"#)
         precondition(qa.threadEvent?.eventKind == "user_input_answered" && qa.threadEvent?.answeredPairs?.first?.answer == "staging")
+        let emptyAnswer = try map(#"{"id":"ui-empty","type":"user_input_request","status":"completed","questions":[{"id":"one","header":"Choice","options":[{"label":"Use default","value":""}]},{"id":"two","header":"Sizes"}],"questionAnswer":{"requestId":"req-empty","answers":{"one":"","two":[]}}}"#)
+        precondition(emptyAnswer.threadEvent?.answeredPairs?.map(\.answer) == ["Use default", "（未选择）"])
         let apprResolved = try map(#"{"id":"ap-1","type":"approval_request","status":"completed","requestKind":"command","prompt":"npm test","decision":"accept"}"#)
         precondition(apprResolved.threadEvent?.eventKind == "approval_resolved" && apprResolved.threadEvent?.outcome == "accept")
 

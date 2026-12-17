@@ -213,6 +213,39 @@ struct T3ReconnectChecks {
             print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
             return
         }
+        if mode == "asyncAnswers" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            var full = [CodeTimelineItem]()
+            func consumeSnapshot() async throws -> [CodeTimelineItem] {
+                while let event = try await iterator.next() {
+                    if let snapshot = event.timelineSnapshot { return snapshot.timeline }
+                }
+                preconditionFailure("expected a native timeline snapshot")
+            }
+            full = try await consumeSnapshot()
+            precondition(full.map(\.id) == ["card-same", "card-later", "bubble-later", "card-unbound", "bubble-late", "bubble-older"])
+            for showLateBubble in [false, true, false] {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                full = try await consumeSnapshot()
+                precondition(full.contains(where: { $0.id == "bubble-later" }))
+                precondition(full.contains(where: { $0.id == "card-late" }))
+                precondition(full.contains(where: { $0.id == "bubble-late" }) == showLateBubble)
+            }
+            let older = try await backend.loadOlderHistory(
+                sessionId: "focused", oldestVisibleID: "card-same", expectedHost: "fixture"
+            )
+            precondition(!older.hasMore && older.items.map(\.id) == ["card-older"])
+            full = try await consumeSnapshot()
+            precondition(full.first?.id == "card-older")
+            precondition(!full.contains(where: { $0.id == "bubble-older" }))
+            precondition(full.contains(where: { $0.id == "bubble-later" }))
+            print("async answers: same/unknown run fold, later run stays visible, live rebinding and history coalesce")
+            return
+        }
         if mode == "legacyUnicode" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()

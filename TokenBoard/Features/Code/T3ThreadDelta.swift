@@ -133,6 +133,88 @@ enum T3HistoryMerge {
     }
 }
 
+/// A T3 async answer is represented by both an answered question card and
+/// a user message. Fold only the duplicate in the same run, using the last
+/// question in authoritative turn order. An answer starting a new run stays visible.
+struct T3AsyncAnswerIndex: Sendable {
+    struct Run: Equatable, Sendable {
+        // A known nil run can match another nil; a missing association cannot.
+        let id: String?
+    }
+
+    private static let limit = 4_096
+    private static let prefix = "async-answer:"
+    private var itemIDsByMessage: [String: Set<String>]? = [:]
+    private var links = 0
+    var hasAssociations: Bool { itemIDsByMessage?.isEmpty != true }
+
+    static func questionAnswerMessageID(_ row: CodeJSONValue?) -> String? {
+        guard row?.t3String("type") == "user_input_request",
+              let answer = row?.field("questionAnswer"), let id = answer.t3String("requestId"), !id.isEmpty,
+              let values = answer.field("answers")?.objectValue,
+              values.values.contains(where: { !$0.isNull }) else { return nil }
+        return prefix + id
+    }
+
+    static func asyncMessageID(_ id: String?) -> String? {
+        guard let id, id.hasPrefix(prefix) else { return nil }
+        return id
+    }
+
+    static func userTurnMessageID(_ row: CodeJSONValue?) -> String? {
+        guard row?.t3String("type") == "user_message" else { return nil }
+        return asyncMessageID(row?.t3String("messageId"))
+    }
+
+    mutating func replace(itemID: String, previous: CodeJSONValue?, current: CodeJSONValue?) {
+        guard itemIDsByMessage != nil else { return }
+        let before = Self.questionAnswerMessageID(previous)
+        let after = Self.questionAnswerMessageID(current)
+        guard before != after else { return }
+        if let before, itemIDsByMessage?[before]?.remove(itemID) != nil {
+            links -= 1
+            if itemIDsByMessage?[before]?.isEmpty == true { itemIDsByMessage?[before] = nil }
+        }
+        if let after {
+            if links == Self.limit {
+                itemIDsByMessage = nil
+                return
+            }
+            if itemIDsByMessage?[after, default: []].insert(itemID).inserted == true { links += 1 }
+        }
+    }
+
+    func bindings(for messageIDs: Set<String>, items: [String: CodeJSONValue], order: [String]) -> [String: Run] {
+        guard !messageIDs.isEmpty else { return [:] }
+        var result: [String: Run] = [:]
+        var unresolved: Set<String> = []
+        if let index = itemIDsByMessage {
+            for messageID in messageIDs {
+                guard let itemIDs = index[messageID] else { continue }
+                if itemIDs.count == 1, let itemID = itemIDs.first, let item = items[itemID],
+                   Self.questionAnswerMessageID(item) == messageID {
+                    result[messageID] = Run(id: item.t3String("runId"))
+                } else {
+                    unresolved.insert(messageID)
+                }
+            }
+        } else {
+            unresolved = messageIDs
+        }
+        // One pass for all ambiguous links or the memory-cap fallback, not
+        // one full scan per answer. Reverse traversal finds the last row.
+        if !unresolved.isEmpty {
+            for itemID in order.reversed() {
+                guard let item = items[itemID], let id = Self.questionAnswerMessageID(item),
+                      unresolved.remove(id) != nil else { continue }
+                result[id] = Run(id: item.t3String("runId"))
+                if unresolved.isEmpty { break }
+            }
+        }
+        return result
+    }
+}
+
 /// Keeps accepted turn items ordered by the protocol ordinal. Existing items win
 /// over paginated history, which might have been produced before a live edit.
 enum T3TurnItemOrder {

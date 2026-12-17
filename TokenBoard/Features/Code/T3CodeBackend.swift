@@ -137,6 +137,7 @@ actor T3CodeBackend {
         var runs: [String: CodeJSONValue] = [:]
         var runtimeRequests: [String: CodeJSONValue] = [:]
         var runtimeItems = T3RuntimeItemIndex()
+        var asyncAnswers = T3AsyncAnswerIndex()
         var approvals: [String: T3Mapping.ApprovalContext] = [:]
         var consumers: [UUID: AsyncThrowingStream<CodeSSEEvent, Error>.Continuation] = [:]
         var serverSequence = 0
@@ -1520,6 +1521,7 @@ actor T3CodeBackend {
         }
         T3TurnItemOrder.upsert(item, items: &state.items, order: &state.order)
         state.runtimeItems.replace(id: id, previous: old, current: item)
+        state.asyncAnswers.replace(itemID: id, previous: old, current: item)
         indexUserItem(item, state: &state)
     }
 
@@ -1543,7 +1545,7 @@ actor T3CodeBackend {
             return
         }
         var pending: [(String, [String: CodeJSONValue])] = []
-        var didReceiveSnapshot = false
+        var needsTimelineSync = false
         var queueMayHaveChanged = false
         var projectedItem: CodeTimelineItem?
 
@@ -1570,10 +1572,12 @@ actor T3CodeBackend {
             )
             state.userItemByMessageID.removeAll(keepingCapacity: true)
             state.runtimeItems.reset()
+            state.asyncAnswers = T3AsyncAnswerIndex()
             for id in state.order {
                 let item = state.items[id]
                 indexUserItem(item, state: &state)
                 state.runtimeItems.replace(id: id, previous: nil, current: item)
+                state.asyncAnswers.replace(itemID: id, previous: nil, current: item)
             }
             state.messages.removeAll()
             state.plans.removeAll()
@@ -1593,7 +1597,7 @@ actor T3CodeBackend {
             }
             refreshApprovals(&state, threadId: threadId)
             state.status = statusSnapshot(threadId: threadId, state: state)
-            didReceiveSnapshot = true
+            needsTimelineSync = true
             queueMayHaveChanged = true
 
         case "text-delta":
@@ -1648,10 +1652,28 @@ actor T3CodeBackend {
             case "turn-item.updated":
                 guard let payload else { break }
                 let previousItem = payload.t3String("id").flatMap { state.items[$0] }
+                var affectedAnswers: Set<String> = []
+                if let id = T3AsyncAnswerIndex.questionAnswerMessageID(previousItem) { affectedAnswers.insert(id) }
+                if let id = T3AsyncAnswerIndex.questionAnswerMessageID(payload) { affectedAnswers.insert(id) }
+                let observedAnswers = knownAsyncAnswers(affectedAnswers, in: state)
+                let previousBindings = asyncAnswerBindings(observedAnswers, in: state)
+                let wasFolded = isFoldedAsyncAnswer(
+                    T3AsyncAnswerIndex.userTurnMessageID(previousItem), runID: previousItem?.t3String("runId"), in: state
+                )
                 insert(payload, into: &state)
-                if hidesQueuedInput(payload, state: state, isTurnItem: true)
-                    || isDuplicateAsyncAnswerUserMessage(payload, in: state) { break }
-                if let previousItem,
+                if !observedAnswers.isEmpty, previousBindings != asyncAnswerBindings(observedAnswers, in: state) {
+                    // The card can resolve after its duplicate bubble was sent,
+                    // or a fresher result can move the answer to another run.
+                    needsTimelineSync = true
+                }
+                if hidesQueuedInput(payload, state: state, isTurnItem: true) { break }
+                if isFoldedAsyncAnswer(
+                    T3AsyncAnswerIndex.userTurnMessageID(payload), runID: payload.t3String("runId"), in: state
+                ) {
+                    if previousItem != nil && !wasFolded { needsTimelineSync = true }
+                    break
+                }
+                if !needsTimelineSync, let previousItem,
                    let id = payload.t3String("id"),
                    let itemType = payload.t3String("type"),
                    (itemType == "assistant_message" || itemType == "reasoning"),
@@ -1660,7 +1682,7 @@ actor T3CodeBackend {
                         itemType == "reasoning" ? "thinking_delta" : "text_delta",
                         ["messageId": .string(id), "delta": .string(delta)]
                     ))
-                } else if let entry = timelineEntry(payload, threadId: threadId, state: state) {
+                } else if !needsTimelineSync, let entry = timelineEntry(payload, threadId: threadId, state: state) {
                     projectedItem = entry.item
                     projectedItem?.ordinal = entry.ordinal
                     pending.append(("timeline_item", [:]))
@@ -1704,6 +1726,7 @@ actor T3CodeBackend {
                 let hasItem = state.userItemByMessageID[id] != nil
                 if payload.t3String("role") == "user", !hasItem,
                    !state.queuedMessageIDs.contains(id), !hidesQueuedInput(payload, state: state, isTurnItem: false),
+                   !isFoldedAsyncAnswer(T3AsyncAnswerIndex.asyncMessageID(id), runID: payload.t3String("runId"), in: state),
                    let entry = T3Mapping.messageEntry(payload, engine: engineName(threadId: threadId, state: state)) {
                     projectedItem = entry.item
                     projectedItem?.ordinal = entry.ordinal
@@ -1770,6 +1793,7 @@ actor T3CodeBackend {
                     if wasQueued, !queued, payload.t3String("status") != "cancelled",
                        let messageID = payload.t3String("userMessageId"),
                        let itemID = state.userItemByMessageID[messageID], let item = state.items[itemID],
+                       !isFoldedAsyncAnswer(T3AsyncAnswerIndex.userTurnMessageID(item), runID: item.t3String("runId"), in: state),
                        let entry = timelineEntry(item, threadId: threadId, state: state) {
                         projectedItem = entry.item
                         pending.append(("timeline_item", [:]))
@@ -1819,13 +1843,13 @@ actor T3CodeBackend {
             let next = T3Mapping.queuedRuns(runs: queued, messages: state.messages)
             if next != state.queuedRuns {
                 state.queuedRuns = next
-                if !didReceiveSnapshot { pending.append(("queue_changed", [:])) }
+                if !needsTimelineSync { pending.append(("queue_changed", [:])) }
             }
         }
 
         threadStreams[threadId] = state
         if state.hasSnapshot { resumeThreadWaiters(for: threadId) }
-        if didReceiveSnapshot { emitTimelineSync(threadId: threadId, state: state) }
+        if needsTimelineSync { emitTimelineSync(threadId: threadId, state: state) }
         for (type, data) in pending {
             emit(threadId: threadId, type: type, data: data,
                  item: type == "timeline_item" ? projectedItem : nil,
@@ -1988,19 +2012,18 @@ actor T3CodeBackend {
         )
     }
 
-    private func isDuplicateAsyncAnswerUserMessage(_ item: CodeJSONValue, in state: ThreadStream) -> Bool {
-        guard item.t3String("type") == "user_message",
-              let msgId = item.t3String("messageId"),
-              msgId.hasPrefix("async-answer:") else {
-            return false
-        }
-        let reqId = String(msgId.dropFirst("async-answer:".count))
-        let runId = item.t3String("runId")
-        return state.items.values.contains { candidate in
-            candidate.t3String("type") == "user_input_request"
-                && candidate.field("questionAnswer")?.t3String("requestId") == reqId
-                && (runId == nil || candidate.t3String("runId") == runId)
-        }
+    private func knownAsyncAnswers(_ keys: Set<String>, in state: ThreadStream) -> Set<String> {
+        Set(keys.filter { state.userItemByMessageID[$0] != nil || state.messages[$0] != nil })
+    }
+
+    private func asyncAnswerBindings(_ keys: Set<String>, in state: ThreadStream) -> [String: T3AsyncAnswerIndex.Run] {
+        state.asyncAnswers.bindings(for: keys, items: state.items, order: state.order)
+    }
+
+    private func isFoldedAsyncAnswer(_ messageID: String?, runID: String?, in state: ThreadStream) -> Bool {
+        guard let messageID, state.asyncAnswers.hasAssociations,
+              let binding = asyncAnswerBindings([messageID], in: state)[messageID] else { return false }
+        return binding.id == runID
     }
 
     private func timelineItems(
@@ -2018,20 +2041,18 @@ actor T3CodeBackend {
         let selection = threadRow(threadId)?.field("modelSelection")
             ?? state.projection?.field("thread")?.field("modelSelection")
         let model = T3Mapping.modelFullId(selection: selection)
-        var asyncAnswerRuns: [String: String] = [:]
-        for item in state.items.values {
-            if item.t3String("type") == "user_input_request",
-               let reqId = item.field("questionAnswer")?.t3String("requestId"),
-               let runId = item.t3String("runId") {
-                asyncAnswerRuns["async-answer:\(reqId)"] = runId
-            }
-        }
-        return (ids ?? state.order[...]).compactMap { id in
+        let orderedIDs = ids ?? state.order[...]
+        // Paging a settled prefix reads only the answer links that occur in
+        // that prefix. An ordinary thread without answers needs no extra pass.
+        let folded: [String: T3AsyncAnswerIndex.Run] = if state.asyncAnswers.hasAssociations {
+            asyncAnswerBindings(Set(orderedIDs.lazy.compactMap {
+                T3AsyncAnswerIndex.userTurnMessageID(state.items[$0])
+            }), in: state)
+        } else { [:] }
+        return orderedIDs.compactMap { id in
             guard let item = state.items[id], !hidesQueuedInput(item, state: state, isTurnItem: true) else { return nil }
-            if item.t3String("type") == "user_message",
-               let msgId = item.t3String("messageId"),
-               let answeredRunId = asyncAnswerRuns[msgId],
-               answeredRunId == item.t3String("runId") {
+            if !folded.isEmpty, let msgId = T3AsyncAnswerIndex.userTurnMessageID(item),
+               let binding = folded[msgId], binding.id == item.t3String("runId") {
                 return nil
             }
             return T3Mapping.timelineEntry(item, model: model, engine: engine, plans: state.plans)?.item
@@ -3304,13 +3325,20 @@ actor T3CodeBackend {
         let hasMore = page.t3Bool("hasMoreHistory") ?? (nextCursor != nil)
         if hasMore && (nextCursor == nil || nextCursor == cursor) { throw T3CodeError.invalidResponse }
         guard var state = threadStreams.removeValue(forKey: sessionId) else { throw T3CodeError.disconnected }
-        let added = T3TurnItemOrder.mergePage(
-            pageItems.map { $0.field("item") ?? $0 }, items: &state.items, order: &state.order
-        )
+        let rawPageItems = pageItems.map { $0.field("item") ?? $0 }
+        let affectedAnswers = Set(rawPageItems.compactMap { item -> String? in
+            guard let key = T3AsyncAnswerIndex.questionAnswerMessageID(item),
+                  let id = item.t3String("id"), state.items[id] == nil else { return nil }
+            return key
+        })
+        let observedAnswers = knownAsyncAnswers(affectedAnswers, in: state)
+        let previousBindings = asyncAnswerBindings(observedAnswers, in: state)
+        let added = T3TurnItemOrder.mergePage(rawPageItems, items: &state.items, order: &state.order)
         for id in added {
             let item = state.items[id]
             indexUserItem(item, state: &state)
             state.runtimeItems.replace(id: id, previous: nil, current: item)
+            state.asyncAnswers.replace(itemID: id, previous: nil, current: item)
         }
         for message in page.t3Array("messages") {
             if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }
@@ -3318,6 +3346,11 @@ actor T3CodeBackend {
         state.historyCursor = hasMore ? nextCursor : nil
         state.hasMoreHistory = hasMore
         threadStreams[sessionId] = state
+        if !observedAnswers.isEmpty, previousBindings != asyncAnswerBindings(observedAnswers, in: state) {
+            // The loaded question can now fold a duplicate already visible
+            // in the current timeline, which a simple prefix cannot delete.
+            emitTimelineSync(threadId: sessionId, state: state)
+        }
         return (
             historyRows(threadId: sessionId, state: state, oldestVisibleID: oldestVisibleID, added: added),
             state.hasMoreHistory

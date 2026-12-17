@@ -114,6 +114,7 @@ struct T3TransportChecks {
         fileScopeBoundaries()
         try modelWirePolicy()
         runtimeItemIndexPolicy()
+        asyncAnswerIndexPolicy()
         try approvalReplyPolicy()
         try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
@@ -204,6 +205,60 @@ struct T3TransportChecks {
         update("later", item("later", "r2"))
         precondition(lookup("request-4099") == nil)
         precondition(lookup("r2") == items["later"])
+    }
+
+    private static func asyncAnswerIndexPolicy() {
+        func question(_ id: String, _ request: String, _ run: String?, offset: Int,
+                      value: CodeJSONValue = .string("selected")) -> CodeJSONValue {
+            .object([
+                "id": .string(id), "type": .string("user_input_request"),
+                "ordinal": .int(offset), "runId": run.map(CodeJSONValue.string) ?? .null,
+                "questionAnswer": .object(["requestId": .string(request), "answers": .object(["one": value])]),
+            ])
+        }
+
+        var index = T3AsyncAnswerIndex()
+        var items: [String: CodeJSONValue] = [:]
+        var ordered: [String] = []
+        func update(_ current: CodeJSONValue) {
+            let id = current.t3String("id")!, old = items[id]
+            T3TurnItemOrder.upsert(current, items: &items, order: &ordered)
+            index.replace(itemID: id, previous: old, current: current)
+        }
+        func bindings(_ keys: Set<String>) -> [String: T3AsyncAnswerIndex.Run] {
+            index.bindings(for: keys, items: items, order: ordered)
+        }
+        precondition(!index.hasAssociations)
+        update(question("first", "same", "r1", offset: 1))
+        update(question("nil", "no-run", nil, offset: 2))
+        update(question("blank", "blank", "r1", offset: 3, value: .string("")))
+        update(question("null", "not-answered", nil, offset: 4, value: .null))
+        precondition(bindings(["async-answer:same", "async-answer:no-run", "async-answer:blank", "async-answer:not-answered"])
+                     == ["async-answer:same": .init(id: "r1"), "async-answer:no-run": .init(id: nil),
+                         "async-answer:blank": .init(id: "r1")])
+        update(question("second", "same", "r2", offset: 8))
+        update(question("old", "same", "older", offset: 5))
+        precondition(bindings(["async-answer:same"])["async-answer:same"]?.id == "r2")
+        update(question("second", "changed", "r2", offset: 8))
+        precondition(bindings(["async-answer:same", "async-answer:changed"]) ==
+                     ["async-answer:same": .init(id: "older"), "async-answer:changed": .init(id: "r2")])
+        update(question("old", "same", "older", offset: 0))
+        precondition(bindings(["async-answer:same"])["async-answer:same"]?.id == "r1")
+
+        for n in 0..<4_100 { update(question("question-\(n)", "req-\(n)", "run-\(n)", offset: n + 10)) }
+        let keys = Set((4_060..<4_100).map { "async-answer:req-\($0)" } + ["async-answer:no-run", "async-answer:missing"])
+        var reference: [String: T3AsyncAnswerIndex.Run] = [:]
+        for id in ordered {
+            if let row = items[id], let key = T3AsyncAnswerIndex.questionAnswerMessageID(row), keys.contains(key) {
+                reference[key] = .init(id: row.t3String("runId"))
+            }
+        }
+        precondition(bindings(keys) == reference && reference.count == 41)
+        index = T3AsyncAnswerIndex()
+        ordered.removeAll()
+        items.removeAll()
+        precondition(bindings(keys).isEmpty && !index.hasAssociations)
+        print("async answer lookup: authoritative order, unanswered content, move, ambiguity, cap and reset passed")
     }
 
     private static func warmShellReplay() throws {
