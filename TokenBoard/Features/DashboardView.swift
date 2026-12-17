@@ -14,6 +14,7 @@ struct DashboardView: View {
     var onOpenSidebar: (() -> Void)? = nil
     @State private var detailPeriod: UsagePeriod?
     @State private var showsPricingPage = false
+    @State private var pricingInitialTab: ModelPricingView.PageTab = .prices
     @State private var showsSourcesSheet = false
     @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
     @Environment(\.dismiss) private var dismiss
@@ -88,7 +89,8 @@ struct DashboardView: View {
                             } else {
                                 Button {
                                     ClaudeHaptics.impact()
-                                    showsSourcesSheet = true
+                                    pricingInitialTab = .sources
+                                    showsPricingPage = true
                                 } label: {
                                     HStack(spacing: 10) {
                                         ClaudeGlyph.plus.sized(18)
@@ -154,8 +156,9 @@ struct DashboardView: View {
             if let onOpenSidebar {
                 ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true) {
                     if stage != .unpaired && stage != .directOnly {
-                        ClaudeCircleIconButton(accessibilityLabel: "模型价格") {
+                        ClaudeCircleIconButton(accessibilityLabel: "价格与来源") {
                             ClaudeHaptics.impact()
+                            pricingInitialTab = .prices
                             showsPricingPage = true
                         } label: {
                             ClaudeGlyph.bill.sized(20)
@@ -224,7 +227,7 @@ struct DashboardView: View {
             UsageView(store: store, initialPeriod: selectedPeriod)
         }
         .navigationDestination(isPresented: $showsPricingPage) {
-            ModelPricingView(dashboardStore: store)
+            ModelPricingView(dashboardStore: store, initialTab: pricingInitialTab)
         }
         .accessibilityIdentifier("overview.screen")
         }

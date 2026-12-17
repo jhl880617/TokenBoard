@@ -2,6 +2,9 @@ import SwiftUI
 
 struct BalanceSourcesSheet: View {
     let dashboardStore: DashboardStore
+    var embedded: Bool = false
+    var addTrigger: Int = 0
+    var refreshTrigger: Int = 0
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -40,107 +43,127 @@ struct BalanceSourcesSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.destructive)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                ClaudePalette.destructive.opacity(0.08),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            )
-                            .padding(.bottom, 14)
-                    }
-
-                    if isLoading && payload == nil && localSources.isEmpty {
-                        VStack(spacing: 14) {
-                            ProgressView()
-                            Text("正在读取余额与订阅来源…")
-                                .font(BoardFont.sans(13))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 180)
-                    } else {
-                        if let proxy = payload?.detectedLocalProxy {
-                            ClaudeSectionHeader(title: "自动探测 · 本地反代", leading: 4, top: 8, bottom: 8)
-                            detectedProxyCard(proxy)
-                        }
-
-                        ClaudeSectionHeader(title: "已添加的余额与订阅", leading: 4, top: 20, bottom: 8)
-                        sourcesCard
-
-                        Button {
-                            ClaudeHaptics.impact()
-                            showsEditor = true
-                        } label: {
-                            Label { Text("添加 API 余额或机场订阅") } icon: { ClaudeGlyph.plus.sized(15) }
-                                .font(BoardFont.sans(15.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .background(BoardTheme.accent, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 20)
-
-                        Text("机场订阅由手机直接读取（链接只存本机钥匙串），不再经过 Mac；DeepSeek、OpenAI、OpenRouter、New API / One API 中转站仍由 Mac 探测端点与币种。支持扫码解析 Clash 订阅。")
-                            .font(BoardFont.sans(12.5))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .padding(.horizontal, 6)
+        Group {
+            if embedded {
+                sourcesBodyContent
+            } else {
+                NavigationStack {
+                    ScrollView {
+                        sourcesBodyContent
+                            .padding(.horizontal, 20)
                             .padding(.top, 12)
+                            .padding(.bottom, 32)
+                    }
+                    .background(ClaudePalette.canvas.ignoresSafeArea())
+                    .appTitledHeader("余额与订阅来源") {
+                        AppHeaderCircleButton(glyph: .plus, label: "新增来源") { showsEditor = true }
+                    }
+                    .refreshable { await refreshEverything() }
+                }
+            }
+        }
+        .task { await loadSources() }
+        .onChange(of: addTrigger) { _, newValue in
+            guard newValue > 0 else { return }
+            showsEditor = true
+        }
+        .onChange(of: refreshTrigger) { _, newValue in
+            guard newValue > 0 else { return }
+            Task { await refreshEverything() }
+        }
+        .sheet(isPresented: $showsEditor) {
+            BalanceSourceEditorSheet(
+                onSaved: {
+                    Task { await refreshEverything() }
+                }
+            )
+            .environment(\.colorScheme, colorScheme)
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(32)
+            .presentationDragIndicator(.hidden)
+            .presentationBackground(ClaudePalette.canvas)
+        }
+        .confirmationDialog(
+            "删除来源？",
+            isPresented: Binding(
+                get: { pendingDeletion != nil },
+                set: { if !$0 { pendingDeletion = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeletion
+        ) { pending in
+            Button("删除「\(pending.name)」", role: .destructive) {
+                pendingDeletion = nil
+                Task {
+                    switch pending {
+                    case .local(let source): await deleteLocal(source)
+                    case .remote(let item): await deleteRemote(item.id)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .padding(.bottom, 32)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
-            .appTitledHeader("余额与订阅来源") {
-                AppHeaderCircleButton(glyph: .plus, label: "新增来源") { showsEditor = true }
+            Button("取消", role: .cancel) {
+                pendingDeletion = nil
             }
-            .task { await loadSources() }
-            .refreshable { await refreshEverything() }
-            .sheet(isPresented: $showsEditor) {
-                BalanceSourceEditorSheet(
-                    onSaved: {
-                        Task { await refreshEverything() }
-                    }
-                )
-                .environment(\.colorScheme, colorScheme)
-                .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
-                .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+        } message: { pending in
+            Text(pending.isLocal
+                 ? "删除后将从本机钥匙串移除订阅链接与最近一次流量记录。"
+                 : "删除后将清除保存的凭据与余额记录。")
+        }
+    }
+
+    private var sourcesBodyContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.destructive)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        ClaudePalette.destructive.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .padding(.bottom, 14)
             }
-            .confirmationDialog(
-                "删除来源？",
-                isPresented: Binding(
-                    get: { pendingDeletion != nil },
-                    set: { if !$0 { pendingDeletion = nil } }
-                ),
-                titleVisibility: .visible,
-                presenting: pendingDeletion
-            ) { pending in
-                Button("删除「\(pending.name)」", role: .destructive) {
-                    pendingDeletion = nil
-                    Task {
-                        switch pending {
-                        case .local(let source): await deleteLocal(source)
-                        case .remote(let item): await deleteRemote(item.id)
-                        }
-                    }
+
+            if isLoading && payload == nil && localSources.isEmpty {
+                VStack(spacing: 14) {
+                    ProgressView()
+                    Text("正在读取余额与订阅来源…")
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
                 }
-                Button("取消", role: .cancel) {
-                    pendingDeletion = nil
+                .frame(maxWidth: .infinity, minHeight: 180)
+            } else {
+                if let proxy = payload?.detectedLocalProxy {
+                    ClaudeSectionHeader(title: "自动探测 · 本地反代", leading: 4, top: 8, bottom: 8)
+                    detectedProxyCard(proxy)
                 }
-            } message: { pending in
-                Text(pending.isLocal
-                     ? "删除后将从本机钥匙串移除订阅链接与最近一次流量记录。"
-                     : "删除后将清除保存的凭据与余额记录。")
+
+                ClaudeSectionHeader(title: "已添加的余额与订阅", leading: 4, top: embedded ? 12 : 20, bottom: 8)
+                sourcesCard
+
+                if !embedded {
+                    Button {
+                        ClaudeHaptics.impact()
+                        showsEditor = true
+                    } label: {
+                        Label { Text("添加 API 余额或机场订阅") } icon: { ClaudeGlyph.plus.sized(15) }
+                            .font(BoardFont.sans(15.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(BoardTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 20)
+                }
+
+                Text("机场订阅由手机直接读取（链接只存本机钥匙串），不再经过 Mac；DeepSeek、OpenAI、OpenRouter、New API / One API 中转站仍由 Mac 探测端点与币种。支持扫码解析 Clash 订阅。")
+                    .font(BoardFont.sans(12.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .padding(.horizontal, 6)
+                    .padding(.top, embedded ? 14 : 12)
             }
         }
     }
@@ -195,7 +218,7 @@ struct BalanceSourcesSheet: View {
         let rows = sourceRows
         return VStack(spacing: 0) {
             if rows.isEmpty {
-                Text("尚未添加外部 API 余额或机场订阅，点击下方按钮添加。")
+                Text(embedded ? "尚未添加外部 API 余额或机场订阅，点击右上角「+」添加。" : "尚未添加外部 API 余额或机场订阅，点击下方按钮添加。")
                     .font(BoardFont.sans(13.5))
                     .foregroundStyle(ClaudePalette.tertiaryInk)
                     .frame(maxWidth: .infinity, alignment: .leading)

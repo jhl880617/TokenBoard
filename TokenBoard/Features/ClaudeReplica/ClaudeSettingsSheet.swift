@@ -922,6 +922,7 @@ struct ClaudeConnectorsPage: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var lanURL = ConnectionSettings.lanURLText
+    @State private var lanHostURL = ConnectionSettings.lanHostURLText
     @State private var tailscaleURL = ConnectionSettings.tailscaleURLText
     @State private var tailscaleHostname = ConnectionSettings.tailscaleHostname
     @State private var tunnelURL = ConnectionSettings.tunnelURLText
@@ -931,7 +932,6 @@ struct ClaudeConnectorsPage: View {
 
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
-    @State private var showsBalanceSources = false
     @State private var showsAdvancedRoutes = false
     @State private var statusMessage: String?
     @State private var isTesting = false
@@ -940,15 +940,28 @@ struct ClaudeConnectorsPage: View {
     private let rowIconSize: CGFloat = 18
 
     private var canSaveAndTest: Bool {
-        let hasAnyURL = ![lanURL, tailscaleURL, tunnelURL, gatewayURL]
+        let hasAnyURL = ![lanURL, lanHostURL, tailscaleURL, tunnelURL, gatewayURL]
             .allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return hasAnyURL && !isTesting
     }
 
-    private var configuredGatewayRouteCount: Int {
-        [lanURL, tailscaleURL, tunnelURL, gatewayURL]
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .count
+    private var configuredGatewayTags: [String] {
+        var tags: [String] = []
+        if !lanURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { tags.append("局域网") }
+        if !lanHostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { tags.append(".local") }
+        if !tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { tags.append("Tailscale") }
+        if !tunnelURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { tags.append("公网隧道") }
+        if tags.isEmpty && !gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            tags.append(ConnectionSettings.routeLabel(for: gatewayURL))
+        }
+        return tags
+    }
+
+    private var gatewayRouteSummary: String {
+        if configuredGatewayTags.isEmpty {
+            return "未配置线路 · 点此手动填写"
+        }
+        return "已配置 \(configuredGatewayTags.joined(separator: " / "))"
     }
 
     var body: some View {
@@ -961,8 +974,6 @@ struct ClaudeConnectorsPage: View {
                     t3Section(top: 14)
                     gatewaySection(top: codeStore != nil ? 22 : 14)
                 }
-
-                usageSourcesSection
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -990,16 +1001,12 @@ struct ClaudeConnectorsPage: View {
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
-        .sheet(isPresented: $showsBalanceSources) {
-            BalanceSourcesSheet(dashboardStore: dashboardStore)
-                .environment(\.colorScheme, colorScheme)
-        }
     }
 
     @ViewBuilder
     private func t3Section(top: CGFloat) -> some View {
         if codeStore != nil {
-            ClaudeSectionHeader(title: "T3 主机", leading: 20, top: top, bottom: 10)
+            ClaudeSectionHeader(title: "T3 Code（编程会话）", leading: 20, top: top, bottom: 10)
             T3ConnectionCard {
                 codeStore?.notifyConfigurationChanged()
                 onConnectionSaved()
@@ -1010,7 +1017,7 @@ struct ClaudeConnectorsPage: View {
 
     private func gatewaySection(top: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ClaudeSectionHeader(title: "Mac 网关（用量与 Chat）", leading: 20, top: top, bottom: 10)
+            ClaudeSectionHeader(title: "Mac 守护服务（tbcode）", leading: 20, top: top, bottom: 10)
             pairingCard
 
             VStack(spacing: 0) {
@@ -1025,12 +1032,14 @@ struct ClaudeConnectorsPage: View {
                             .foregroundStyle(ClaudePalette.secondaryInk)
                             .frame(width: 24, height: 24)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("通道地址与访问凭据")
-                                .font(BoardFont.sans(15.5, weight: .medium))
+                            Text("连接线路与令牌")
+                                .font(BoardFont.sans(16, weight: .medium))
                                 .foregroundStyle(ClaudePalette.ink)
-                            Text(configuredGatewayRouteCount > 0 ? "已配置 \(configuredGatewayRouteCount) 条通道 · 点击编辑" : "手动填写局域网、Tailscale 或公网隧道")
+                            Text(gatewayRouteSummary)
                                 .font(BoardFont.sans(12.5))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                         Spacer(minLength: 8)
                         ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
@@ -1059,42 +1068,11 @@ struct ClaudeConnectorsPage: View {
                     .padding(.top, 8)
             }
 
-            Text("在 Mac 终端运行 `tbcode link` 可扫码一键配对；外网访问请开启 Tailscale 或填写公网隧道域名。")
+            Text("用于远程唤醒 T3 及同步本机服务。终端运行 tbcode link 扫码即可一次配置全部线路，系统自动按局域网 → Tailscale → 隧道优选。")
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.secondaryInk)
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
-        }
-    }
-
-    private var usageSourcesSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ClaudeSectionHeader(title: "用量来源", leading: 20, top: 22, bottom: 10)
-            Button {
-                ClaudeHaptics.impact()
-                showsBalanceSources = true
-            } label: {
-                HStack(spacing: 12) {
-                    ClaudeGlyph.creditCard.sized(rowIconSize)
-                        .foregroundStyle(BoardTheme.accent)
-                        .frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("余额与订阅来源")
-                            .font(BoardFont.sans(15.5, weight: .medium))
-                            .foregroundStyle(ClaudePalette.ink)
-                        Text("添加 API 余额（自动探测）或扫码导入机场订阅")
-                            .font(BoardFont.sans(12.5))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                    }
-                    Spacer(minLength: 8)
-                    ClaudeSettingsChevron()
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .claudeCard()
         }
     }
 
@@ -1110,10 +1088,10 @@ struct ClaudeConnectorsPage: View {
                         .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("扫码配对")
-                            .font(BoardFont.sans(15.5, weight: .medium))
+                        Text("扫码配对 Mac")
+                            .font(BoardFont.sans(16, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
-                        Text("对准 Mac 终端 `tbcode link` 二维码一键配对")
+                        Text("扫描终端 tbcode link 生成的二维码")
                             .font(BoardFont.sans(12.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
@@ -1137,10 +1115,10 @@ struct ClaudeConnectorsPage: View {
                         .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("链接配对")
-                            .font(BoardFont.sans(15.5, weight: .medium))
+                        Text("粘贴配对链接")
+                            .font(BoardFont.sans(16, weight: .medium))
                             .foregroundStyle(ClaudePalette.ink)
-                        Text("粘贴配对链接或 JSON 自动填入")
+                        Text("导入配对链接或 JSON 配置")
                             .font(BoardFont.sans(12.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
@@ -1158,15 +1136,13 @@ struct ClaudeConnectorsPage: View {
 
     private var routesAndTokenCardBody: some View {
         VStack(spacing: 0) {
-            fieldRow(title: "局域网", placeholder: "http://192.168.x.x:8766", text: $lanURL, secure: false)
+            fieldRow(title: "局域网 IP", placeholder: "http://192.168.x.x:8766", text: $lanURL, secure: false)
+            ClaudeDivider(leading: 20, trailing: 20)
+            fieldRow(title: "局域网域名", placeholder: "http://mac.local:8766", text: $lanHostURL, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
             fieldRow(title: "Tailscale", placeholder: "https://mac.ts.net 或 http://100.x:8766", text: $tailscaleURL, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
             fieldRow(title: "公网隧道", placeholder: "https://your-domain.example.com", text: $tunnelURL, secure: false)
-            ClaudeDivider(leading: 20, trailing: 20)
-            fieldRow(title: "兜底网关", placeholder: "留空自动按策略选用", text: $gatewayURL, secure: false)
-            ClaudeDivider(leading: 20, trailing: 20)
-            fieldRow(title: "Node 主机", placeholder: "mac-mini.tailnet.ts.net", text: $tailscaleHostname, secure: false)
             ClaudeDivider(leading: 20, trailing: 20)
             fieldRow(title: "访问令牌", placeholder: "Bearer Token", text: $gatewayToken, secure: true)
             ClaudeDivider(leading: 20, trailing: 20)
@@ -1179,7 +1155,7 @@ struct ClaudeConnectorsPage: View {
                             ProgressView().controlSize(.small)
                         }
                         Text(isTesting ? "正在保存并检测…" : "保存并测试连接")
-                            .font(BoardFont.sans(15.5, weight: .medium))
+                            .font(BoardFont.sans(16, weight: .medium))
                             .foregroundStyle(canSaveAndTest ? BoardTheme.accent : ClaudePalette.placeholderInk)
                     }
                     .frame(maxWidth: .infinity, minHeight: 48)
@@ -1197,7 +1173,7 @@ struct ClaudeConnectorsPage: View {
             Text(title)
                 .font(BoardFont.sans(15.5))
                 .foregroundStyle(ClaudePalette.ink)
-                .frame(width: 74, alignment: .leading)
+                .frame(width: 82, alignment: .leading)
             Group {
                 if secure {
                     SecureField(placeholder, text: text)
@@ -1217,6 +1193,7 @@ struct ClaudeConnectorsPage: View {
 
     private func applyImportedPairing(_ payload: ConnectionPairingPayload) {
         lanURL = ConnectionSettings.lanURLText
+        lanHostURL = ConnectionSettings.lanHostURLText
         tailscaleURL = ConnectionSettings.tailscaleURLText
         tailscaleHostname = ConnectionSettings.tailscaleHostname
         tunnelURL = ConnectionSettings.tunnelURLText
@@ -1240,6 +1217,7 @@ struct ClaudeConnectorsPage: View {
                 mode: .auto,
                 primaryURL: gatewayURL,
                 lanURL: lanURL,
+                lanHostURL: lanHostURL,
                 tailscaleURL: tailscaleURL,
                 tunnelURL: tunnelURL,
                 tailscaleHostname: tailscaleHostname,
@@ -1250,7 +1228,7 @@ struct ClaudeConnectorsPage: View {
             onConnectionSaved()
         } catch {
             isTesting = false
-            statusMessage = "保存失败：请确认至少填写一条合法 HTTP(S) 局域网 / Tailscale / 隧道地址及 32 位以上令牌。"
+            statusMessage = "保存失败：请确认至少填写一条合法的局域网 / Tailscale / 隧道地址及 32 位以上令牌。"
             return
         }
         Task { await testConnections() }
@@ -1264,19 +1242,18 @@ struct ClaudeConnectorsPage: View {
         _ = await (chatTask, usageTask, codeTask)
 
         isTesting = false
-        let chatOK = store.healthStatus?.ok == true
+        let gatewayOK = store.healthStatus?.ok == true
         let codeOK = codeStore?.hostStatus?.ok == true
-        let routeLabel = codeStore?.activeRouteLabel ?? "未检测"
-        let piReady = codeStore?.hostStatus?.engines.first(where: { $0.engine == "pi" })?.ready == true
+        let routeLabel = codeStore?.activeRouteLabel ?? "自动"
 
-        if chatOK && codeOK {
-            statusMessage = "连接成功 · 当前链路「\(routeLabel)」· 用量 / Chat / Pi Code(\(piReady ? "就绪" : "待检测"))均在线"
-        } else if chatOK {
-            statusMessage = "用量与 Chat 在线；Code 守护状态：\(codeStore?.statusError ?? "未返回主机状态")"
+        if gatewayOK && codeOK {
+            statusMessage = "连接成功 · 当前走「\(routeLabel)」"
+        } else if gatewayOK {
+            statusMessage = "Mac 守护服务在线；T3 状态：\(codeStore?.statusError ?? "未运行")"
         } else if codeOK {
-            statusMessage = "Code 主机已连通（「\(routeLabel)」）；用量/Chat 健康检查未通过，请确认隧道地址"
+            statusMessage = "T3 已连通（\(routeLabel)）；Mac 守护服务未响应，请检查 tbcode 是否运行"
         } else {
-            statusMessage = "已保存三路配置，但暂未连通，请确认 Mac 守护进程运行中且设备可访问"
+            statusMessage = "配置已保存，但暂未连通，请确认 Mac 上的 tbcode 正在运行"
         }
         if let warning = ConnectionSettings.sharedStoreWarning {
             statusMessage = (statusMessage.map { $0 + "；" } ?? "") + warning

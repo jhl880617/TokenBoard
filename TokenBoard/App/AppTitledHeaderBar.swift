@@ -34,34 +34,28 @@ struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
     }
 }
 
-/// 渐进式顶栏模糊背景（对齐 iOS 26 ChatGPT / Gemini：顶部柔和模糊 + 轻微画布渐变过渡，避免硬切实色遮挡）。
+/// 渐进式顶栏渐变遮罩（配合 iOS 26 原生 `.scrollEdgeEffectStyle(.soft, for: .top)` 使用）。
+/// 不叠加 `.ultraThinMaterial`，避免深色/浅色模式、降低透明度、降低白点值或增强对比度下 Material 材质自带的亮度/色偏在画布顶部产生灰雾横带。
 struct ClaudeProgressiveHeaderBlur: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .white, location: 0),
-                            .init(color: .white, location: 0.58),
-                            .init(color: .white.opacity(0.65), location: 0.78),
-                            .init(color: .clear, location: 1)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-            LinearGradient(
-                stops: [
-                    .init(color: ClaudePalette.canvas.opacity(0.88), location: 0),
-                    .init(color: ClaudePalette.canvas.opacity(0.55), location: 0.58),
-                    .init(color: ClaudePalette.canvas.opacity(0.18), location: 0.82),
-                    .init(color: ClaudePalette.canvas.opacity(0), location: 1)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+        Group {
+            if reduceTransparency {
+                ClaudePalette.canvas
+            } else {
+                LinearGradient(
+                    stops: [
+                        .init(color: ClaudePalette.canvas.opacity(0.96), location: 0.0),
+                        .init(color: ClaudePalette.canvas.opacity(0.86), location: 0.42),
+                        .init(color: ClaudePalette.canvas.opacity(0.58), location: 0.68),
+                        .init(color: ClaudePalette.canvas.opacity(0.22), location: 0.86),
+                        .init(color: ClaudePalette.canvas.opacity(0.0), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
         }
         .accessibilityHidden(true)
     }

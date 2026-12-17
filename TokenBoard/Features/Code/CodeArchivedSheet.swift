@@ -7,21 +7,32 @@ struct CodeArchivedSheet: View {
     @State private var restoring: String?
 
     private var archived: [CodeSessionSummary] { store.archivedSessions }
+    private var isConnected: Bool { store.linkPhase.isConnected }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 1) {
-                    ForEach(archived) { session in
-                        row(session)
+                if isConnected {
+                    LazyVStack(spacing: 1) {
+                        ForEach(archived) { session in
+                            row(session)
+                        }
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
-                if archived.isEmpty {
+                if !isConnected {
+                    ClaudeEmptyStateView(
+                        icon: .wifi,
+                        title: "未连接 T3",
+                        message: "请先在 Mac 上启动 T3 Code 并建立连接后再查看已归档会话。",
+                        style: .plain
+                    )
+                    .padding(.horizontal, 20)
+                } else if archived.isEmpty {
                     ClaudeEmptyStateView(
                         icon: .archive,
                         title: "暂无已归档的会话",
@@ -34,7 +45,10 @@ struct CodeArchivedSheet: View {
             .appTitledHeader("已归档", leadingLabel: "关闭已归档") { EmptyView() }
         }
         .presentationBackground(ClaudePalette.canvas)
-        .task { await store.loadArchivedSessions() }
+        .task {
+            guard isConnected else { return }
+            await store.loadArchivedSessions()
+        }
     }
 
     private func row(_ session: CodeSessionSummary) -> some View {

@@ -1,12 +1,29 @@
 import SwiftUI
 
 struct ModelPricingView: View {
+    enum PageTab: String, CaseIterable, Identifiable {
+        case prices
+        case sources
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .prices: return "模型价格"
+            case .sources: return "余额与订阅"
+            }
+        }
+    }
+
     let dashboardStore: DashboardStore
+    var initialTab: PageTab = .prices
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
+    @State private var activeTab: PageTab = .prices
+    @State private var sourcesAddTrigger = 0
+    @State private var sourcesRefreshTrigger = 0
     @State private var payload: ModelPricesPayload? = ModelPricingClient.loadCachedSync()
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -149,33 +166,50 @@ struct ModelPricingView: View {
         ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.destructive)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                ClaudePalette.destructive.opacity(0.08),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            )
-                            .padding(.bottom, 16)
+                    Picker("", selection: $activeTab) {
+                        ForEach(PageTab.allCases) { tab in
+                            Text(tab.title).tag(tab)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.bottom, 16)
 
-                    if payload == nil && dashboardStore.snapshot?.isDemo == true {
-                        demoUnavailableCard
-                    } else {
-                        summaryBanner(fxUsdCny: payload?.fxUsdCny)
-                            .padding(.bottom, 12)
-
-                        if !unpricedList.isEmpty {
-                            ClaudeSectionHeader(title: "待填写价格", leading: 4, top: 14, bottom: 8)
-                            unpricedCard
+                    if activeTab == .prices {
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.destructive)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    ClaudePalette.destructive.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                )
+                                .padding(.bottom, 16)
                         }
 
-                        ClaudeSectionHeader(title: "自定义价格", leading: 4, top: 22, bottom: 8)
-                        customCard
+                        if payload == nil && dashboardStore.snapshot?.isDemo == true {
+                            demoUnavailableCard
+                        } else {
+                            summaryBanner(fxUsdCny: payload?.fxUsdCny)
+                                .padding(.bottom, 12)
+
+                            if !unpricedList.isEmpty {
+                                ClaudeSectionHeader(title: "待填写价格", leading: 4, top: 14, bottom: 8)
+                                unpricedCard
+                            }
+
+                            ClaudeSectionHeader(title: "自定义价格", leading: 4, top: 22, bottom: 8)
+                            customCard
+                        }
+                    } else {
+                        BalanceSourcesSheet(
+                            dashboardStore: dashboardStore,
+                            embedded: true,
+                            addTrigger: sourcesAddTrigger,
+                            refreshTrigger: sourcesRefreshTrigger
+                        )
                     }
                 }
                 .padding(.horizontal, 20)
@@ -192,20 +226,24 @@ struct ModelPricingView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: "模型价格", leading: .back { dismiss() }) {
-                ClaudeCircleIconButton(accessibilityLabel: "新增自定义价格") {
+            ClaudeFloatingHeaderBar(title: "价格与来源", leading: .back { dismiss() }) {
+                ClaudeCircleIconButton(accessibilityLabel: activeTab == .prices ? "新增自定义价格" : "新增余额或订阅来源") {
                     ClaudeHaptics.impact()
-                    editorTarget = PriceEditorDraft(
-                        provider: "antigravity",
-                        model: "",
-                        currency: "USD",
-                        input: "",
-                        output: "",
-                        cacheRead: "",
-                        cacheWrite: "",
-                        isNew: true,
-                        canDelete: false
-                    )
+                    if activeTab == .prices {
+                        editorTarget = PriceEditorDraft(
+                            provider: "antigravity",
+                            model: "",
+                            currency: "USD",
+                            input: "",
+                            output: "",
+                            cacheRead: "",
+                            cacheWrite: "",
+                            isNew: true,
+                            canDelete: false
+                        )
+                    } else {
+                        sourcesAddTrigger += 1
+                    }
                 } label: {
                     ClaudeGlyph.plus.sized(20)
                         .foregroundStyle(ClaudePalette.iconInk)
@@ -216,8 +254,17 @@ struct ModelPricingView: View {
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            activeTab = initialTab
+        }
         .task { await loadPrices() }
-        .refreshable { await loadPrices() }
+        .refreshable {
+            if activeTab == .prices {
+                await loadPrices()
+            } else {
+                sourcesRefreshTrigger += 1
+            }
+        }
         .sheet(item: $editorTarget) { target in
             ModelPriceEditorSheet(
                 draft: target,

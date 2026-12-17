@@ -911,31 +911,6 @@ struct ClaudeCodeModeView: View {
         } label: {
             Label("管理项目", image: "ClaudeIconFolder")
         }
-        Divider()
-        Button {
-            ClaudeHaptics.impact()
-            showsT3QRScanner = true
-        } label: {
-            Label("扫码配对 T3", image: "CodeMenuQR")
-        }
-        Button {
-            ClaudeHaptics.impact()
-            showsPairing = true
-        } label: {
-            Label("输入配对码", image: "ClaudeIconLink")
-        }
-        Button {
-            ClaudeHaptics.impact()
-            Task { await codeStore.refreshAll() }
-        } label: {
-            Label("刷新主机与会话", image: "ClaudeIconRegenerate")
-        }
-        Button {
-            ClaudeHaptics.impact()
-            openConnectors()
-        } label: {
-            Label("网络与配对设置", image: "ClaudeIconSliders")
-        }
     }
 
     @ViewBuilder

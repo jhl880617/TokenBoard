@@ -98,51 +98,66 @@ struct CodeWorkflowsSheet: View {
     @State private var busyQuestionIDs: Set<String> = []
     @State private var busyRunIDs: Set<String> = []
 
+    private var isConnected: Bool { store.linkPhase.isConnected }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let error = store.workflowError {
-                        Text(error)
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.destructive)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .claudeCard()
-                    }
+                if isConnected {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let error = store.workflowError {
+                            Text(error)
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.destructive)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .claudeCard()
+                        }
 
-                    if !store.workflowQuestions.isEmpty {
+                        if !store.workflowQuestions.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                sectionHeader("待你审批", count: store.workflowQuestions.count, tint: ClaudePalette.claudeCoral)
+                                ForEach(store.workflowQuestions) { question in
+                                    questionCard(question)
+                                }
+                            }
+                        }
+
                         VStack(alignment: .leading, spacing: 10) {
-                            sectionHeader("待你审批", count: store.workflowQuestions.count, tint: ClaudePalette.claudeCoral)
-                            ForEach(store.workflowQuestions) { question in
-                                questionCard(question)
+                            sectionHeader("工作流运行记录", count: store.workflowRuns.count, tint: ClaudePalette.secondaryInk)
+                            if store.workflowRuns.isEmpty {
+                                ClaudeEmptyStateView(
+                                    icon: .code,
+                                    title: "暂无工作流运行",
+                                    message: "在桌面端 T3 启动的工作流会自动同步到这里，你可以实时查看进度并处理人工审批。",
+                                    style: .plain
+                                )
+                                .padding(.top, 20)
+                            } else {
+                                ForEach(store.workflowRuns) { run in
+                                    runCard(run)
+                                }
                             }
                         }
                     }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        sectionHeader("工作流运行记录", count: store.workflowRuns.count, tint: ClaudePalette.secondaryInk)
-                        if store.workflowRuns.isEmpty {
-                            ClaudeEmptyStateView(
-                                icon: .code,
-                                title: "暂无工作流运行",
-                                message: "在桌面端 T3 启动的工作流会自动同步到这里，你可以实时查看进度并处理人工审批。",
-                                style: .plain
-                            )
-                            .padding(.top, 20)
-                        } else {
-                            ForEach(store.workflowRuns) { run in
-                                runCard(run)
-                            }
-                        }
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
+            .overlay {
+                if !isConnected {
+                    ClaudeEmptyStateView(
+                        icon: .wifi,
+                        title: "未连接 T3",
+                        message: "请先在 Mac 上启动 T3 Code 并建立连接后再查看工作流运行与审批。",
+                        style: .plain
+                    )
+                    .padding(.horizontal, 20)
+                }
+            }
             .navigationTitle("工作流")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -152,6 +167,7 @@ struct CodeWorkflowsSheet: View {
                 }
             }
             .task {
+                guard isConnected else { return }
                 await store.observeWorkflows()
             }
             .sheet(item: Binding(

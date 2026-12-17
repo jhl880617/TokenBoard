@@ -881,6 +881,7 @@ struct ClaudeChatView: View {
             .padding(.horizontal, 16)
             .opacity(chatLanded ? 1 : 0)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .scrollPosition($transcriptPosition)
         .defaultScrollAnchor(.bottom, for: .initialOffset)

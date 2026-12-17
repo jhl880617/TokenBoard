@@ -25,8 +25,7 @@ enum T3CodeError: LocalizedError, Sendable {
         case .missingToken:
             return "缺少 T3 访问令牌，请重新配对。"
         case .httpStatus(let code, let detail):
-            if code == 401 || code == 403 { return "T3 鉴权失败（\(code)），请重新配对。" }
-            return detail.isEmpty ? "T3 请求失败（HTTP \(code)）" : detail
+            return T3ClientError.sanitizedHTTPMessage(code: code, detail: detail)
         case .invalidResponse:
             return "T3 返回格式异常"
         case .disconnected:
@@ -2359,6 +2358,78 @@ actor T3CodeBackend {
         ]
         for (key, value) in extra { payload[key] = value }
         _ = try await call("projects.mutate", payload: .object(payload))
+    }
+
+    struct T3DirectoryEntry: Identifiable, Sendable, Hashable {
+        let name: String
+        let fullPath: String
+        var id: String { fullPath }
+    }
+
+    struct T3BrowseResult: Sendable {
+        let parentPath: String
+        let entries: [T3DirectoryEntry]
+    }
+
+    func browseDirectory(partialPath: String, cwd: String? = nil) async throws -> T3BrowseResult {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "partialPath": .string(partialPath),
+        ]
+        if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["cwd"] = .string(cwd)
+        }
+        let result = try await call("filesystem.browse", payload: .object(payload))
+        let parentPath = result.t3String("parentPath") ?? partialPath
+        let entries: [T3DirectoryEntry] = result.t3Array("entries").compactMap { item in
+            guard let name = item.t3String("name"),
+                  let fullPath = item.t3String("fullPath") else { return nil }
+            return T3DirectoryEntry(name: name, fullPath: fullPath)
+        }
+        return T3BrowseResult(parentPath: parentPath, entries: entries)
+    }
+
+    func createNewProject(name: String) async throws -> String {
+        try await ensureConnected()
+        let result = try await call(
+            "projects.createNew",
+            payload: .object([
+                "name": .string(name),
+            ])
+        )
+        return result.t3String("projectId") ?? UUID().uuidString
+    }
+
+    func startProjectClone(
+        title: String,
+        destinationPath: String,
+        remoteUrl: String? = nil,
+        provider: String? = nil,
+        repository: String? = nil,
+        cloneProtocol: String? = nil
+    ) async throws -> String {
+        try await ensureConnected()
+        let id = UUID().uuidString
+        var payload: [String: CodeJSONValue] = [
+            "projectId": .string(id),
+            "title": .string(title),
+            "createdAt": .string(ISO8601DateFormatter().string(from: Date())),
+            "destinationPath": .string(destinationPath),
+        ]
+        if let remoteUrl, !remoteUrl.isEmpty {
+            payload["remoteUrl"] = .string(remoteUrl)
+        }
+        if let provider, !provider.isEmpty {
+            payload["provider"] = .string(provider)
+        }
+        if let repository, !repository.isEmpty {
+            payload["repository"] = .string(repository)
+        }
+        if let cloneProtocol, !cloneProtocol.isEmpty {
+            payload["protocol"] = .string(cloneProtocol)
+        }
+        let result = try await call("projectClone.start", payload: .object(payload))
+        return result.t3String("projectId") ?? id
     }
 
     func createProject(title: String, workspaceRoot: String) async throws -> String {

@@ -2174,6 +2174,59 @@ final class CodeStore {
         }
     }
 
+    func browseDirectories(partialPath: String) async throws -> T3CodeBackend.T3BrowseResult {
+        try await T3CodeBackend.shared.browseDirectory(partialPath: partialPath)
+    }
+
+    @discardableResult
+    func createNewProject(name: String) async -> Bool {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            sessionError = "请输入项目名称。"
+            return false
+        }
+        do {
+            _ = try await T3CodeBackend.shared.createNewProject(name: cleanName)
+            await refreshAll(silent: true)
+            return true
+        } catch {
+            sessionError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func cloneProject(
+        title: String,
+        destinationPath: String,
+        remoteUrl: String? = nil,
+        provider: String? = nil,
+        repository: String? = nil,
+        cloneProtocol: String? = nil
+    ) async -> Bool {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDest = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanDest.isEmpty else {
+            sessionError = "请先填写仓库信息并选择保存目录。"
+            return false
+        }
+        do {
+            _ = try await T3CodeBackend.shared.startProjectClone(
+                title: cleanTitle,
+                destinationPath: cleanDest,
+                remoteUrl: remoteUrl,
+                provider: provider,
+                repository: repository,
+                cloneProtocol: cloneProtocol
+            )
+            await refreshAll(silent: true)
+            return true
+        } catch {
+            sessionError = error.localizedDescription
+            return false
+        }
+    }
+
     @discardableResult
     func createProject(title: String, path: String) async -> Bool {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)

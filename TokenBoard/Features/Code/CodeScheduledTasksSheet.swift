@@ -8,28 +8,40 @@ struct CodeScheduledTasksSheet: View {
     @State private var editing: CodeScheduledTask?
     @State private var showingEditor = false
 
+    private var isConnected: Bool { store.linkPhase.isConnected }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(spacing: 10) {
-                    if let error = store.scheduledTaskError, !error.isEmpty {
-                        Text(T3ClientError.sanitizeText(error))
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.destructive)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                            .background(ClaudePalette.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                if isConnected {
+                    LazyVStack(spacing: 10) {
+                        if let error = store.scheduledTaskError, !error.isEmpty {
+                            Text(T3ClientError.sanitizeText(error))
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.destructive)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(ClaudePalette.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        ForEach(store.scheduledTasks) { task in
+                            card(task)
+                        }
                     }
-                    ForEach(store.scheduledTasks) { task in
-                        card(task)
-                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
             }
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .overlay {
-                if store.scheduledTasks.isEmpty && store.scheduledTaskError == nil {
+                if !isConnected {
+                    ClaudeEmptyStateView(
+                        icon: .wifi,
+                        title: "未连接 T3",
+                        message: "请先在 Mac 上启动 T3 Code 并建立连接后再查看或管理定时任务。",
+                        style: .plain
+                    )
+                    .padding(.horizontal, 20)
+                } else if store.scheduledTasks.isEmpty && store.scheduledTaskError == nil {
                     ClaudeEmptyStateView(
                         icon: .history,
                         title: "暂无定时任务",
@@ -41,10 +53,14 @@ struct CodeScheduledTasksSheet: View {
             }
             .appTitledHeader("定时任务", leadingLabel: "关闭定时任务") {
                 Button("新建") { editing = nil; showingEditor = true }
+                    .disabled(!isConnected)
             }
         }
         .presentationBackground(ClaudePalette.canvas)
-        .task(id: store.configurationVersion) { await store.observeScheduledTasks() }
+        .task(id: store.configurationVersion) {
+            guard isConnected else { return }
+            await store.observeScheduledTasks()
+        }
         .sheet(isPresented: $showingEditor) {
             ScheduleEditor(store: store, original: editing)
         }

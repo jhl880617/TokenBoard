@@ -332,6 +332,7 @@ struct T3ConnectionCard: View {
     @State private var showsPairing = false
     @State private var showsScanner = false
     @State private var showsScopes = false
+    @State private var showsRoutes = false
     @State private var draft: T3RouteDraft?
     @State private var errorMessage: String?
 
@@ -347,13 +348,26 @@ struct T3ConnectionCard: View {
 
     private var isConnected: Bool { snapshot?.isConnected ?? false }
 
+    private var activeRoute: T3RouteState? {
+        routes.first(where: \.isActive)
+    }
+
     private var activeRouteURL: String? {
-        routes.first(where: \.isActive)?.route.url ?? snapshot?.activeURL
+        activeRoute?.route.url ?? snapshot?.activeURL
+    }
+
+    private var compactServerVersion: String? {
+        let raw = T3Settings.serverVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if let range = raw.range(of: #"-nightly\.\d+\.\d+"#, options: .regularExpression) {
+            return "v" + raw.replacingCharacters(in: range, with: "-nightly")
+        }
+        return raw.hasPrefix("v") ? raw : "v\(raw)"
     }
 
     private var statusText: String {
         if !isConfigured { return "尚未配对" }
-        if isReconnecting { return "正在重连" }
+        if isReconnecting { return "连接中" }
         return isConnected ? "已连接" : "未连接"
     }
 
@@ -364,20 +378,44 @@ struct T3ConnectionCard: View {
     }
 
     private var subtitle: String {
-        if !isConfigured { return "扫码或输入一次性配对码连接 Mac" }
-        if isReconnecting { return "正在按顺序尝试全部线路" }
-        if isConnected, let activeRouteURL { return "正在使用 \(activeRouteURL)" }
-        if let error = snapshot?.lastError { return error }
-        return "点「重新连接」按顺序试全部线路"
+        if !isConfigured { return "扫码或输入 T3 配对码连接你的 Mac" }
+        if isReconnecting { return "正在自动检测可用线路…" }
+        if isConnected {
+            let routeKind = activeRoute?.route.kindText ?? "已连通"
+            if let version = compactServerVersion {
+                return "\(routeKind) · \(version)"
+            }
+            return activeRouteURL ?? routeKind
+        }
+        let reason: String
+        if let rawError = snapshot?.lastError {
+            let cleaned = T3ClientError.sanitizeText(rawError)
+            reason = cleaned.isEmpty ? "T3 未启动或暂无法连接" : cleaned
+        } else {
+            reason = "T3 未启动或暂无法连接"
+        }
+        if let version = compactServerVersion {
+            return "\(reason) · \(version)"
+        }
+        return reason
+    }
+
+    private var routeSummarySubtitle: String {
+        if isConnected, let active = activeRoute {
+            return "当前走\(active.route.kindText) · 共 \(routes.count) 条"
+        }
+        return routes.isEmpty ? "暂无线路 · 点击添加" : "已配置 \(routes.count) 条 · 点击查看与编辑"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1. 主机状态 + 权限 + 重连/断开
+            // 1. 主机状态 + 线路折叠 + 权限 + 重连/断开
             VStack(spacing: 0) {
                 header
 
                 if isConfigured {
+                    ClaudeDivider(leading: 56, trailing: 20)
+                    routesDisclosureRow
                     ClaudeDivider(leading: 56, trailing: 20)
                     scopesRow
                     ClaudeDivider(leading: 56, trailing: 20)
@@ -407,29 +445,22 @@ struct T3ConnectionCard: View {
                     .padding(.top, 8)
             }
 
-            // 2. 连接线路（仅已配对时显示）
-            if isConfigured {
-                ClaudeSectionHeader(title: "连接线路", leading: 20, top: 22, bottom: 10)
-                VStack(spacing: 0) {
-                    ForEach(routes) { state in
-                        routeRow(state)
-                        ClaudeDivider(leading: 56, trailing: 20)
-                    }
-                    actionRow(title: "添加线路", image: "ClaudeIconPlus") {
-                        draft = .new
-                    }
-                }
-                .claudeCard()
-            }
-
-            // 3. 配对方式
-            ClaudeSectionHeader(title: isConfigured ? "重新配对" : "配对方式", leading: 20, top: 22, bottom: 10)
+            // 2. T3 配对方式（明确标注对象为 T3，避免与下方 tbcode 配对混淆）
             VStack(spacing: 0) {
-                actionRow(title: "扫码配对", image: "CodeMenuQR") { showsScanner = true }
+                actionRow(
+                    title: isConfigured ? "重新扫码配对 T3" : "扫码配对 T3",
+                    subtitle: "扫描 Mac 端 T3 Code 里的配对二维码",
+                    image: "CodeMenuQR"
+                ) { showsScanner = true }
                 ClaudeDivider(leading: 56, trailing: 20)
-                actionRow(title: "输入配对码", image: "ClaudeIconKeypad") { showsPairing = true }
+                actionRow(
+                    title: "输入 T3 配对码",
+                    subtitle: "手动输入一次性配对码",
+                    image: "ClaudeIconKeypad"
+                ) { showsPairing = true }
             }
             .claudeCard()
+            .padding(.top, 12)
         }
         .task {
             reload()
@@ -467,32 +498,24 @@ struct T3ConnectionCard: View {
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             ClaudeGlyph.server.sized(rowIconSize)
                 .foregroundStyle(statusColor)
                 .frame(width: 24, height: 24)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(isConfigured ? (T3Settings.label.isEmpty ? "T3" : T3Settings.label) : "尚未连接 T3")
-                        .font(BoardFont.sans(16, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                    if isConfigured, !T3Settings.serverVersion.isEmpty {
-                        Text("v\(T3Settings.serverVersion)")
-                            .font(BoardFont.mono(11))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(ClaudePalette.composerPlusFill, in: Capsule())
-                    }
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isConfigured ? (T3Settings.label.isEmpty ? "T3 主机" : T3Settings.label) : "尚未连接 T3")
+                    .font(BoardFont.sans(16, weight: .medium))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(subtitle)
                     .font(BoardFont.sans(12.5))
                     .foregroundStyle(ClaudePalette.secondaryInk)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            Spacer(minLength: 8)
-            HStack(spacing: 6) {
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 5) {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
@@ -500,12 +523,65 @@ struct T3ConnectionCard: View {
                     .font(BoardFont.sans(12, weight: .medium))
                     .foregroundStyle(statusColor)
             }
+            .fixedSize()
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(statusColor.opacity(0.12), in: Capsule())
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 15)
+        .padding(.vertical, 14)
+    }
+
+    private var routesDisclosureRow: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                ClaudeHaptics.impact()
+                withAnimation(.easeInOut(duration: 0.2)) { showsRoutes.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    ClaudeGlyph.sliders.sized(rowIconSize)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("连接线路")
+                            .font(BoardFont.sans(16, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Text(routeSummarySubtitle)
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(isConnected ? ClaudePalette.statusGreen : ClaudePalette.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 8)
+                    ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .rotationEffect(.degrees(showsRoutes ? 90 : 0))
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showsRoutes {
+                VStack(spacing: 0) {
+                    ForEach(routes) { state in
+                        ClaudeDivider(leading: 56, trailing: 20)
+                        routeRow(state)
+                    }
+                    ClaudeDivider(leading: 56, trailing: 20)
+                    actionRow(title: "添加线路", image: "ClaudeIconPlus") {
+                        draft = .new
+                    }
+                }
+            }
+        }
+    }
+
+    private func sanitizedFailureText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = T3ClientError.sanitizeText(raw)
+        return cleaned.isEmpty ? "无法连接服务" : cleaned
     }
 
     private func routeRow(_ state: T3RouteState) -> some View {
@@ -523,22 +599,23 @@ struct T3ConnectionCard: View {
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(state.route.url)
-                        .font(BoardFont.mono(13.5))
+                        .font(BoardFont.mono(13))
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 6) {
                         chip(state.route.kindText)
                         if state.isActive {
-                            chip("正在使用", tint: ClaudePalette.statusGreen)
+                            chip("当前使用", tint: ClaudePalette.statusGreen)
                         }
                         chip(originText(state.route.origin))
                     }
-                    if let failure = state.failure, !state.isActive {
+                    if let failure = sanitizedFailureText(state.failure), !state.isActive {
                         Text(failure)
                             .font(BoardFont.sans(12))
                             .foregroundStyle(ClaudePalette.destructive)
-                            .lineLimit(2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 Spacer(minLength: 8)
@@ -549,7 +626,7 @@ struct T3ConnectionCard: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 13)
+            .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -568,7 +645,7 @@ struct T3ConnectionCard: View {
                         .foregroundStyle(BoardTheme.accent)
                         .frame(width: 24, height: 24)
                     Text("设备权限")
-                        .font(BoardFont.sans(15.5, weight: .medium))
+                        .font(BoardFont.sans(16, weight: .medium))
                         .foregroundStyle(ClaudePalette.ink)
                     Spacer(minLength: 8)
                     Text(scopes.isEmpty ? "未记录" : "\(scopes.count) 项")
@@ -635,11 +712,12 @@ struct T3ConnectionCard: View {
 
     private func actionRow(
         title: String,
+        subtitle: String? = nil,
         image: String,
         isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        actionRow(title: title, icon: AnyView(
+        actionRow(title: title, subtitle: subtitle, icon: AnyView(
             Image(image).renderingMode(.template).resizable().scaledToFit()
                 .frame(width: rowIconSize, height: rowIconSize)
         ), isDestructive: isDestructive, action: action)
@@ -647,6 +725,7 @@ struct T3ConnectionCard: View {
 
     private func actionRow(
         title: String,
+        subtitle: String? = nil,
         icon: AnyView,
         isDestructive: Bool,
         action: @escaping () -> Void
@@ -660,10 +739,21 @@ struct T3ConnectionCard: View {
                 icon
                     .foregroundStyle(isDestructive ? ClaudePalette.destructive : BoardTheme.accent)
                     .frame(width: 24, height: 24)
-                Text(title)
-                    .font(BoardFont.sans(15.5, weight: .medium))
-                    .foregroundStyle(isDestructive ? ClaudePalette.destructive : ClaudePalette.ink)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(BoardFont.sans(16, weight: .medium))
+                        .foregroundStyle(isDestructive ? ClaudePalette.destructive : ClaudePalette.ink)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                }
                 Spacer(minLength: 8)
+                if subtitle != nil {
+                    ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 13)
