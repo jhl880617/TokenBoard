@@ -153,6 +153,14 @@ struct CodeSessionView: View {
                 visibleGroupLimit: visibleGroupLimit,
                 activeSearchGroupID: activeSearchGroupID,
                 matchedSearchGroupIDs: Set(matchedSearchGroupIDs),
+                onOpenThread: { targetId in
+                    isComposerFocused = false
+                    if let onOpenSession {
+                        onOpenSession(targetId)
+                    } else {
+                        Task { await store.openSession(targetId) }
+                    }
+                },
                 onLoadOlderHistory: { anchorGroupID, hasHiddenLocalGroups in
                     hasUserExpandedHistory = true
                     isReadingWithGesture = false
@@ -611,7 +619,9 @@ struct CodeSessionView: View {
                         : group.visibleCompletedIDs
                     ForEach(group.items) { item in
                         if !item.thinking.isEmpty {
-                            if item.isTodoListItem {
+                            if item.isTodoListItem, let steps = item.todoSteps, !steps.isEmpty {
+                                CodeTodoStepsCard(steps: steps)
+                            } else if item.isTodoListItem {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text("任务清单")
                                         .font(BoardFont.sans(12, weight: .semibold))
@@ -619,7 +629,22 @@ struct CodeSessionView: View {
                                     ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
                                 }
                             } else {
-                                ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ClaudeMarkdownView(text: item.thinking, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
+                                    if item.isContentOmitted {
+                                        Button {
+                                            Task { _ = await store.hydrateOmittedTurnItem(itemId: item.id) }
+                                        } label: {
+                                            Label("加载完整思考过程", systemImage: "arrow.down.circle")
+                                                .font(BoardFont.sans(12, weight: .medium))
+                                                .foregroundStyle(BoardTheme.accent)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .task(id: item.id) {
+                                            _ = await store.hydrateOmittedTurnItem(itemId: item.id)
+                                        }
+                                    }
+                                }
                             }
                         }
                         if item.role == "assistant",
@@ -632,7 +657,24 @@ struct CodeSessionView: View {
                                 ClaudeMarkdownView(text: item.text, fileRoot: session?.cwd, fontScale: conversationFontScale).equatable()
                             }
                         }
-                        if let tool = item.toolCall { CodeToolCardView(tool: tool, sessionID: sessionID, itemID: item.id) }
+                        if let tool = item.toolCall {
+                            CodeToolCardView(
+                                tool: tool,
+                                sessionID: sessionID,
+                                itemID: item.id,
+                                onHydrateOmitted: {
+                                    _ = await store.hydrateOmittedTurnItem(itemId: item.id)
+                                },
+                                onOpenThread: { targetId in
+                                    activityID = nil
+                                    if let onOpenSession {
+                                        onOpenSession(targetId)
+                                    } else {
+                                        Task { await store.openSession(targetId) }
+                                    }
+                                }
+                            )
+                        }
                     }
                 } else {
                     Text("正在处理…")
@@ -748,6 +790,20 @@ struct CodeSessionView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
+            if let targetThreadId = ClaudePathLinker.threadID(from: url) {
+                isComposerFocused = false
+                if let onOpenSession {
+                    onOpenSession(targetThreadId)
+                } else {
+                    Task { await store.openSession(targetThreadId) }
+                }
+                return .handled
+            }
+            if let ctx = ClaudePathLinker.contextLink(from: url) {
+                isComposerFocused = false
+                handleContextLink(kind: ctx.kind, id: ctx.id)
+                return .handled
+            }
             if let path = ClaudePathLinker.path(from: url, root: session?.cwd) {
                 isComposerFocused = false
                 previewPath = IdentifiableMacFilePath(path: path)
@@ -1157,6 +1213,50 @@ struct CodeSessionView: View {
             Task { await pinToBottom(proxy, animated: true) }
         } label: {
             ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
+        }
+    }
+
+    private func handleContextLink(kind: String, id: String) {
+        let allRecords = store.timeline.flatMap { $0.contextRecords ?? [] }
+        let matched = allRecords.first { $0.contextId == id && ($0.kind == kind || kind.isEmpty) }
+            ?? allRecords.first { $0.contextId == id }
+        if let threadId = matched?.threadId ?? (kind == "thread" ? id : nil), !threadId.isEmpty {
+            if let onOpenSession {
+                onOpenSession(threadId)
+            } else {
+                Task { await store.openSession(threadId) }
+            }
+            return
+        }
+        if let filePath = matched?.filePath, !filePath.isEmpty {
+            let resolved: String
+            if filePath.hasPrefix("/") || filePath.hasPrefix("~") {
+                resolved = filePath
+            } else if let root = session?.cwd, !root.isEmpty {
+                resolved = (root as NSString).appendingPathComponent(filePath)
+            } else {
+                resolved = filePath
+            }
+            previewPath = IdentifiableMacFilePath(path: resolved)
+            return
+        }
+        if let attachmentId = matched?.attachmentId ?? (kind == "image" ? id : nil), !attachmentId.isEmpty {
+            Task {
+                if let data = try? await T3CodeBackend.shared.attachmentData(
+                    attachmentId: attachmentId,
+                    fileName: matched?.label ?? "attachment.png",
+                    mimeType: "image/png"
+                ), let img = UIImage(data: data) {
+                    previewImage = IdentifiablePreviewImage(image: img, title: matched?.label ?? "图片")
+                } else if let url = await store.attachmentFileURL(id: attachmentId, name: matched?.label ?? "context") {
+                    previewFileURL = url
+                }
+            }
+            return
+        }
+        if let snippet = matched?.snippet, !snippet.isEmpty {
+            let header = [matched?.label, matched?.rangeLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            selectingText = IdentifiableCodeText(text: header.isEmpty ? snippet : "\(header)\n\n\(snippet)")
         }
     }
 }

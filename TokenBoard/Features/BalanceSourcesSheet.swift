@@ -4,7 +4,7 @@ struct BalanceSourcesSheet: View {
     let dashboardStore: DashboardStore
     var embedded: Bool = false
     var addTrigger: Int = 0
-    var refreshTrigger: Int = 0
+    var onRegisterRefresh: ((@escaping () async -> Void) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -62,14 +62,13 @@ struct BalanceSourcesSheet: View {
                 }
             }
         }
-        .task { await loadSources() }
+        .task {
+            onRegisterRefresh? { await refreshEverything() }
+            await loadSources()
+        }
         .onChange(of: addTrigger) { _, newValue in
             guard newValue > 0 else { return }
             showsEditor = true
-        }
-        .onChange(of: refreshTrigger) { _, newValue in
-            guard newValue > 0 else { return }
-            Task { await refreshEverything() }
         }
         .sheet(isPresented: $showsEditor) {
             BalanceSourceEditorSheet(

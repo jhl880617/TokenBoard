@@ -177,8 +177,215 @@ struct T3ModelPreferencesChecks {
         precondition(T3Mapping.usageLimitAccounts(config: ghostOpenCodeConfig).map(\.id) == ["codex"])
 
         shellCacheFixture(config)
+        try checkHTMLRenderMapping()
+        try checkFullT3AlignmentMapping()
         print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批、任务定义、子代理与限额自动继续检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
+    }
+
+    static func checkFullT3AlignmentMapping() throws {
+        func decode(_ raw: String) throws -> CodeJSONValue {
+            try JSONDecoder().decode(CodeJSONValue.self, from: Data(raw.utf8))
+        }
+        func map(_ raw: String, plans: [String: CodeJSONValue] = [:]) throws -> CodeTimelineItem {
+            let val = try decode(raw)
+            guard let item = T3Mapping.timelineEntry(val, model: "gpt-5", engine: "codex", plans: plans)?.item else {
+                fatalError("Expected mapped timeline item for: \(raw)")
+            }
+            return item
+        }
+
+        // P0-1: 仅含附件无正文的 assistant_message 不被过滤，且在 visibleResponseItemIDs 中可见
+        let imageOnlyAssistant = try map(#"{"id":"a-img","type":"assistant_message","status":"completed","text":"","attachments":[{"type":"image","id":"att-1","name":"out.png","mimeType":"image/png","sizeBytes":1234}]}"#)
+        precondition(imageOnlyAssistant.hasAttachments)
+        precondition(CodeTimelineItem.visibleResponseItemIDs(in: [imageOnlyAssistant], isRunning: false).contains("a-img"))
+        var imageOnlyChanged = imageOnlyAssistant
+        imageOnlyChanged.attachments = nil
+        precondition(!CodeTimelineGroupIndex.sameSummaryInputs(imageOnlyAssistant, imageOnlyChanged))
+
+        // P0-2: send_to_user / sentMessage 提升为主正文
+        let sentMsg = try map(#"{"id":"dt-sent","type":"dynamic_tool","toolName":"send_to_user","status":"completed","output":{"sentMessage":"阶段汇报完成"}}"#)
+        precondition(sentMsg.role == "assistant" && sentMsg.itemKind == "sent_message" && sentMsg.text == "阶段汇报完成")
+        precondition(CodeTimelineItem.visibleResponseItemIDs(in: [sentMsg], isRunning: false).contains("dt-sent"))
+
+        // P0-3: viewedImagePath + 工具图片输出
+        let viewedTool = try map(#"{"id":"dt-view","type":"dynamic_tool","toolName":"read_file","status":"completed","viewedImagePath":"/tmp/a.png","output":{"content":[{"type":"image","data":"AQID","mimeType":"image/png"}]}}"#)
+        precondition(viewedTool.viewedImages?.first?.path == "/tmp/a.png")
+        precondition(viewedTool.toolCall?.outputImages?.first?.dataBase64 == "AQID")
+        precondition(CodeTimelineItem.visibleResponseItemIDs(in: [viewedTool], isRunning: false).contains("dt-view"))
+
+        // P0-5: 省略标记保留（含 reasoning textOmitted、file_change diffOmitted、dynamic_tool outputOmitted）
+        let omittedReason = try map(#"{"id":"r-omit","type":"reasoning","status":"completed","text":"","textOmitted":true}"#)
+        precondition(omittedReason.isContentOmitted && !omittedReason.thinking.isEmpty)
+        let omittedDiff = try map(#"{"id":"fc-omit","type":"file_change","status":"completed","fileName":"A.swift","diffOmitted":true}"#)
+        precondition(omittedDiff.toolCall?.isContentOmitted == true)
+        let omittedDyn = try map(#"{"id":"dt-omit","type":"dynamic_tool","toolName":"bash","status":"completed","outputOmitted":true}"#)
+        precondition(omittedDyn.toolCall?.isContentOmitted == true)
+
+        // P0-6 & P0-7: secret_request / feedback_request / link_request / handoff_request
+        let secret = try map(#"{"id":"sec-1","type":"secret_request","label":"API Key","reason":"需要访问接口","secretStatus":"pending","fields":[{"name":"token","label":"Token","secret":true}]}"#)
+        precondition(secret.secretRequest?.status == "pending" && secret.secretRequest?.fields?.count == 1)
+        let feedback = try map(#"{"id":"fb-1","type":"feedback_request","feedbackStatus":"pending","preview":{"kind":"bug","subject":"超时","expected":"1s","actual":"30s","workaround":"重试"}}"#)
+        precondition(feedback.feedbackRequest?.subject == "超时" && feedback.feedbackRequest?.status == "pending")
+        let linkReq = try map(#"{"id":"lk-1","type":"link_request","reason":"连接远端","hint":"vps","linkStatus":"pending"}"#)
+        precondition(linkReq.linkRequest?.hint == "vps" && linkReq.linkRequest?.status == "pending")
+        let handoffReq = try map(#"{"id":"ho-1","type":"handoff_request","label":"Mac Mini","handoffStatus":"pending","continuationPrompt":"继续构建"}"#)
+        precondition(handoffReq.handoffRequest?.label == "Mac Mini" && handoffReq.handoffRequest?.status == "pending")
+
+        // P0-8 & P0-9: notification / thread_created / fork / handoff
+        let notif = try map(#"{"id":"n-1","type":"notification","title":"构建完成","summary":"全部通过","outcome":"success"}"#)
+        precondition(notif.threadEvent?.eventKind == "notification" && notif.threadEvent?.summary == "全部通过")
+        let created = try map(#"{"id":"tc-1","type":"thread_created","title":"子任务","targetThreadId":"thr-99","targetModel":"gpt-5"}"#)
+        precondition(created.threadEvent?.eventKind == "thread_created" && created.threadEvent?.targetThreadId == "thr-99")
+        let forked = try map(#"{"id":"fk-1","type":"fork","targetThreadId":"thr-100"}"#)
+        precondition(forked.threadEvent?.eventKind == "fork" && forked.threadEvent?.targetThreadId == "thr-100")
+        let handoff = try map(#"{"id":"hf-1","type":"handoff","toModel":"claude-4","strategy":"portable_context","summary":"已交接"}"#)
+        precondition(handoff.threadEvent?.eventKind == "handoff" && handoff.threadEvent?.targetModel == "claude-4")
+
+        // P1-4: proposed_plan 绑定 plan 状态
+        let plans = ["plan-1": try decode(#"{"id":"plan-1","status":"implemented"}"#)]
+        let planItem = try map(#"{"id":"pp-1","type":"proposed_plan","planId":"plan-1","markdown":"1. 改代码","streaming":false}"#, plans: plans)
+        precondition(planItem.threadEvent?.planId == "plan-1" && planItem.threadEvent?.planStatus == "implemented")
+
+        // P1-5: subagent & delegate_task childThreadId
+        let sub = try map(#"{"id":"sa-1","type":"subagent","title":"审计","status":"completed","childThreadId":"thr-child","prompt":"检查","result":"完成"}"#)
+        precondition(sub.toolCall?.childThreadId == "thr-child" && sub.threadEvent?.targetThreadId == "thr-child")
+        let del = try map(#"{"id":"dt-del","type":"dynamic_tool","toolName":"delegate_task","status":"completed","output":{"thread":{"threadId":"thr-del","title":"并行修复"}}}"#)
+        precondition(del.toolCall?.childThreadId == "thr-del" && del.threadEvent?.targetThreadId == "thr-del")
+
+        // P1-6: t3McpApp & homeWidgetId
+        let mcpApp = try map(#"{"id":"dt-app","type":"dynamic_tool","toolName":"chart_view","status":"completed","output":{"t3McpApp":{"resourceUri":"ui://chart/1","server":"viz","title":"图表"}}}"#)
+        precondition(mcpApp.mcpApp?.resourceUri == "ui://chart/1" && mcpApp.mcpApp?.server == "viz")
+        let widget = try map(#"{"id":"dt-w","type":"dynamic_tool","toolName":"t3_widget_set","status":"completed","output":{"widget":{"id":"w-1","title":"额度卡片"}}}"#)
+        precondition(widget.homeWidget?.widgetId == "w-1" && widget.homeWidget?.title == "额度卡片")
+
+        // P1-7: preview_recording_stop
+        let rec = try map(#"{"id":"dt-rec","type":"dynamic_tool","toolName":"preview_recording_stop","status":"completed","output":{"attachmentId":"vid-1","fileName":"demo.mp4","mimeType":"video/mp4"}}"#)
+        precondition(rec.itemKind == "preview_recording" && rec.attachments?.first?.id == "vid-1")
+
+        // P1-8: 已回答 user_input_request & 已处理 approval_request
+        let qa = try map(#"{"id":"ui-1","type":"user_input_request","status":"completed","questions":[{"id":"q1","header":"部署环境","question":"发哪里？","options":[]}],"questionAnswer":{"requestId":"req-1","answers":{"q1":"staging"}}}"#)
+        precondition(qa.threadEvent?.eventKind == "user_input_answered" && qa.threadEvent?.answeredPairs?.first?.answer == "staging")
+        let apprResolved = try map(#"{"id":"ap-1","type":"approval_request","status":"completed","requestKind":"command","prompt":"npm test","decision":"accept"}"#)
+        precondition(apprResolved.threadEvent?.eventKind == "approval_resolved" && apprResolved.threadEvent?.outcome == "accept")
+
+        // P1-9: Question option preview & MCP form elicitation
+        let uiReq = try decode(#"{"id":"r-ui","status":"pending","kind":"user_input","createdAt":"2026-01-01T00:00:00Z"}"#)
+        let uiItem = try decode(#"{"id":"i-ui","type":"user_input_request","requestId":"r-ui","questions":[{"id":"q1","header":"配色","question":"选哪套？","options":[{"label":"暖色","description":"米白底","value":"warm","preview":"bg: #FAF9F5"}]}]}"#)
+        let uiMapped = T3Mapping.approval(request: uiReq, item: uiItem, threadId: "t1")
+        precondition(uiMapped?.request.questions?.first?.options.first?.preview == "bg: #FAF9F5")
+
+        let mcpReq = try decode(#"{"id":"r-mcp","status":"pending","kind":"mcp-elicitation","createdAt":"2026-01-01T00:00:00Z"}"#)
+        let mcpItem = try decode(#"{"id":"i-mcp","type":"approval_request","requestId":"r-mcp","requestKind":"mcp-elicitation","elicitation":{"mode":"form","message":"填写仓库配置","requestedSchema":{"type":"object","properties":{"branch":{"type":"string","title":"分支"},"dryRun":{"type":"boolean","title":"仅预演"}},"required":["branch"]}}}"#)
+        let mcpMapped = T3Mapping.approval(request: mcpReq, item: mcpItem, threadId: "t1")
+        precondition(mcpMapped?.request.method == "mcp_form" && mcpMapped?.request.mcpFormFields?.count == 2)
+
+        // P2-2 / P2-3 / P2-4 / P2-5: todo_list 三态 / error retry+verificationUrl / mcpSignIn / checkpoint+compaction / search 格式化
+        let todo = try map(#"{"id":"td-1","type":"todo_list","steps":[{"id":"s1","text":"查日志","status":"completed"},{"id":"s2","text":"修代码","status":"running"}]}"#)
+        precondition(todo.todoSteps?.count == 2 && todo.todoSteps?[1].status == "running")
+
+        let errItem = try map(#"{"id":"e-1","type":"error","failure":{"class":"provider_error","message":"需验证","verificationUrl":"https://accounts.google.com/signin/continue"},"retry":{"attempt":2,"maxAttempts":3,"retryDelayMs":5000}}"#)
+        precondition(errItem.errorDetail?.retryAttempt == 2 && errItem.errorDetail?.verificationUrl != nil)
+
+        let signIn = try map(#"{"id":"sn-1","type":"system_notice","message":"请登录 Notion MCP","mcpSignIn":{"server":"notion","requested":true}}"#)
+        precondition(signIn.mcpSignIn?.server == "notion" && signIn.mcpSignIn?.requested == true)
+
+        let cp = try map(#"{"id":"cp-1","type":"checkpoint","checkpointId":"c1","files":[{"path":"a.swift","additions":5,"deletions":2}],"filesTotal":{"fileCount":1,"additions":5,"deletions":2}}"#)
+        precondition(cp.threadEvent?.eventKind == "checkpoint" && cp.threadEvent?.fileCount == 1)
+
+        let comp = try map(#"{"id":"cm-1","type":"compaction","beforeTokenCount":200000,"afterTokenCount":12000,"summary":"已保留关键设计决策"}"#)
+        precondition(comp.compactionSummary == "已保留关键设计决策")
+
+        let fs = try map(#"{"id":"fs-1","type":"file_search","pattern":"TODO","results":[{"fileName":"App.swift","line":42,"preview":"// TODO fix"}]}"#)
+        precondition(fs.toolCall?.output.contains("App.swift:42") == true)
+        let ws = try map(#"{"id":"ws-1","type":"web_search","patterns":["swiftui"],"results":[{"title":"Apple Docs","url":"https://developer.apple.com","snippet":"SwiftUI guide"}]}"#)
+        precondition(ws.toolCall?.output.contains("[Apple Docs](https://developer.apple.com)") == true)
+
+        print("T3 全量对齐映射检查（26 项）通过")
+    }
+
+    static func checkHTMLRenderMapping() throws {
+        // 1. MCP content[].text 嵌套 JSON（真实 pi/claude 会话格式）
+        let mcpProjection = try JSONDecoder().decode(CodeJSONValue.self, from: Data(#"""
+        {
+          "thread": { "id": "t-html", "providerInstanceId": "pi" },
+          "turnItems": [
+            {
+              "id": "item-html-mcp",
+              "ordinal": 10,
+              "runId": "run-1",
+              "type": "dynamic_tool",
+              "status": "completed",
+              "toolName": "mcp__t3-code__html_render",
+              "input": { "title": "额度圆环 · 三种方案对比", "height": 2000 },
+              "output": {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "{\"htmlRender\":{\"attachmentId\":\"att-html-1\",\"title\":\"额度圆环 · 三种方案对比\",\"height\":2000,\"heights\":[[375,1800],[640,1200]]}}"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "item-html-direct",
+              "ordinal": 11,
+              "runId": "run-1",
+              "type": "dynamic_tool",
+              "status": "completed",
+              "toolName": "t3-code.html_render",
+              "output": {
+                "htmlRender": {
+                  "attachmentId": "att-html-2",
+                  "title": "对比图.html",
+                  "height": 600
+                }
+              }
+            },
+            {
+              "id": "item-html-error",
+              "ordinal": 12,
+              "runId": "run-1",
+              "type": "dynamic_tool",
+              "status": "completed",
+              "toolName": "mcp__t3-code__html_render",
+              "output": {
+                "isError": true,
+                "htmlRender": { "attachmentId": "att-err" }
+              }
+            },
+            {
+              "id": "item-text",
+              "ordinal": 13,
+              "runId": "run-1",
+              "type": "assistant_message",
+              "status": "completed",
+              "phase": "final_answer",
+              "text": "上面已渲染预览。"
+            }
+          ]
+        }
+        """#.utf8))
+        let timeline = mcpProjection.t3Array("turnItems").compactMap {
+            T3Mapping.timelineEntry($0, model: nil, engine: "pi")?.item
+        }
+        let htmlItems = timeline.filter { $0.htmlRender != nil }
+        precondition(htmlItems.count == 2)
+        precondition(htmlItems[0].id == "item-html-mcp")
+        precondition(htmlItems[0].toolCall == nil)
+        precondition(htmlItems[0].htmlRender?.attachmentId == "att-html-1")
+        precondition(htmlItems[0].htmlRender?.fileName == "额度圆环 · 三种方案对比.html")
+        precondition(htmlItems[0].htmlRender?.estimatedHeight(forWidth: 360) == 1800)
+        precondition(htmlItems[1].htmlRender?.attachmentId == "att-html-2")
+        precondition(htmlItems[1].htmlRender?.fileName == "对比图.html")
+
+        let groups = CodeTimelineGroup.build(from: timeline)
+        precondition(groups.count == 1 && groups[0].isResponse)
+        precondition(groups[0].visibleCompletedIDs.contains("item-html-mcp"))
+        precondition(groups[0].visibleCompletedIDs.contains("item-html-direct"))
+        precondition(groups[0].visibleCompletedIDs.contains("item-text"))
+        precondition(groups[0].tools.count == 1 && groups[0].tools[0].id == "item-html-error")
+        print("T3 html_render 解析、高度匹配与正文提升检查通过")
     }
     /// Unchanged passive/forced reads see the same projection until a shell/config revision.
     static func shellCacheFixture(_ config: CodeJSONValue) {

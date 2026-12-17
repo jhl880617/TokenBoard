@@ -12,7 +12,7 @@ enum ClaudePathLinker {
         options: [.useUnicodeWordBoundaries]
     )
     private static let inlineCodePattern = try! NSRegularExpression(pattern: #"`([^`\n]*)`"#)
-    private static let markdownLinkPattern = try! NSRegularExpression(pattern: #"(!?)\[([^\]\n]+)\]\(([^)\n]+)\)"#)
+    private static let markdownLinkPattern = try! NSRegularExpression(pattern: #"(!?)\[([^\]\n]*)\]\(([^)\n]+)\)"#)
     private static let existingLinkPattern = try! NSRegularExpression(pattern: #"\]\([^)\n]*\)"#)
     private static let positionSuffixPattern = try! NSRegularExpression(
         pattern: #"(?::\d+(?::\d+|-\d+)?|#L\d+(?:C\d+|-L?\d+)?)$"#,
@@ -83,6 +83,32 @@ enum ClaudePathLinker {
         return nil
     }
 
+    /// 解析 `t3-thread://v2/<envId>/<threadId>` 或 `t3-thread://<threadId>` 链接中的目标线程 ID。
+    static func threadID(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "t3-thread" else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if let last = parts.last, !last.isEmpty {
+            return last
+        }
+        if let host = url.host, !host.isEmpty, host != "v2", host != "v1" {
+            return host
+        }
+        return nil
+    }
+
+    /// 解析 `t3-context://v1/<kind>/<contextId>` 链接。
+    static func contextLink(from url: URL) -> (kind: String, id: String)? {
+        guard url.scheme?.lowercased() == "t3-context" else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if parts.count >= 2 {
+            return (kind: parts[0], id: parts[1])
+        }
+        if let host = url.host, host != "v1", host != "v2", let id = parts.first {
+            return (kind: host, id: id)
+        }
+        return nil
+    }
+
     // MARK: - 分段：跳过 ``` 代码块（块内路径不转链接）
 
     private enum Piece {
@@ -143,6 +169,7 @@ enum ClaudePathLinker {
         // 避免 iOS Text 点开 `file://` 或带空格/中文路径时无响应。
         for match in markdownLinkPattern.matches(in: text, range: full) {
             reserved.append(match.range)
+            let bang = ns.substring(with: match.range(at: 1))
             let label = ns.substring(with: match.range(at: 2))
             var rawTarget = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
             if rawTarget.hasPrefix("<"), rawTarget.hasSuffix(">"), rawTarget.count >= 2 {
@@ -150,6 +177,7 @@ enum ClaudePathLinker {
             }
             let lower = rawTarget.lowercased()
             if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:")
+                || lower.hasPrefix("data:") || lower.hasPrefix("t3-thread:") || lower.hasPrefix("t3-context:")
                 || lower.hasPrefix("\(scheme):") || lower.hasPrefix("#") {
                 continue
             }
@@ -163,7 +191,7 @@ enum ClaudePathLinker {
             }
             guard let target = resolve(candidate, root: root, allowRelativeSingleFile: true, allowSpacesInRelative: true),
                   let encoded = encode(target) else { continue }
-            edits.append((match.range, "[\(label)](\(scheme):\(encoded))"))
+            edits.append((match.range, "\(bang)[\(label)](\(scheme):\(encoded))"))
         }
 
         // 2. 处理行内代码：内容像路径就整段变成链接（T3 同样把 `src/a.ts:12` 当链接）。

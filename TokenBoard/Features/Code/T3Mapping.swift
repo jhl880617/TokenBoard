@@ -345,6 +345,7 @@ enum T3Mapping {
         } else {
             engine
         }
+        let contextRecords = CodeContextRecord.extract(from: message.field("context"))
         return TimelineEntry(
             item: CodeTimelineItem(
                 id: id,
@@ -363,7 +364,8 @@ enum T3Mapping {
                 automationTitle: parsed.title,
                 isAutomation: parsed.isAutomation ? true : nil,
                 ordinal: message.t3Int("ordinal"),
-                originMessageID: role == "user" ? id : nil
+                originMessageID: role == "user" ? id : nil,
+                contextRecords: contextRecords.isEmpty ? nil : contextRecords
             ),
             ordinal: message.t3Int("ordinal") ?? Int.max
         )
@@ -435,7 +437,12 @@ enum T3Mapping {
 
     // MARK: - 时间线条目
 
-    static func timelineEntry(_ item: CodeJSONValue, model: String?, engine: String) -> TimelineEntry? {
+    static func timelineEntry(
+        _ item: CodeJSONValue,
+        model: String?,
+        engine: String,
+        plans: [String: CodeJSONValue] = [:]
+    ) -> TimelineEntry? {
         guard let id = item.t3String("id"), let type = item.t3String("type") else { return nil }
         let ordinal = item.t3Int("ordinal") ?? Int.max
         let status = item.t3String("status") ?? "completed"
@@ -451,6 +458,7 @@ enum T3Mapping {
             thinking: String = "",
             toolCall: CodeToolCall? = nil,
             attachments: [CodeTimelineAttachment]? = nil,
+            htmlRender: CodeHTMLRender? = nil,
             source: String? = nil,
             model modelValue: String? = nil,
             durationMs durationValue: Double? = nil,
@@ -459,7 +467,21 @@ enum T3Mapping {
             delivery: String? = nil,
             scheduledTaskId: String? = nil,
             automationTitle: String? = nil,
-            isAutomation: Bool? = nil
+            isAutomation: Bool? = nil,
+            isContentOmitted: Bool = false,
+            viewedImages: [CodeToolOutputImage]? = nil,
+            mcpApp: CodeMcpAppRender? = nil,
+            homeWidget: CodeHomeWidgetRef? = nil,
+            todoSteps: [CodeTodoStep]? = nil,
+            secretRequest: CodeSecretRequestInfo? = nil,
+            feedbackRequest: CodeFeedbackRequestInfo? = nil,
+            linkRequest: CodeLinkRequestInfo? = nil,
+            handoffRequest: CodeHandoffRequestInfo? = nil,
+            threadEvent: CodeThreadEventInfo? = nil,
+            errorDetail: CodeErrorDetail? = nil,
+            mcpSignIn: CodeMcpSignInNotice? = nil,
+            compactionSummary: String? = nil,
+            contextRecords: [CodeContextRecord]? = nil
         ) -> TimelineEntry {
             TimelineEntry(
                 item: CodeTimelineItem(
@@ -474,6 +496,7 @@ enum T3Mapping {
                     timestamp: timestamp,
                     toolCall: toolCall,
                     attachments: attachments,
+                    htmlRender: htmlRender,
                     runId: item.t3String("runId"),
                     itemKind: itemKind,
                     phase: phase,
@@ -482,7 +505,21 @@ enum T3Mapping {
                     automationTitle: automationTitle,
                     isAutomation: isAutomation,
                     ordinal: item.t3Int("ordinal"),
-                    originMessageID: role == "user" ? item.t3String("messageId") : nil
+                    originMessageID: role == "user" ? item.t3String("messageId") : nil,
+                    isContentOmitted: isContentOmitted,
+                    viewedImages: viewedImages,
+                    mcpApp: mcpApp,
+                    homeWidget: homeWidget,
+                    todoSteps: todoSteps,
+                    secretRequest: secretRequest,
+                    feedbackRequest: feedbackRequest,
+                    linkRequest: linkRequest,
+                    handoffRequest: handoffRequest,
+                    threadEvent: threadEvent,
+                    errorDetail: errorDetail,
+                    mcpSignIn: mcpSignIn,
+                    compactionSummary: compactionSummary,
+                    contextRecords: contextRecords
                 ),
                 ordinal: ordinal
             )
@@ -495,7 +532,13 @@ enum T3Mapping {
             arguments: [String: CodeJSONValue]?,
             output: String,
             isError: Bool,
-            diff: CodeToolDiff? = nil
+            diff: CodeToolDiff? = nil,
+            isContentOmitted: Bool = false,
+            outputImages: [CodeToolOutputImage]? = nil,
+            viewedImages: [CodeToolOutputImage]? = nil,
+            childThreadId: String? = nil,
+            childThreadTitle: String? = nil,
+            threadEvent: CodeThreadEventInfo? = nil
         ) -> TimelineEntry {
             make(
                 role: "tool",
@@ -509,14 +552,22 @@ enum T3Mapping {
                     isError: isError,
                     status: toolStatus(status),
                     durationMs: duration,
-                    diff: diff
-                )
+                    diff: diff,
+                    isContentOmitted: isContentOmitted,
+                    outputImages: outputImages,
+                    childThreadId: childThreadId,
+                    childThreadTitle: childThreadTitle
+                ),
+                isContentOmitted: isContentOmitted,
+                viewedImages: viewedImages,
+                threadEvent: threadEvent
             )
         }
 
         switch type {
         case "user_message":
             let attachments = item.t3Array("attachments").compactMap(attachment)
+            let contextRecords = CodeContextRecord.extract(from: item.field("context"))
             let parsed = parseAutomationUserMessage(
                 id: id,
                 text: CodeFileQuote.displayText(item.t3String("text") ?? "", context: item.field("context")),
@@ -530,13 +581,16 @@ enum T3Mapping {
                 source: parsed.isAutomation ? "automation" : sourceLabel(item.t3String("creationSource")),
                 scheduledTaskId: parsed.scheduledTaskId,
                 automationTitle: parsed.title,
-                isAutomation: parsed.isAutomation ? true : nil
+                isAutomation: parsed.isAutomation ? true : nil,
+                contextRecords: contextRecords.isEmpty ? nil : contextRecords
             )
 
         case "assistant_message":
             let attachments = item.t3Array("attachments").compactMap(attachment)
+            let contextRecords = CodeContextRecord.extract(from: item.field("context"))
             var text = item.t3String("text") ?? ""
-            if text.isEmpty, item.t3Bool("textOmitted") == true { text = "（内容已省略）" }
+            let omitted = text.isEmpty && item.t3Bool("textOmitted") == true
+            if omitted { text = "（内容已省略）" }
             let streaming = item.t3Bool("streaming") ?? false
             if text.isEmpty, attachments.isEmpty, status == "completed", !streaming { return nil }
             return make(
@@ -547,31 +601,75 @@ enum T3Mapping {
                 durationMs: duration,
                 itemKind: "assistant_message",
                 phase: item.t3String("phase"),
-                delivery: item.t3String("delivery")
+                delivery: item.t3String("delivery"),
+                isContentOmitted: omitted,
+                contextRecords: contextRecords.isEmpty ? nil : contextRecords
             )
 
         case "reasoning":
-            let text = item.t3String("text") ?? ""
+            var text = item.t3String("text") ?? ""
+            let omitted = text.isEmpty && item.t3Bool("textOmitted") == true
+            if omitted { text = "（思考过程已省略，展开后自动加载）" }
             guard !text.isEmpty else { return nil }
-            return make(role: "assistant", thinking: text, model: model, durationMs: duration, itemKind: "reasoning")
+            return make(
+                role: "assistant",
+                thinking: text,
+                model: model,
+                durationMs: duration,
+                itemKind: "reasoning",
+                isContentOmitted: omitted
+            )
 
         case "proposed_plan":
             let markdown = item.t3String("markdown") ?? ""
             guard !markdown.isEmpty else { return nil }
-            return make(role: "assistant", text: markdown, model: model, durationMs: duration, itemKind: "proposed_plan")
+            let planId = item.t3String("planId")
+            let planStatus = planId.flatMap { plans[$0]?.t3String("status") }
+                ?? (item.t3Bool("streaming") == true ? "streaming" : "proposed")
+            return make(
+                role: "assistant",
+                text: markdown,
+                model: model,
+                durationMs: duration,
+                itemKind: "proposed_plan",
+                threadEvent: CodeThreadEventInfo(
+                    eventKind: "proposed_plan",
+                    title: title ?? "实现计划",
+                    planId: planId,
+                    planStatus: planStatus
+                )
+            )
 
         case "todo_list":
-            let steps = item.t3Array("steps").compactMap { step -> String? in
-                guard let text = step.t3String("text") else { return nil }
-                let done = step.t3String("status") == "completed"
-                return "- [\(done ? "x" : " ")] \(text)"
+            let rawSteps = item.t3Array("steps")
+            let parsedSteps: [CodeTodoStep] = rawSteps.enumerated().compactMap { idx, step in
+                guard let text = step.t3String("text"), !text.isEmpty else { return nil }
+                let stepId = step.t3String("id") ?? "\(id)-step-\(idx)"
+                let stepStatus = step.t3String("status") ?? "pending"
+                return CodeTodoStep(id: stepId, text: text, status: stepStatus)
+            }
+            let steps = parsedSteps.map { step -> String in
+                let mark: String
+                switch step.status {
+                case "completed": mark = "x"
+                case "running", "in_progress": mark = "~"
+                default: mark = " "
+                }
+                return "- [\(mark)] \(step.text)"
             }
             var text = steps.joined(separator: "\n")
             if let explanation = item.t3String("explanation"), !explanation.isEmpty {
                 text = explanation + (text.isEmpty ? "" : "\n\n" + text)
             }
             guard !text.isEmpty else { return nil }
-            return make(role: "assistant", thinking: text, model: model, durationMs: duration, itemKind: "todo_list")
+            return make(
+                role: "assistant",
+                thinking: text,
+                model: model,
+                durationMs: duration,
+                itemKind: "todo_list",
+                todoSteps: parsedSteps.isEmpty ? nil : parsedSteps
+            )
 
         case "command_execution":
             let command = item.t3String("input") ?? ""
@@ -579,14 +677,16 @@ enum T3Mapping {
                 || (item.t3Int("exitCode").map { $0 != 0 } ?? false)
                 || (item.t3Bool("outputIndicatesFailure") ?? false)
             var output = item.t3String("output") ?? ""
-            if output.isEmpty, item.t3Bool("outputOmitted") == true { output = "（输出已省略）" }
+            let omitted = output.isEmpty && item.t3Bool("outputOmitted") == true
+            if omitted { output = "（输出已省略，展开后自动加载）" }
             return tool(
                 name: title ?? "bash",
                 kind: "bash",
                 summary: firstLine(command),
                 arguments: command.isEmpty ? nil : ["command": .string(command)],
                 output: output,
-                isError: failed
+                isError: failed,
+                isContentOmitted: omitted
             )
 
         case "file_change":
@@ -602,6 +702,7 @@ enum T3Mapping {
             let diffText = item.t3String("diffStr") ?? ""
             let additions = item.t3Int("additions") ?? 0
             let deletions = item.t3Int("deletions") ?? 0
+            let diffOmitted = diffText.isEmpty && (item.t3Bool("diffOmitted") == true || item.t3Bool("outputOmitted") == true)
             let diff = diffText.isEmpty
                 ? nil
                 : CodeToolDiff(path: fileName, added: additions, removed: deletions, text: diffText, truncated: false)
@@ -610,9 +711,10 @@ enum T3Mapping {
                 kind: title == "write" ? "write" : "edit",
                 summary: summary,
                 arguments: fileName.isEmpty ? nil : ["path": .string(fileName)],
-                output: "",
+                output: diffOmitted ? "（改动详情已省略，展开后自动加载）" : "",
                 isError: status == "failed",
-                diff: diff
+                diff: diff,
+                isContentOmitted: diffOmitted
             )
 
         case "file_search":
@@ -621,7 +723,7 @@ enum T3Mapping {
                 kind: "search",
                 summary: item.t3String("pattern") ?? "",
                 arguments: nil,
-                output: jsonText(item.field("results")),
+                output: formatFileSearchResults(item.field("results")),
                 isError: status == "failed"
             )
 
@@ -632,13 +734,65 @@ enum T3Mapping {
                 kind: "search",
                 summary: patterns,
                 arguments: nil,
-                output: jsonText(item.field("results")),
+                output: formatWebSearchResults(item.field("results")),
                 isError: status == "failed"
             )
 
         case "dynamic_tool":
             let name = item.t3String("toolName") ?? title ?? "tool"
             let input = item.field("input")
+            let outputVal = item.field("output")
+            if status == "completed" {
+                if let htmlRender = extractHTMLRender(toolName: name, output: outputVal, input: input) {
+                    return make(
+                        role: "assistant",
+                        htmlRender: htmlRender,
+                        model: model,
+                        durationMs: duration,
+                        itemKind: "html_render"
+                    )
+                }
+                if let sentMessage = extractSentMessage(output: outputVal) {
+                    return make(
+                        role: "assistant",
+                        text: sentMessage,
+                        model: model,
+                        durationMs: duration,
+                        itemKind: "sent_message"
+                    )
+                }
+                if let mcpApp = extractMcpApp(toolName: name, output: outputVal, input: input) {
+                    return make(
+                        role: "assistant",
+                        model: model,
+                        durationMs: duration,
+                        itemKind: "mcp_app",
+                        mcpApp: mcpApp
+                    )
+                }
+                if let homeWidget = extractHomeWidget(output: outputVal, input: input) {
+                    return make(
+                        role: "assistant",
+                        model: model,
+                        durationMs: duration,
+                        itemKind: "home_widget",
+                        homeWidget: homeWidget
+                    )
+                }
+                if let recordingAttachment = extractPreviewRecording(toolName: name, output: outputVal) {
+                    return make(
+                        role: "assistant",
+                        attachments: [recordingAttachment],
+                        model: model,
+                        durationMs: duration,
+                        itemKind: "preview_recording"
+                    )
+                }
+            }
+            let viewedImages = extractViewedImages(item: item, id: id)
+            let outputImages = extractToolOutputImages(output: outputVal, id: id)
+            let delegateThread = extractDelegatedThread(output: outputVal, input: input)
+            let omitted = item.t3Bool("outputOmitted") == true && (outputVal == nil || outputVal?.isNull == true)
             let arguments: [String: CodeJSONValue]?
             if let input, case .object(let object) = input {
                 arguments = object
@@ -647,44 +801,268 @@ enum T3Mapping {
             } else {
                 arguments = nil
             }
+            let delegateEvent: CodeThreadEventInfo? = delegateThread.map {
+                CodeThreadEventInfo(
+                    eventKind: "subagent",
+                    title: $0.title ?? title ?? name,
+                    summary: toolSummary(name: name, title: title, input: input),
+                    outcome: status,
+                    targetThreadId: $0.threadId
+                )
+            }
             return tool(
                 name: name,
                 kind: toolKind(name: name),
                 summary: toolSummary(name: name, title: title, input: input),
                 arguments: arguments,
-                output: jsonText(item.field("output")),
-                isError: status == "failed"
+                output: omitted ? "（输出已省略，展开后自动加载）" : jsonText(outputVal),
+                isError: status == "failed",
+                isContentOmitted: omitted,
+                outputImages: outputImages.isEmpty ? nil : outputImages,
+                viewedImages: viewedImages.isEmpty ? nil : viewedImages,
+                childThreadId: delegateThread?.threadId,
+                childThreadTitle: delegateThread?.title,
+                threadEvent: delegateEvent
             )
 
         case "subagent":
             let name = title ?? "subagent"
+            let childThreadId = item.t3String("childThreadId") ?? item.field("remoteChild")?.t3String("threadId")
+            let resultOmitted = item.t3Bool("resultOmitted") == true
+            let promptOmitted = item.t3Bool("promptOmitted") == true
             var output = item.t3String("result") ?? ""
             if output.isEmpty, let progress = item.t3String("progress"), !progress.isEmpty {
                 output = progress
-            } else if output.isEmpty, item.t3Bool("resultOmitted") == true {
-                output = "（结果已省略）"
+            } else if output.isEmpty, resultOmitted {
+                output = "（结果已省略，展开后自动加载）"
             }
             var promptSummary = firstLine(item.t3String("prompt") ?? "")
-            if promptSummary.isEmpty, item.t3Bool("promptOmitted") == true {
+            if promptSummary.isEmpty, promptOmitted {
                 promptSummary = "（提示词已省略）"
             }
+            let subagentEvent: CodeThreadEventInfo? = childThreadId != nil
+                ? CodeThreadEventInfo(
+                    eventKind: "subagent",
+                    title: name,
+                    summary: promptSummary.isEmpty ? nil : promptSummary,
+                    detail: output.isEmpty ? nil : output,
+                    outcome: status,
+                    targetThreadId: childThreadId
+                )
+                : nil
             return tool(
                 name: name,
                 kind: "tool",
                 summary: promptSummary,
                 arguments: nil,
                 output: output,
-                isError: status == "failed"
+                isError: status == "failed",
+                isContentOmitted: (output.isEmpty || output.contains("已省略")) && (resultOmitted || promptOmitted),
+                childThreadId: childThreadId,
+                childThreadTitle: name,
+                threadEvent: subagentEvent
             )
+
+        case "secret_request":
+            let fields: [CodeSecretRequestField] = item.t3Array("fields").compactMap { field in
+                guard let name = field.t3String("name"), let label = field.t3String("label") else { return nil }
+                return CodeSecretRequestField(
+                    name: name,
+                    label: label,
+                    placeholder: field.t3String("placeholder"),
+                    isSecret: field.t3Bool("secret") ?? true,
+                    isOptional: field.t3Bool("optional") ?? false
+                )
+            }
+            let info = CodeSecretRequestInfo(
+                label: item.t3String("label") ?? title ?? "需要凭据",
+                reason: item.t3String("reason") ?? "",
+                url: item.t3String("url"),
+                placeholder: item.t3String("placeholder"),
+                delivery: item.t3String("delivery"),
+                fields: fields.isEmpty ? nil : fields,
+                status: item.t3String("secretStatus") ?? status
+            )
+            return make(role: "assistant", itemKind: "secret_request", secretRequest: info)
+
+        case "feedback_request":
+            let preview = item.field("preview")
+            let info = CodeFeedbackRequestInfo(
+                kind: preview?.t3String("kind") ?? "feedback",
+                subject: preview?.t3String("subject") ?? title ?? "代理反馈报告",
+                expected: preview?.t3String("expected") ?? "",
+                actual: preview?.t3String("actual") ?? "",
+                workaround: preview?.t3String("workaround") ?? "",
+                hasConversationTrace: item.field("conversationTrace") != nil && !(item.field("conversationTrace")?.isNull ?? true),
+                status: item.t3String("feedbackStatus") ?? status
+            )
+            return make(role: "assistant", itemKind: "feedback_request", feedbackRequest: info)
+
+        case "link_request":
+            let info = CodeLinkRequestInfo(
+                url: item.t3String("url"),
+                reason: item.t3String("reason") ?? "",
+                environmentId: item.t3String("environmentId"),
+                label: item.t3String("label"),
+                hint: item.t3String("hint"),
+                requestedAccess: item.t3String("requestedAccess"),
+                status: item.t3String("linkStatus") ?? status,
+                linkedLabel: item.t3String("linkedLabel"),
+                failure: item.t3String("failure"),
+                runId: item.t3String("runId"),
+                nodeId: item.t3String("nodeId")
+            )
+            return make(role: "assistant", itemKind: "link_request", linkRequest: info)
+
+        case "handoff_request":
+            let info = CodeHandoffRequestInfo(
+                environmentId: item.t3String("environmentId"),
+                label: item.t3String("label"),
+                projectId: item.t3String("projectId"),
+                continuationPrompt: item.t3String("continuationPrompt"),
+                status: item.t3String("handoffStatus") ?? status,
+                acceptedLabel: item.t3String("acceptedLabel"),
+                runId: item.t3String("runId"),
+                nodeId: item.t3String("nodeId")
+            )
+            return make(role: "assistant", itemKind: "handoff_request", handoffRequest: info)
+
+        case "notification":
+            let summary = item.t3String("summary") ?? item.t3String("message") ?? ""
+            let detail = item.t3String("detail")
+            guard !summary.isEmpty || !(detail ?? "").isEmpty else { return nil }
+            let event = CodeThreadEventInfo(
+                eventKind: "notification",
+                title: title ?? item.t3String("source") ?? "通知",
+                summary: summary,
+                detail: detail,
+                outcome: item.t3String("outcome")
+            )
+            return make(role: "assistant", itemKind: "notification", threadEvent: event)
+
+        case "thread_created":
+            guard let targetThreadId = item.t3String("targetThreadId") else { return nil }
+            let event = CodeThreadEventInfo(
+                eventKind: "thread_created",
+                title: title ?? "已创建新会话",
+                targetThreadId: targetThreadId,
+                targetModel: item.t3String("targetModel")
+            )
+            return make(role: "assistant", itemKind: "thread_created", threadEvent: event)
+
+        case "fork":
+            guard let targetThreadId = item.t3String("targetThreadId") else { return nil }
+            let event = CodeThreadEventInfo(
+                eventKind: "fork",
+                title: title ?? "已从此处分叉会话",
+                targetThreadId: targetThreadId
+            )
+            return make(role: "assistant", itemKind: "fork", threadEvent: event)
+
+        case "handoff":
+            let event = CodeThreadEventInfo(
+                eventKind: "handoff",
+                title: title ?? "上下文已移交",
+                summary: item.t3String("summary"),
+                targetModel: item.t3String("toModel"),
+                strategy: item.t3String("strategy")
+            )
+            return make(role: "assistant", itemKind: "handoff", threadEvent: event)
+
+        case "checkpoint":
+            let filesArr = item.t3Array("files")
+            let filesOmitted = item.t3Bool("filesOmitted") == true
+            let fileNames = filesArr.compactMap { $0.t3String("path") ?? $0.t3String("fileName") }
+            let totals = item.field("filesTotal")
+            let totalCount = totals?.t3Int("fileCount") ?? totals?.t3Int("count") ?? fileNames.count
+            let additions = totals?.t3Int("additions") ?? filesArr.reduce(0) { $0 + ($1.t3Int("additions") ?? 0) }
+            let deletions = totals?.t3Int("deletions") ?? filesArr.reduce(0) { $0 + ($1.t3Int("deletions") ?? 0) }
+            guard totalCount > 0 || filesOmitted else { return nil }
+            let event = CodeThreadEventInfo(
+                eventKind: "checkpoint",
+                title: title ?? "检查点",
+                fileCount: totalCount,
+                additions: additions,
+                deletions: deletions,
+                files: fileNames.isEmpty ? nil : fileNames,
+                filesOmitted: filesOmitted
+            )
+            return make(
+                role: "assistant",
+                itemKind: "checkpoint",
+                isContentOmitted: filesOmitted,
+                threadEvent: event
+            )
+
+        case "user_input_request":
+            guard let answerObj = item.field("questionAnswer"),
+                  let answersMap = answerObj.field("answers")?.objectValue else {
+                return nil
+            }
+            let questions = item.t3Array("questions")
+            let qTextById = answerObj.field("questionTextById")?.objectValue ?? [:]
+            var pairs: [CodeAnsweredQA] = []
+            for q in questions {
+                guard let qid = q.t3String("id") else { continue }
+                let label = q.t3String("header") ?? q.t3String("question") ?? qTextById[qid]?.stringValue ?? qid
+                if let ans = answersMap[qid] {
+                    let formatted = formatAnswerValue(ans)
+                    if !formatted.isEmpty {
+                        pairs.append(CodeAnsweredQA(question: label, answer: formatted))
+                    }
+                }
+            }
+            if pairs.isEmpty {
+                for (qid, ans) in answersMap.sorted(by: { $0.key < $1.key }) {
+                    let label = qTextById[qid]?.stringValue ?? qid
+                    let formatted = formatAnswerValue(ans)
+                    if !formatted.isEmpty {
+                        pairs.append(CodeAnsweredQA(question: label, answer: formatted))
+                    }
+                }
+            }
+            guard !pairs.isEmpty else { return nil }
+            let event = CodeThreadEventInfo(
+                eventKind: "user_input_answered",
+                title: title ?? "已回答提问",
+                answeredPairs: pairs
+            )
+            return make(role: "assistant", itemKind: "user_input_answered", threadEvent: event)
+
+        case "approval_request":
+            guard status != "pending" else { return nil }
+            let requestKind = item.t3String("requestKind") ?? "permission"
+            let prompt = item.t3String("prompt") ?? item.t3String("reason")
+            let decision = item.t3String("decision") ?? status
+            let event = CodeThreadEventInfo(
+                eventKind: "approval_resolved",
+                title: title ?? kindLabel(requestKind),
+                summary: prompt,
+                outcome: decision
+            )
+            return make(role: "assistant", itemKind: "approval_resolved", threadEvent: event)
 
         case "system_notice":
             guard let message = item.t3String("message"), !message.isEmpty else { return nil }
-            return make(role: "notice", text: message)
+            let mcpSignIn: CodeMcpSignInNotice? = item.field("mcpSignIn").flatMap { obj in
+                guard let server = obj.t3String("server"), !server.isEmpty else { return nil }
+                return CodeMcpSignInNotice(server: server, requested: obj.t3Bool("requested") == true)
+            }
+            return make(role: "notice", text: message, mcpSignIn: mcpSignIn)
 
         case "error":
             let failure = item.field("failure")
             let message = failure?.t3String("message") ?? "运行出错"
-            return make(role: "notice", text: "⚠️ \(message)")
+            let retry = item.field("retry")
+            let detail = CodeErrorDetail(
+                failureClass: failure?.t3String("class"),
+                verificationUrl: failure?.t3String("verificationUrl"),
+                retryAttempt: retry?.t3Int("attempt"),
+                retryMaxAttempts: retry?.t3Int("maxAttempts"),
+                retryDelayMs: retry?.t3Int("retryDelayMs")
+            )
+            let hasDetail = detail.verificationUrl != nil || detail.retryAttempt != nil || detail.failureClass != nil
+            return make(role: "notice", text: "⚠️ \(message)", errorDetail: hasDetail ? detail : nil)
 
         case "compaction":
             let before = item.t3Int("beforeTokenCount")
@@ -693,7 +1071,8 @@ enum T3Mapping {
             if let before, let after {
                 text += "（\(before.formatted()) → \(after.formatted()) tokens）"
             }
-            return make(role: "compaction", text: text)
+            let summary = item.t3String("summary")
+            return make(role: "compaction", text: text, compactionSummary: (summary?.isEmpty == false) ? summary : nil)
 
         case "run_interrupt_request", "run_interrupt_result":
             guard let message = item.t3String("message"), !message.isEmpty else { return nil }
@@ -702,6 +1081,275 @@ enum T3Mapping {
         default:
             return nil
         }
+    }
+
+    /// 对齐 T3 `hae(item)`：识别 `html_render` 工具产出，兼容直出对象与 MCP `content[].text` 嵌套 JSON。
+    static func extractHTMLRender(
+        toolName: String,
+        output: CodeJSONValue?,
+        input: CodeJSONValue?
+    ) -> CodeHTMLRender? {
+        let lower = toolName.lowercased()
+        let isHTMLRenderTool = lower == "html_render"
+            || lower == "execute"
+            || lower.hasSuffix("__html_render")
+            || lower.hasSuffix(".html_render")
+        guard isHTMLRenderTool, let output else { return nil }
+        guard let payload = unwrapToolOutputPayload(output, matchingKey: "htmlRender"),
+              payload.t3Bool("isError") != true,
+              let renderObj = payload.field("htmlRender"),
+              let attachmentId = renderObj.t3String("attachmentId"),
+              !attachmentId.isEmpty else {
+            return nil
+        }
+        let title = renderObj.t3String("title") ?? input?.t3String("title")
+        let height = renderObj.t3Int("height") ?? input?.t3Int("height")
+        let heights: [CodeHTMLRenderHeightSample] = renderObj.t3Array("heights").compactMap { entry in
+            guard let pair = entry.arrayValue, pair.count >= 2,
+                  let w = pair[0].intValue, let h = pair[1].intValue,
+                  w > 0, h > 0 else { return nil }
+            return CodeHTMLRenderHeightSample(width: w, height: h)
+        }
+        return CodeHTMLRender(
+            attachmentId: attachmentId,
+            title: title,
+            height: height,
+            heights: heights.isEmpty ? nil : heights
+        )
+    }
+
+    /// 对齐 T3 `send_to_user` / `sentMessage`：把 `output.sentMessage` 提升为助手正文。
+    static func extractSentMessage(output: CodeJSONValue?) -> String? {
+        guard let output, let payload = unwrapToolOutputPayload(output, matchingKey: "sentMessage") else { return nil }
+        guard payload.t3Bool("isError") != true,
+              let text = payload.t3String("sentMessage")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    /// 对齐 T3 `t3McpApp`：识别 MCP App 嵌入式视图元数据。
+    static func extractMcpApp(
+        toolName: String,
+        output: CodeJSONValue?,
+        input: CodeJSONValue?
+    ) -> CodeMcpAppRender? {
+        guard let output, let payload = unwrapToolOutputPayload(output, matchingKey: "t3McpApp") else { return nil }
+        guard payload.t3Bool("isError") != true,
+              let appObj = payload.field("t3McpApp"),
+              let uri = appObj.t3String("resourceUri") ?? appObj.t3String("uri"),
+              !uri.isEmpty else {
+            return nil
+        }
+        return CodeMcpAppRender(
+            resourceUri: uri,
+            server: appObj.t3String("server"),
+            toolName: appObj.t3String("toolName") ?? toolName,
+            title: appObj.t3String("title") ?? input?.t3String("title"),
+            height: appObj.t3Int("height"),
+            toolInputJSON: input.map { jsonText($0) },
+            toolOutputJSON: jsonText(output)
+        )
+    }
+
+    /// 对齐 T3 `t3_widget_set`：识别 `output.widget.id` 或 `output.homeWidgetId`。
+    static func extractHomeWidget(output: CodeJSONValue?, input: CodeJSONValue?) -> CodeHomeWidgetRef? {
+        guard let output else { return nil }
+        let payload = unwrapToolOutputPayload(output, matchingKey: "widget")
+            ?? unwrapToolOutputPayload(output, matchingKey: "homeWidgetId")
+        guard let payload, payload.t3Bool("isError") != true else { return nil }
+        let widgetObj = payload.field("widget")
+        guard let widgetId = widgetObj?.t3String("id") ?? payload.t3String("homeWidgetId"),
+              !widgetId.isEmpty else { return nil }
+        let title = widgetObj?.t3String("title") ?? input?.t3String("title")
+        return CodeHomeWidgetRef(widgetId: widgetId, title: title)
+    }
+
+    /// 对齐 T3 `preview_recording_stop`：识别录屏视频附件。
+    static func extractPreviewRecording(toolName: String, output: CodeJSONValue?) -> CodeTimelineAttachment? {
+        let lower = toolName.lowercased()
+        guard lower == "preview_recording_stop" || lower.hasSuffix("__preview_recording_stop") || lower.hasSuffix(".preview_recording_stop"),
+              let output else { return nil }
+        let payload = unwrapToolOutputPayload(output, matchingKey: "attachment")
+            ?? unwrapToolOutputPayload(output, matchingKey: "recording")
+            ?? unwrapToolOutputPayload(output, matchingKey: "attachmentId")
+            ?? unwrapToolOutputPayload(output, matchingKey: "path")
+            ?? output
+        guard payload.t3Bool("isError") != true else { return nil }
+        if let attObj = payload.field("attachment") ?? payload.field("videoAttachment") ?? payload.field("recording"),
+           let parsed = attachment(attObj) {
+            return parsed
+        }
+        if let attachmentId = payload.t3String("attachmentId"), !attachmentId.isEmpty {
+            let name = payload.t3String("fileName") ?? payload.t3String("name") ?? "preview-recording.mp4"
+            let mime = payload.t3String("mimeType") ?? "video/mp4"
+            return CodeTimelineAttachment(kind: "video", name: name, mimeType: mime, id: attachmentId, sizeBytes: payload.t3Int("sizeBytes"))
+        }
+        if let path = payload.t3String("path") ?? payload.t3String("filePath"), !path.isEmpty {
+            let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+            let mime = ext == "webm" ? "video/webm" : (ext == "mov" ? "video/quicktime" : "video/mp4")
+            return CodeTimelineAttachment(kind: "video", name: path, mimeType: mime, id: nil, sizeBytes: payload.t3Int("sizeBytes"))
+        }
+        return nil
+    }
+
+    private static func extractViewedImages(item: CodeJSONValue, id: String) -> [CodeToolOutputImage] {
+        var paths: [String] = []
+        if let single = item.t3String("viewedImagePath"), !single.isEmpty {
+            paths.append(single)
+        }
+        for entry in item.t3Array("viewedImagePaths") {
+            if let p = entry.stringValue, !p.isEmpty, !paths.contains(p) {
+                paths.append(p)
+            }
+        }
+        return paths.enumerated().map { idx, path in
+            CodeToolOutputImage(
+                id: "\(id)-viewed-\(idx)",
+                path: path,
+                label: URL(fileURLWithPath: path).lastPathComponent
+            )
+        }
+    }
+
+    private static func extractToolOutputImages(output: CodeJSONValue?, id: String) -> [CodeToolOutputImage] {
+        guard let output else { return [] }
+        var images: [CodeToolOutputImage] = []
+        let contentArray = output.t3Array("content")
+        for (idx, part) in contentArray.enumerated() {
+            guard part.t3String("type") == "image" else { continue }
+            let data = part.t3String("data")
+            let mime = part.t3String("mimeType") ?? "image/png"
+            let attId = part.t3String("attachmentId")
+            let path = part.t3String("path")
+            if data != nil || attId != nil || path != nil {
+                images.append(CodeToolOutputImage(
+                    id: "\(id)-outimg-\(idx)",
+                    attachmentId: attId,
+                    path: path,
+                    mimeType: mime,
+                    dataBase64: data,
+                    label: part.t3String("name") ?? part.t3String("alt")
+                ))
+            }
+        }
+        if let singlePath = output.t3String("imagePath") ?? output.t3String("screenshotPath"), !singlePath.isEmpty {
+            images.append(CodeToolOutputImage(
+                id: "\(id)-outimg-path",
+                path: singlePath,
+                label: URL(fileURLWithPath: singlePath).lastPathComponent
+            ))
+        }
+        if let attId = output.t3String("imageAttachmentId"), !attId.isEmpty {
+            images.append(CodeToolOutputImage(
+                id: "\(id)-outimg-att",
+                attachmentId: attId,
+                mimeType: "image/png",
+                label: "图片输出"
+            ))
+        }
+        return images
+    }
+
+    private static func extractDelegatedThread(
+        output: CodeJSONValue?,
+        input: CodeJSONValue?
+    ) -> (threadId: String, title: String?)? {
+        guard let output else { return nil }
+        let payload = unwrapToolOutputPayload(output, matchingKey: "thread")
+            ?? unwrapToolOutputPayload(output, matchingKey: "childThreadId")
+            ?? output
+        if let threadObj = payload.field("thread"),
+           let tid = threadObj.t3String("threadId") ?? threadObj.t3String("id"),
+           !tid.isEmpty {
+            return (tid, threadObj.t3String("title") ?? input?.t3String("title"))
+        }
+        if let tid = payload.t3String("childThreadId"), !tid.isEmpty {
+            return (tid, payload.t3String("title") ?? input?.t3String("title"))
+        }
+        return nil
+    }
+
+    private static func formatFileSearchResults(_ value: CodeJSONValue?) -> String {
+        guard let results = value?.arrayValue, !results.isEmpty else { return jsonText(value) }
+        var lines: [String] = []
+        for entry in results.prefix(120) {
+            if let fileName = entry.t3String("fileName") ?? entry.t3String("path") {
+                var loc = fileName
+                if let line = entry.t3Int("line") {
+                    loc += ":\(line)"
+                    if let col = entry.t3Int("column") { loc += ":\(col)" }
+                }
+                if let preview = entry.t3String("preview")?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
+                    lines.append("\(loc)  \(preview)")
+                } else {
+                    lines.append(loc)
+                }
+            } else if let str = entry.stringValue, !str.isEmpty {
+                lines.append(str)
+            }
+        }
+        if results.count > 120 {
+            lines.append("… 共 \(results.count) 条匹配")
+        }
+        return lines.isEmpty ? jsonText(value) : lines.joined(separator: "\n")
+    }
+
+    private static func formatWebSearchResults(_ value: CodeJSONValue?) -> String {
+        guard let results = value?.arrayValue, !results.isEmpty else { return jsonText(value) }
+        var lines: [String] = []
+        for (idx, entry) in results.prefix(40).enumerated() {
+            let title = entry.t3String("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = entry.t3String("url")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = entry.t3String("snippet")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var row = "\(idx + 1). "
+            if let title, !title.isEmpty, let url, !url.isEmpty {
+                row += "[\(title)](\(url))"
+            } else if let title, !title.isEmpty {
+                row += title
+            } else if let url, !url.isEmpty {
+                row += url
+            } else {
+                continue
+            }
+            if let snippet, !snippet.isEmpty {
+                row += "\n   \(snippet)"
+            }
+            lines.append(row)
+        }
+        return lines.isEmpty ? jsonText(value) : lines.joined(separator: "\n")
+    }
+
+    private static func formatAnswerValue(_ value: CodeJSONValue) -> String {
+        if let str = value.stringValue { return str }
+        if let arr = value.arrayValue {
+            return arr.compactMap(\.stringValue).joined(separator: "、")
+        }
+        return jsonText(value)
+    }
+
+    private static func unwrapToolOutputPayload(_ output: CodeJSONValue, matchingKey: String) -> CodeJSONValue? {
+        if output.t3Bool("isError") == true { return nil }
+        if output.field(matchingKey) != nil { return output }
+        if let text = output.stringValue, let parsed = decodeJSONString(text), parsed.field(matchingKey) != nil {
+            return parsed
+        }
+        for part in output.t3Array("content") {
+            if part.t3String("type") == "text",
+               let text = part.t3String("text"),
+               let parsed = decodeJSONString(text),
+               parsed.field(matchingKey) != nil {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    private static func decodeJSONString(_ text: String) -> CodeJSONValue? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(CodeJSONValue.self, from: data)
     }
 
     // MARK: - 会话列表
@@ -1213,18 +1861,25 @@ enum T3Mapping {
         let title = item?.t3String("title")
             ?? item?.t3String("prompt")
             ?? kindLabel(kind)
+        let elicitation = item?.field("elicitation") ?? request.field("elicitation")
+        let elicitationMode = elicitation?.t3String("mode")
+        let elicitationUrl = elicitation?.t3String("url")
+        let mcpFormFields = extractMcpFormFields(from: elicitation?.field("requestedSchema"))
         return ApprovalContext(
             request: CodeApprovalRequest(
                 id: id,
                 sessionId: threadId,
-                method: "select",
+                method: mcpFormFields.isEmpty ? "select" : "mcp_form",
                 title: title,
-                message: item?.t3String("prompt") ?? item?.t3String("reason") ?? "",
+                message: elicitation?.t3String("message") ?? item?.t3String("prompt") ?? item?.t3String("reason") ?? "",
                 options: labels,
                 placeholder: "",
                 prefill: "",
                 createdAt: createdAt,
-                optionWarnings: warnings
+                optionWarnings: warnings,
+                mcpFormFields: mcpFormFields.isEmpty ? nil : mcpFormFields,
+                elicitationUrl: elicitationUrl,
+                elicitationMode: elicitationMode
             ),
             kind: kind,
             decisions: decisions,
@@ -1234,6 +1889,35 @@ enum T3Mapping {
         )
     }
 
+    private static func extractMcpFormFields(from schema: CodeJSONValue?) -> [CodeMcpFormField] {
+        guard let properties = schema?.field("properties")?.objectValue, !properties.isEmpty else { return [] }
+        let requiredSet = Set(schema?.t3Array("required").compactMap(\.stringValue) ?? [])
+        return properties.keys.sorted().compactMap { (name) -> CodeMcpFormField? in
+            guard let prop = properties[name] else { return nil }
+            let rawType = prop.t3String("type") ?? "string"
+            let enumVals = prop.t3Array("enum").compactMap(\.stringValue)
+            let enumNames = prop.t3Array("enumNames").compactMap(\.stringValue)
+            let fieldType = enumVals.isEmpty ? rawType : "enum"
+            let defaultStr: String? = prop.field("default").flatMap { def in
+                if let s = def.stringValue { return s }
+                if let b = def.boolValue { return b ? "true" : "false" }
+                if let i = def.intValue { return String(i) }
+                if case .double(let d) = def { return String(d) }
+                return nil
+            }
+            return CodeMcpFormField(
+                name: name,
+                title: prop.t3String("title") ?? name,
+                detail: prop.t3String("description"),
+                fieldType: fieldType,
+                required: requiredSet.contains(name),
+                enumValues: enumVals.isEmpty ? nil : enumVals,
+                enumNames: enumNames.isEmpty ? nil : enumNames,
+                defaultValue: defaultStr
+            )
+        }
+    }
+
     private static func question(_ value: CodeJSONValue) -> CodeQuestion? {
         guard let id = value.t3String("id") else { return nil }
         let options = value.t3Array("options").compactMap { option -> CodeQuestionOption? in
@@ -1241,7 +1925,8 @@ enum T3Mapping {
             return CodeQuestionOption(
                 label: label,
                 detail: option.t3String("description") ?? "",
-                value: option.t3String("value") ?? label
+                value: option.t3String("value") ?? label,
+                preview: option.t3String("preview")
             )
         }
         return CodeQuestion(

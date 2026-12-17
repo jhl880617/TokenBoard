@@ -545,6 +545,7 @@ struct ClaudeFeaturesPage: View {
     @AppStorage(ClaudeFeaturePreference.webSearchKey) private var webSearchEnabled = true
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
     @AppStorage(ClaudeFeaturePreference.codeAutoHealthKey) private var codeAutoHealth = true
+    @AppStorage(ClaudeFeaturePreference.codeVoiceDictationKey) private var codeVoiceDictation = false
     @AppStorage(ClaudeFeaturePreference.toolAccessModeKey) private var toolAccessModeRaw = ClaudeToolAccessMode.auto.rawValue
 
     private var startPage: ClaudeStartPage {
@@ -676,6 +677,13 @@ struct ClaudeFeaturesPage: View {
                         title: "自动检测设备状态",
                         subtitle: "进入 Code 页或下拉刷新时自动检测远端设备在线状态。",
                         isOn: $codeAutoHealth
+                    )
+                    ClaudeDivider(leading: 58, trailing: 20)
+                    featureToggleRow(
+                        icon: Image(systemName: "mic"),
+                        title: "语音听写按钮",
+                        subtitle: "在 Code 输入框右侧显示 iOS 原生语音听写按钮，关闭后隐藏。",
+                        isOn: $codeVoiceDictation
                     )
                     if let codeStore {
                         ClaudeDivider(leading: 58, trailing: 20)

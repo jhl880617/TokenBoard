@@ -307,7 +307,7 @@ struct ClaudeBrowseView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
-                    await store.refreshSessions(silent: true)
+                    await store.refreshForPullToRefresh()
                 }
             } else {
                 ScrollView {
@@ -350,7 +350,7 @@ struct ClaudeBrowseView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
-                    await store.refreshSessions(silent: true)
+                    await store.refreshForPullToRefresh()
                 }
             }
         case .recent, .project:
@@ -409,7 +409,7 @@ struct ClaudeBrowseView: View {
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollDismissesKeyboard(.interactively)
-                .refreshable { await store.refreshSessions(silent: true) }
+                .refreshable { await store.refreshForPullToRefresh() }
             }
         default:
             EmptyView()

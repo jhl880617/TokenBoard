@@ -1010,8 +1010,13 @@ enum UsageFormat {
 
 @MainActor @Observable
 final class DashboardStore {
+    static let dismissedStaleSourcesKey = "dismissedStaleSources"
+
     private let repository: any SnapshotRepository
+    private let preferences: UserDefaults
     private var remoteSnapshot: DashboardSnapshot?
+    private var settledFailedSources: [String] = []
+    private(set) var dismissedStaleSources: Set<String>
     #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
     /// 手机自己读取的机场流量，优先于 Mac 快照里的同名卡片。
     private var vpnBalances: [BalanceAccount] = []
@@ -1115,7 +1120,69 @@ final class DashboardStore {
     /// 每次下拉刷新结束加一，界面据此给出成功或失败的触感反馈；自动刷新不计入。
     private(set) var manualRefreshCount = 0
 
-    init(repository: any SnapshotRepository) { self.repository = repository }
+    init(repository: any SnapshotRepository, preferences: UserDefaults? = nil) {
+        self.repository = repository
+        #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        let resolvedPreferences = preferences ?? SharedStorage.preferences
+        #else
+        let resolvedPreferences = preferences ?? .standard
+        #endif
+        self.preferences = resolvedPreferences
+        self.dismissedStaleSources = Set(resolvedPreferences.stringArray(forKey: Self.dismissedStaleSourcesKey) ?? [])
+    }
+
+    var visibleStaleSources: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        let combined = (snapshot?.staleSources ?? remoteSnapshot?.staleSources ?? []) + settledFailedSources
+        for raw in combined {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !dismissedStaleSources.contains(key), seen.insert(key).inserted else { continue }
+            result.append(key)
+        }
+        return result
+    }
+
+    var visibleStaleMessage: String? {
+        let active = visibleStaleSources
+        guard !active.isEmpty else { return nil }
+        let current = snapshot ?? remoteSnapshot
+        let names = active.map { Self.staleSourceDisplayName($0, snapshot: current) }
+        if names.count <= 2 {
+            return "\(names.joined(separator: "、"))暂时无法更新，已保留可用数据。"
+        }
+        return "\(names.prefix(2).joined(separator: "、"))等 \(names.count) 个来源暂时无法更新，已保留可用数据。"
+    }
+
+    func dismissCurrentStaleSources() {
+        let targets = visibleStaleSources
+        guard !targets.isEmpty else { return }
+        dismissedStaleSources.formUnion(targets)
+        preferences.set(Array(dismissedStaleSources).sorted(), forKey: Self.dismissedStaleSourcesKey)
+    }
+
+    static func staleSourceDisplayName(_ raw: String, snapshot: DashboardSnapshot?) -> String {
+        if raw == "t3" { return "T3 用量" }
+        if raw == "usage:points" { return "WorkBuddy 积分" }
+        if raw.hasPrefix("quota:") {
+            let id = String(raw.dropFirst("quota:".count))
+            let name = snapshot?.accounts.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame })?.displayName
+                ?? UsageSourcePolicy.name(id, provider: id)
+            return "\(name) 额度"
+        }
+        if raw.hasPrefix("balance:") {
+            let id = String(raw.dropFirst("balance:".count))
+            let name = snapshot?.balances.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame })?.name
+                ?? (id.caseInsensitiveCompare("workbuddy") == .orderedSame ? "WorkBuddy" : id)
+            return "\(name) 余额"
+        }
+        if raw.hasPrefix("usage:") {
+            let id = String(raw.dropFirst("usage:".count))
+            let name = UsageSourcePolicy.name(id, provider: id)
+            return "\(name) 用量"
+        }
+        return raw
+    }
 
     @ObservationIgnored private var loadingTask: Task<Void, Never>?
     @ObservationIgnored private var settlingTask: Task<Void, Never>?
@@ -1161,17 +1228,16 @@ final class DashboardStore {
 
     private func accept(_ snapshot: DashboardSnapshot) {
         remoteSnapshot = snapshot
+        settledFailedSources = []
         if snapshot.isStale == true {
             errorMessage = "后台暂时无法刷新，仍显示上次快照。"
-        } else if let stale = snapshot.staleSources, !stale.isEmpty {
-            errorMessage = "有 \(stale.count) 个来源暂时无法更新，已保留可用数据。"
         } else {
             errorMessage = nil
         }
     }
 
     private func settleIfNeeded(_ snapshot: DashboardSnapshot) {
-        guard snapshot.refreshingSources?.isEmpty == false else { return }
+        guard let refreshing = snapshot.refreshingSources, !refreshing.isEmpty else { return }
         // 初次响应先上屏。只再等待本轮完成一次，新一轮开始后丢弃旧响应。
         settlingTask = Task { [weak self, repository] in
             do {
@@ -1184,8 +1250,13 @@ final class DashboardStore {
                 self.scheduleWidgetUpdate()
                 #endif
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.errorMessage = "部分来源未能刷新，已显示可用数据。"
+                guard let self, !Task.isCancelled else { return }
+                let failed = refreshing.filter { $0 != "snapshot" }
+                if !failed.isEmpty {
+                    self.settledFailedSources = failed
+                } else {
+                    self.errorMessage = "部分来源未能刷新，已显示可用数据。"
+                }
             }
         }
     }

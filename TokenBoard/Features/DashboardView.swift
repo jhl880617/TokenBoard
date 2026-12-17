@@ -293,6 +293,12 @@ struct DashboardView: View {
             if store.hasRemoteSnapshot, let message = store.errorMessage {
                 ConnectionNoticeBanner(message: message)
                     .padding(.bottom, 14)
+            } else if store.snapshot != nil, let message = store.visibleStaleMessage {
+                ConnectionNoticeBanner(message: message, onDismiss: {
+                    ClaudeHaptics.impact()
+                    store.dismissCurrentStaleSources()
+                })
+                .padding(.bottom, 14)
             }
         }
     }

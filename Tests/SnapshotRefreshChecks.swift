@@ -13,6 +13,36 @@ private actor StaleProbe: SnapshotRepository {
     }
 }
 
+private actor StaleSourcesProbe: SnapshotRepository {
+    var stale: [String]
+    var refreshing: [String]? = nil
+    var failSettle = false
+
+    init(stale: [String], refreshing: [String]? = nil, failSettle: Bool = false) {
+        self.stale = stale
+        self.refreshing = refreshing
+        self.failSettle = failSettle
+    }
+
+    func update(stale: [String], refreshing: [String]? = nil, failSettle: Bool = false) {
+        self.stale = stale
+        self.refreshing = refreshing
+        self.failSettle = failSettle
+    }
+
+    func fetchSnapshot() async throws -> DashboardSnapshot {
+        var snapshot = try await DemoSnapshotRepository().fetchSnapshot()
+        snapshot.staleSources = stale.isEmpty ? nil : stale
+        snapshot.refreshingSources = refreshing
+        return snapshot
+    }
+
+    func fetchSettledSnapshot() async throws -> DashboardSnapshot {
+        if failSettle { throw URLError(.timedOut) }
+        return try await fetchSnapshot()
+    }
+}
+
 @main struct SnapshotRefreshChecks {
     @MainActor static func main() async throws {
         let url = URL(string: "https://example.invalid/api/v1/snapshot")!
@@ -96,6 +126,44 @@ private actor StaleProbe: SnapshotRepository {
         precondition(acct.hasExpiredWindows(forTrack: nil, asOf: now) == false)
         precondition(acct.visibleWindows(forTrack: nil, asOf: now.addingTimeInterval(7200)).isEmpty)
         precondition(acct.hasExpiredWindows(forTrack: nil, asOf: now.addingTimeInterval(7200)) == true)
-        print("重试、认证错误、取消、快速回退、窗口过期和缓存警告检查通过。")
+
+        // 按来源 ID 持久化隐藏失效来源提示：关闭后同来源永不再显，新来源出现再提示，整份快照失效不受影响。
+        let suiteName = "TokenBoard.SnapshotRefreshChecks.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let sourcesProbe = StaleSourcesProbe(stale: ["balance:workbuddy"])
+        let staleSourceStore = DashboardStore(repository: sourcesProbe, preferences: isolatedDefaults)
+        await staleSourceStore.load()
+        precondition(staleSourceStore.errorMessage == nil)
+        precondition(staleSourceStore.visibleStaleSources == ["balance:workbuddy"])
+        precondition(staleSourceStore.visibleStaleMessage?.contains("WorkBuddy") == true)
+
+        staleSourceStore.dismissCurrentStaleSources()
+        precondition(staleSourceStore.visibleStaleSources.isEmpty)
+        precondition(staleSourceStore.visibleStaleMessage == nil)
+
+        // 再次刷新仍为同一来源，且重新初始化 Store（模拟重启 App），仍保持隐藏。
+        await staleSourceStore.load(force: true)
+        precondition(staleSourceStore.visibleStaleMessage == nil)
+        let restartedStore = DashboardStore(repository: sourcesProbe, preferences: isolatedDefaults)
+        await restartedStore.load()
+        precondition(restartedStore.visibleStaleSources.isEmpty)
+        precondition(restartedStore.visibleStaleMessage == nil)
+
+        // 出现新的失效来源时，仅提示新来源，不重复提示已忽略来源。
+        await sourcesProbe.update(stale: ["balance:workbuddy", "t3"])
+        await restartedStore.load(force: true)
+        precondition(restartedStore.visibleStaleSources == ["t3"])
+        precondition(restartedStore.visibleStaleMessage == "T3 用量暂时无法更新，已保留可用数据。")
+
+        // 后台 settle 超时失败时，若只涉及已忽略来源则不打扰；涉及未忽略来源时可提示并永久关闭。
+        await sourcesProbe.update(stale: [], refreshing: ["balance:workbuddy"], failSettle: true)
+        await restartedStore.load(force: true)
+        try? await Task.sleep(for: .milliseconds(50))
+        precondition(restartedStore.errorMessage == nil)
+        precondition(restartedStore.visibleStaleMessage == nil)
+
+        print("重试、认证错误、取消、快速回退、窗口过期、按来源持久屏蔽和缓存警告检查通过。")
     }
 }

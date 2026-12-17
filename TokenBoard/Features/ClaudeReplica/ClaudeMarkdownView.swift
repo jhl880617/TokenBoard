@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -45,6 +46,11 @@ struct ClaudeMarkdownView: View, Equatable {
                             ClaudeInlineMarkdown.prewarm(cell, baseSize: 14)
                         }
                     }
+                case .media:
+                    break
+                case .details(let summary, let inner, _):
+                    ClaudeInlineMarkdown.prewarm(summary, baseSize: bodySize, defaultWeight: .semibold)
+                    prewarm(texts: [inner], fileRoot: fileRoot, bodySize: bodySize)
                 }
             }
         }
@@ -129,6 +135,19 @@ struct ClaudeMarkdownView: View, Equatable {
 
         case .table(let header, let aligns, let rows):
             ClaudeTableBlock(header: header, aligns: aligns, rows: rows).equatable()
+
+        case .media(let alt, let source):
+            ClaudeInlineMediaCard(alt: alt, source: source, fileRoot: fileRoot)
+
+        case .details(let summary, let inner, let initiallyOpen):
+            ClaudeDetailsBlockCard(
+                summary: summary,
+                bodyMarkdown: inner,
+                initiallyOpen: initiallyOpen,
+                bodySize: bodySize,
+                fileRoot: fileRoot,
+                fontScale: fontScale
+            )
         }
     }
 
@@ -528,6 +547,8 @@ private enum ClaudeMDBlock {
     case rule
     case code(String, String)
     case table([String], [ClaudeTableAlign], [[String]])
+    case media(alt: String, source: String)
+    case details(summary: String, body: String, initiallyOpen: Bool)
 }
 
 private enum ClaudeMarkdownParser {
@@ -562,6 +583,10 @@ private enum ClaudeMarkdownParser {
         var codeFence: String?
         var codeLang = ""
         var codeLines: [String] = []
+        var detailsDepth = 0
+        var detailsInitiallyOpen = false
+        var detailsSummary = ""
+        var detailsLines: [String] = []
 
         func flush() {
             if !para.isEmpty {
@@ -596,11 +621,75 @@ private enum ClaudeMarkdownParser {
             if let fence = codeFence {
                 let closing = trimmed.prefix { $0 == fence.first }
                 if closing.count >= fence.count && trimmed.dropFirst(closing.count).isEmpty {
-                    blocks.append(.code(codeLang, codeLines.joined(separator: "\n")))
+                    let blockText = codeLines.joined(separator: "\n")
+                    if detailsDepth > 0 {
+                        detailsLines.append("\(fence)\(codeLang)\n\(blockText)\n\(fence)")
+                    } else {
+                        blocks.append(.code(codeLang, blockText))
+                    }
                     codeFence = nil
                     codeLines = []
                 } else {
                     codeLines.append(line)
+                }
+                continue
+            }
+
+            if detailsDepth > 0 {
+                let lower = trimmed.lowercased()
+                if lower.hasPrefix("<details") {
+                    detailsDepth += 1
+                    detailsLines.append(line)
+                    continue
+                }
+                if lower.contains("</details>") {
+                    detailsDepth -= 1
+                    if detailsDepth == 0 {
+                        let beforeClose = line.replacingOccurrences(
+                            of: "</details>",
+                            with: "",
+                            options: .caseInsensitive
+                        ).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !beforeClose.isEmpty { detailsLines.append(beforeClose) }
+                        let summaryText = detailsSummary.isEmpty ? "展开详情" : detailsSummary
+                        blocks.append(.details(
+                            summary: summaryText,
+                            body: detailsLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
+                            initiallyOpen: detailsInitiallyOpen
+                        ))
+                        detailsSummary = ""
+                        detailsLines = []
+                        detailsInitiallyOpen = false
+                    } else {
+                        detailsLines.append(line)
+                    }
+                    continue
+                }
+                if detailsSummary.isEmpty, let summary = extractSummary(trimmed) {
+                    detailsSummary = summary
+                    continue
+                }
+                detailsLines.append(line)
+                continue
+            }
+
+            let lowerTrimmed = trimmed.lowercased()
+            if lowerTrimmed.hasPrefix("<details") && lowerTrimmed.contains(">") {
+                flush()
+                detailsInitiallyOpen = lowerTrimmed.contains(" open") || lowerTrimmed.contains("open>")
+                detailsSummary = extractSummary(trimmed) ?? ""
+                if lowerTrimmed.contains("</details>") {
+                    let cleaned = stripDetailsWrapper(trimmed)
+                    blocks.append(.details(
+                        summary: detailsSummary.isEmpty ? "展开详情" : detailsSummary,
+                        body: cleaned,
+                        initiallyOpen: detailsInitiallyOpen
+                    ))
+                    detailsSummary = ""
+                    detailsInitiallyOpen = false
+                } else {
+                    detailsDepth = 1
+                    detailsLines = []
                 }
                 continue
             }
@@ -625,6 +714,11 @@ private enum ClaudeMarkdownParser {
 
             if trimmed.isEmpty {
                 flush()
+                continue
+            }
+            if let media = standaloneMedia(trimmed) {
+                flush()
+                blocks.append(.media(alt: media.alt, source: media.source))
                 continue
             }
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
@@ -659,8 +753,56 @@ private enum ClaudeMarkdownParser {
         if codeFence != nil {
             blocks.append(.code(codeLang, codeLines.joined(separator: "\n")))
         }
+        if detailsDepth > 0 {
+            let summaryText = detailsSummary.isEmpty ? "展开详情" : detailsSummary
+            blocks.append(.details(
+                summary: summaryText,
+                body: detailsLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
+                initiallyOpen: detailsInitiallyOpen
+            ))
+        }
         flush()
         return blocks
+    }
+
+    private static let standaloneMediaPattern = try! NSRegularExpression(
+        pattern: #"^!\[([^\]\n]*)\]\(([^)\n]+)\)$"#
+    )
+
+    private static func standaloneMedia(_ line: String) -> (alt: String, source: String)? {
+        guard line.hasPrefix("![") && line.hasSuffix(")") else { return nil }
+        let ns = line as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let match = standaloneMediaPattern.firstMatch(in: line, range: range),
+              match.range.location == 0, match.range.length == ns.length else { return nil }
+        let alt = ns.substring(with: match.range(at: 1))
+        var target = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.hasPrefix("<"), target.hasSuffix(">"), target.count >= 2 {
+            target = String(target.dropFirst().dropLast())
+        }
+        guard !target.isEmpty else { return nil }
+        return (alt, target)
+    }
+
+    private static func extractSummary(_ text: String) -> String? {
+        let lower = text.lowercased()
+        guard let start = lower.range(of: "<summary"),
+              let openEnd = lower.range(of: ">", range: start.upperBound..<lower.endIndex),
+              let close = lower.range(of: "</summary>", range: openEnd.upperBound..<lower.endIndex) else {
+            return nil
+        }
+        let sIdx = text.index(text.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: openEnd.upperBound))
+        let eIdx = text.index(text.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: close.lowerBound))
+        return String(text[sIdx..<eIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripDetailsWrapper(_ text: String) -> String {
+        var out = text
+        if let regex = try? NSRegularExpression(pattern: #"<details[^>]*>|<summary[^>]*>.*?</summary>|</details>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func heading(_ s: String) -> (Int, String)? {
@@ -864,5 +1006,337 @@ private enum ClaudeCodeHighlighter {
             i += 1
         }
         return AttributedString(mutable)
+    }
+}
+
+// MARK: - Markdown 内联媒体块（图片 / 音视频，支持本地路径、网络链接与 t3-context://v1/image）
+
+private struct ClaudeInlineMediaCard: View {
+    let alt: String
+    let source: String
+    let fileRoot: String?
+
+    @State private var image: UIImage?
+    @State private var mediaFileURL: URL?
+    @State private var isAudioOnly = false
+    @State private var isLoading = true
+    @State private var failedMessage: String?
+    @State private var fullscreenImage: IdentifiablePreviewImage?
+    @State private var player: AVPlayer?
+
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm"]
+    private static let audioExtensions: Set<String> = ["mp3", "wav", "m4a", "aac", "flac", "ogg"]
+
+    private var displayCaption: String {
+        let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let url = URL(string: source) {
+            if let path = ClaudePathLinker.path(from: url, root: fileRoot) {
+                return (path as NSString).lastPathComponent
+            }
+            if !url.lastPathComponent.isEmpty && url.lastPathComponent != "/" {
+                return url.lastPathComponent
+            }
+        }
+        return "媒体"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let image {
+                Button {
+                    ClaudeHaptics.selection()
+                    fullscreenImage = IdentifiablePreviewImage(image: image, title: displayCaption)
+                } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: 340)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+            } else if let player {
+                if isAudioOnly {
+                    ClaudeInlineAudioBar(player: player, title: displayCaption)
+                } else {
+                    VideoPlayer(player: player)
+                        .frame(height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+                        )
+                }
+            } else if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载 \(displayCaption)…")
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+                )
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    Text(failedMessage ?? displayCaption)
+                        .font(BoardFont.sans(13))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+                )
+            }
+
+            if !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (image != nil || player != nil) {
+                Text(alt)
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+        }
+        .task(id: source) { await loadMedia() }
+        .onDisappear { player?.pause() }
+        .fullScreenCover(item: $fullscreenImage) { target in
+            FullscreenImageViewer(image: target.image, title: target.title) {
+                fullscreenImage = nil
+            }
+        }
+    }
+
+    private func loadMedia() async {
+        isLoading = true
+        failedMessage = nil
+        image = nil
+        player = nil
+        mediaFileURL = nil
+        isAudioOnly = false
+        defer { isLoading = false }
+
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        // 1. data:image/...;base64,...
+        if lower.hasPrefix("data:image/"), let comma = trimmed.firstIndex(of: ",") {
+            let b64 = String(trimmed[trimmed.index(after: comma)...])
+            if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+               let img = UIImage(data: data) {
+                image = img
+                return
+            }
+        }
+
+        guard let url = URL(string: trimmed) else {
+            failedMessage = "无法解析媒体地址"
+            return
+        }
+
+        // 2. t3-context://v1/image/<id>
+        if let ctx = ClaudePathLinker.contextLink(from: url), ctx.kind == "image" {
+            if let data = try? await T3CodeBackend.shared.attachmentData(
+                attachmentId: ctx.id,
+                fileName: displayCaption,
+                mimeType: "image/png"
+            ), let img = UIImage(data: data) {
+                image = img
+                return
+            }
+            failedMessage = "无法加载上下文图片"
+            return
+        }
+
+        // 3. 本地 Mac 路径（tbpath: / file: / 相对路径）
+        if let localPath = ClaudePathLinker.path(from: url, root: fileRoot) {
+            let ext = (localPath as NSString).pathExtension.lowercased()
+            do {
+                let payload = try await MacFileClient.shared.read(path: localPath)
+                guard let data = payload.rawData else {
+                    failedMessage = "文件暂无可预览内容"
+                    return
+                }
+                if Self.videoExtensions.contains(ext) || Self.audioExtensions.contains(ext) {
+                    if let cachedURL = QuickLookPreviewCache.write(
+                        data: data,
+                        name: (localPath as NSString).lastPathComponent,
+                        defaultExtension: ext
+                    ) {
+                        mediaFileURL = cachedURL
+                        isAudioOnly = Self.audioExtensions.contains(ext)
+                        player = AVPlayer(url: cachedURL)
+                        return
+                    }
+                }
+                if let decoded = UIImage(data: data) {
+                    image = decoded
+                    return
+                }
+                failedMessage = "无法解码本地媒体"
+            } catch {
+                failedMessage = error.localizedDescription
+            }
+            return
+        }
+
+        // 4. 网络媒体（http/https）
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            let ext = url.pathExtension.lowercased()
+            if Self.videoExtensions.contains(ext) || Self.audioExtensions.contains(ext) {
+                isAudioOnly = Self.audioExtensions.contains(ext)
+                player = AVPlayer(url: url)
+                return
+            }
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                if let img = UIImage(data: data) {
+                    image = img
+                    return
+                }
+                failedMessage = "无法解码网络图片"
+            } catch {
+                failedMessage = "网络图片加载失败"
+            }
+            return
+        }
+
+        failedMessage = "暂不支持该媒体协议"
+    }
+}
+
+struct ClaudeInlineAudioBar: View {
+    let player: AVPlayer
+    let title: String
+    @State private var isPlaying = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                ClaudeHaptics.selection()
+                if isPlaying {
+                    player.pause()
+                    isPlaying = false
+                } else {
+                    if let item = player.currentItem, item.currentTime() >= item.duration, item.duration.seconds.isFinite {
+                        player.seek(to: .zero)
+                    }
+                    player.play()
+                    isPlaying = true
+                }
+            } label: {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(BoardTheme.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(BoardFont.sans(13.5, weight: .medium))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+                Text(isPlaying ? "正在播放音频" : "点击播放音频")
+                    .font(BoardFont.sans(11.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+        )
+    }
+}
+
+// MARK: - <details>/<summary> 折叠块
+
+private struct ClaudeDetailsBlockCard: View {
+    let summary: String
+    let bodyMarkdown: String
+    let bodySize: CGFloat
+    let fileRoot: String?
+    let fontScale: String
+
+    @State private var isExpanded: Bool
+
+    init(
+        summary: String,
+        bodyMarkdown: String,
+        initiallyOpen: Bool,
+        bodySize: CGFloat,
+        fileRoot: String?,
+        fontScale: String
+    ) {
+        self.summary = summary
+        self.bodyMarkdown = bodyMarkdown
+        self.bodySize = bodySize
+        self.fileRoot = fileRoot
+        self.fontScale = fontScale
+        _isExpanded = State(initialValue: initiallyOpen)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                ClaudeHaptics.selection()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .frame(width: 14)
+                    ClaudeInlineMarkdown.text(summary, baseSize: max(13.5, bodySize - 0.5), defaultWeight: .medium)
+                        .foregroundStyle(ClaudePalette.ink)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded && !bodyMarkdown.isEmpty {
+                Rectangle()
+                    .fill(ClaudePalette.border.opacity(0.6))
+                    .frame(height: 0.7)
+                    .padding(.horizontal, 12)
+                ClaudeMarkdownView(
+                    text: bodyMarkdown,
+                    bodySize: max(13.5, bodySize - 0.5),
+                    fileRoot: fileRoot,
+                    fontScale: fontScale
+                )
+                .padding(12)
+            }
+        }
+        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(ClaudePalette.border.opacity(0.75), lineWidth: 0.8)
+        )
     }
 }

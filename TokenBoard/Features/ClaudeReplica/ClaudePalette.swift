@@ -1204,6 +1204,7 @@ enum ClaudeFeaturePreference {
     static let webSearchKey = "claudeFeatureWebSearch"
     static let autoScrollKey = "claudeFeatureAutoScroll"
     static let codeAutoHealthKey = "claudeFeatureCodeAutoHealth"
+    static let codeVoiceDictationKey = "claudeFeatureCodeVoiceDictation"
     static let toolAccessModeKey = "claudeFeatureToolAccessMode"
     static let codeDeviceNameKey = "claudeConnectorCodeDeviceName"
     static let codeEndpointKey = "claudeConnectorCodeEndpoint"

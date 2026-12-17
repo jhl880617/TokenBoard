@@ -478,9 +478,12 @@ final class T3UsageStore {
         onAccountsChanged?()
     }
 
-    private func refreshQuota(_ current: Int) {
-        guard quotaTask == nil else { return }
-        quotaTask = Task { [weak self] in
+    private func refreshQuotaAndWait(_ current: Int) async {
+        if let existing = quotaTask {
+            await existing.value
+            return
+        }
+        let task = Task { [weak self] in
             // 失败或断线不等于服务端清空额度。强刷结束后只接受已确认的配置。
             _ = await T3CodeBackend.shared.fetchProviderUsageAccounts(forceRefresh: true)
             let config = try? await T3CodeBackend.shared.usageConfiguration()
@@ -488,6 +491,8 @@ final class T3UsageStore {
             self.quotaTask = nil
             if let config { self.updateAccounts(T3Mapping.usageLimitAccounts(config: config)) }
         }
+        quotaTask = task
+        await task.value
     }
 
     func refresh(force: Bool = false, zone: TimeZone = .current) async {
@@ -531,9 +536,16 @@ final class T3UsageStore {
             let config = try await T3CodeBackend.shared.usageConfiguration()
             guard isCurrent(current) else { return }
             updateAccounts(T3Mapping.usageLimitAccounts(config: config))
-            if force { refreshQuota(current) }
-            try await read(current, config: config, force: force, zone: zone) { payload in
-                try await T3CodeBackend.shared.fetchUsageSummary(payload: payload)
+            if force {
+                async let quotaRefresh: Void = refreshQuotaAndWait(current)
+                try await read(current, config: config, force: force, zone: zone) { payload in
+                    try await T3CodeBackend.shared.fetchUsageSummary(payload: payload)
+                }
+                await quotaRefresh
+            } else {
+                try await read(current, config: config, force: force, zone: zone) { payload in
+                    try await T3CodeBackend.shared.fetchUsageSummary(payload: payload)
+                }
             }
             return
         } catch {
@@ -548,6 +560,12 @@ final class T3UsageStore {
                 let client = T3Client(credentials: T3Credentials(baseURL: url, accessToken: token))
                 do {
                     try await client.connect()
+                    if force {
+                        _ = try? await client.call(
+                            "server.refreshProviders",
+                            payload: .object(["limitsOnly": .bool(true), "fresh": .bool(true)])
+                        )
+                    }
                     let raw = try await client.call("server.getConfig", payload: .object([:]))
                     let config = raw.field("config") ?? raw
                     if isCurrent(current), config.field("providers")?.arrayValue != nil {

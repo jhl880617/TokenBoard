@@ -1,3 +1,4 @@
+import AVKit
 import ImageIO
 import PDFKit
 import QuickLook
@@ -29,6 +30,8 @@ struct MacFilePreviewSheet: View {
     @State private var image: UIImage?
     @State private var svgSource: String?
     @State private var pdfData: Data?
+    @State private var mediaPlayer: AVPlayer?
+    @State private var isAudioMedia = false
     @State private var rawBinaryData: Data?
     @State private var showsRawSource = false
     @State private var findTrigger = 0
@@ -72,7 +75,7 @@ struct MacFilePreviewSheet: View {
     private var isShowingFindableText: Bool {
         if listing != nil || errorText != nil || isLoading { return false }
         if svgSource != nil { return showsRawSource }
-        if pdfData != nil || image != nil { return false }
+        if pdfData != nil || image != nil || mediaPlayer != nil { return false }
         if content?.text != nil { return !isMarkdownFile || showsRawSource }
         return false
     }
@@ -177,6 +180,20 @@ struct MacFilePreviewSheet: View {
         } else if let pdfData {
             PDFKitPreviewView(data: pdfData)
                 .ignoresSafeArea(edges: .bottom)
+        } else if let mediaPlayer {
+            if isAudioMedia {
+                VStack(spacing: 16) {
+                    Spacer()
+                    ClaudeInlineAudioBar(player: mediaPlayer, title: title)
+                        .padding(.horizontal, 20)
+                    Spacer()
+                }
+                .onDisappear { mediaPlayer.pause() }
+            } else {
+                VideoPlayer(player: mediaPlayer)
+                    .ignoresSafeArea(edges: .bottom)
+                    .onDisappear { mediaPlayer.pause() }
+            }
         } else if let image {
             imageView(image)
         } else if let content, let text = content.text {
@@ -344,6 +361,9 @@ struct MacFilePreviewSheet: View {
             image = nil
             svgSource = nil
             pdfData = nil
+            mediaPlayer?.pause()
+            mediaPlayer = nil
+            isAudioMedia = false
             rawBinaryData = nil
             showsRawSource = false
         }
@@ -395,6 +415,17 @@ struct MacFilePreviewSheet: View {
                 rawBinaryData = data
             } else {
                 errorText = "PDF 解码失败"
+            }
+        } else if ["mp4", "mov", "m4v", "webm", "mp3", "wav", "m4a", "aac", "flac", "ogg"].contains(ext)
+                    || mime.hasPrefix("video/") || mime.hasPrefix("audio/") {
+            content = payload
+            if let data = payload.rawData,
+               let fileURL = QuickLookPreviewCache.write(data: data, name: title, defaultExtension: ext.isEmpty ? "mp4" : ext) {
+                rawBinaryData = data
+                isAudioMedia = ["mp3", "wav", "m4a", "aac", "flac", "ogg"].contains(ext) || mime.hasPrefix("audio/")
+                mediaPlayer = AVPlayer(url: fileURL)
+            } else {
+                errorText = "音视频读取失败"
             }
         } else if let data = payload.rawData, let decoded = await Task.detached(priority: .userInitiated, operation: {
             Self.decodeImage(from: data)

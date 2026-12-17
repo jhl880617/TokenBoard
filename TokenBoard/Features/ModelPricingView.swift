@@ -23,7 +23,7 @@ struct ModelPricingView: View {
 
     @State private var activeTab: PageTab = .prices
     @State private var sourcesAddTrigger = 0
-    @State private var sourcesRefreshTrigger = 0
+    @State private var sourcesRefreshAction: (() async -> Void)?
     @State private var payload: ModelPricesPayload? = ModelPricingClient.loadCachedSync()
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -208,7 +208,9 @@ struct ModelPricingView: View {
                             dashboardStore: dashboardStore,
                             embedded: true,
                             addTrigger: sourcesAddTrigger,
-                            refreshTrigger: sourcesRefreshTrigger
+                            onRegisterRefresh: { action in
+                                sourcesRefreshAction = action
+                            }
                         )
                     }
                 }
@@ -261,8 +263,11 @@ struct ModelPricingView: View {
         .refreshable {
             if activeTab == .prices {
                 await loadPrices()
+            } else if let refreshSources = sourcesRefreshAction {
+                await refreshSources()
             } else {
-                sourcesRefreshTrigger += 1
+                _ = await VpnTrafficStore.shared.refreshAll(force: true)
+                await dashboardStore.reloadNow()
             }
         }
         .sheet(item: $editorTarget) { target in

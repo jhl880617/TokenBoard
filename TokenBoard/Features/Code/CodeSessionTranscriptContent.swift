@@ -57,6 +57,7 @@ struct CodeSessionTranscriptContent: View {
     let visibleGroupLimit: Int
     var activeSearchGroupID: String? = nil
     var matchedSearchGroupIDs: Set<String> = []
+    var onOpenThread: ((String) -> Void)? = nil
     let onLoadOlderHistory: (_ anchorGroupID: String?, _ hasHiddenLocalGroups: Bool) -> Void
 
     @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
@@ -212,26 +213,18 @@ struct CodeSessionTranscriptContent: View {
 
     @ViewBuilder
     private func userAttachments(_ item: CodeTimelineItem) -> some View {
-        if let attachments = item.attachments {
-            ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
-                if (attachment.kind == "image" || attachment.mimeType.hasPrefix("image/")), attachment.id != nil {
-                    CodeAttachmentThumbnail(store: store, attachment: attachment) { image in
-                        previewImage = IdentifiablePreviewImage(image: image, title: attachment.name)
-                    }
-                } else {
-                    Button {
-                        guard let id = attachment.id else { return }
-                        Task { previewFileURL = await store.attachmentFileURL(id: id, name: attachment.name) }
-                    } label: {
-                        Label { Text(attachment.name) } icon: { ClaudeGlyph.paperclip.sized(13) }
-                            .font(BoardFont.sans(12))
-                            .lineLimit(1)
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(attachment.id == nil)
+        if let attachments = item.attachments, !attachments.isEmpty {
+            CodeAttachmentRichStrip(
+                store: store,
+                attachments: attachments,
+                alignment: .trailing,
+                onPreviewImage: { image, name in
+                    previewImage = IdentifiablePreviewImage(image: image, title: name)
+                },
+                onPreviewFileURL: { url in
+                    previewFileURL = url
                 }
-            }
+            )
         }
     }
 
@@ -247,6 +240,8 @@ struct CodeSessionTranscriptContent: View {
                         nil
                     }
                     CodeResponseGroupRow(
+                        store: store,
+                        sessionID: sessionID,
                         group: group,
                         running: isRunning && lastGroupID == group.id,
                         fileRoot: fileRoot,
@@ -254,6 +249,19 @@ struct CodeSessionTranscriptContent: View {
                         fontScale: conversationFontScale,
                         copiedItemIDInGroup: copiedInGroup,
                         onOpenActivity: { activityID = group.id },
+                        onOpenThread: { targetId in
+                            if let onOpenThread {
+                                onOpenThread(targetId)
+                            } else {
+                                Task { await store.openSession(targetId) }
+                            }
+                        },
+                        onPreviewImage: { image, name in
+                            previewImage = IdentifiablePreviewImage(image: image, title: name)
+                        },
+                        onPreviewFileURL: { url in
+                            previewFileURL = url
+                        },
                         onCopy: { item in
                             UIPasteboard.general.string = item.text
                             ClaudeHaptics.impact()
@@ -354,16 +362,7 @@ struct CodeSessionTranscriptContent: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         case "compaction", "notice":
-            HStack(spacing: 8) {
-                ClaudeDivider()
-                Text(item.text)
-                    .font(BoardFont.sans(12))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                ClaudeDivider()
-            }
-            .padding(.vertical, 4)
+            CodeNoticeRichRow(item: item)
         default:
             EmptyView()
         }
@@ -466,6 +465,8 @@ struct CodeSessionTranscriptContent: View {
 
 /// 独立 Equatable 回复行：流式输出或复制某一条时，其他未变化的历史回复完全跳过 SwiftUI body 重算。
 private struct CodeResponseGroupRow: View, Equatable {
+    let store: CodeStore
+    let sessionID: String
     let group: CodeTimelineGroup
     let running: Bool
     let fileRoot: String?
@@ -473,12 +474,16 @@ private struct CodeResponseGroupRow: View, Equatable {
     let fontScale: String
     let copiedItemIDInGroup: String?
     let onOpenActivity: () -> Void
+    let onOpenThread: (String) -> Void
+    let onPreviewImage: (UIImage, String) -> Void
+    let onPreviewFileURL: (URL) -> Void
     let onCopy: (CodeTimelineItem) -> Void
     let onSelectText: (String) -> Void
     let onShareText: (String) -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.group == rhs.group
+        lhs.sessionID == rhs.sessionID
+            && lhs.group == rhs.group
             && lhs.running == rhs.running
             && lhs.fileRoot == rhs.fileRoot
             && lhs.bodySize == rhs.bodySize
@@ -529,12 +534,80 @@ private struct CodeResponseGroupRow: View, Equatable {
             }
             ForEach(group.items) { item in
                 if visibleIDs.contains(item.id) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ClaudeMarkdownView(text: item.text, bodySize: bodySize, fileRoot: fileRoot, fontScale: fontScale).equatable()
-                        if !running && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            assistantActionRow(item)
-                        }
+                    visibleItemBody(item)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func visibleItemBody(_ item: CodeTimelineItem) -> some View {
+        if let htmlRender = item.htmlRender {
+            CodeHTMLRenderCard(htmlRender: htmlRender)
+        } else if let mcpApp = item.mcpApp {
+            CodeMcpAppCard(sessionID: sessionID, itemID: item.id, app: mcpApp)
+        } else if let homeWidget = item.homeWidget {
+            CodeHomeWidgetCard(widget: homeWidget)
+        } else if let secret = item.secretRequest {
+            CodeSecretRequestCard(itemId: item.id, info: secret) { single, values, decline in
+                await store.answerSecretRequest(itemId: item.id, secret: single, values: values, decline: decline)
+            }
+        } else if let feedback = item.feedbackRequest {
+            CodeFeedbackRequestCard(info: feedback) { send, includeConv in
+                await store.answerFeedbackRequest(itemId: item.id, send: send, includeConversation: includeConv)
+            }
+        } else if let link = item.linkRequest {
+            CodeLinkRequestCard(info: link) {
+                await store.recordLinkRequestDecision(itemId: item.id, info: link, status: "declined")
+            }
+        } else if let handoff = item.handoffRequest {
+            CodeHandoffRequestCard(info: handoff) {
+                await store.recordHandoffRequestDecision(itemId: item.id, info: handoff, status: "declined")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if let viewedImages = item.viewedImages, !viewedImages.isEmpty {
+                    CodeViewedImagesStrip(images: viewedImages, title: "查看了图片")
+                }
+                if let attachments = item.attachments, !attachments.isEmpty {
+                    CodeAttachmentRichStrip(
+                        store: store,
+                        attachments: attachments,
+                        alignment: .leading,
+                        onPreviewImage: onPreviewImage,
+                        onPreviewFileURL: onPreviewFileURL
+                    )
+                }
+                let hasBodyText = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if hasBodyText {
+                    ClaudeMarkdownView(text: item.text, bodySize: bodySize, fileRoot: fileRoot, fontScale: fontScale).equatable()
+                }
+                if item.isContentOmitted, item.role == "assistant" {
+                    Button {
+                        ClaudeHaptics.selection()
+                        Task { _ = await store.hydrateOmittedTurnItem(itemId: item.id) }
+                    } label: {
+                        Label("加载完整正文", systemImage: "arrow.down.circle")
+                            .font(BoardFont.sans(12.5, weight: .medium))
+                            .foregroundStyle(BoardTheme.accent)
                     }
+                    .buttonStyle(.plain)
+                }
+                if let event = item.threadEvent {
+                    CodeThreadEventCard(
+                        item: item,
+                        event: event,
+                        onOpenThread: onOpenThread,
+                        onImplementPlan: { planId, freshContext in
+                            _ = await store.implementPlan(planId: planId, freshContext: freshContext)
+                        },
+                        onHydrateOmitted: {
+                            _ = await store.hydrateOmittedTurnItem(itemId: item.id)
+                        }
+                    )
+                }
+                if !running && hasBodyText {
+                    assistantActionRow(item)
                 }
             }
         }

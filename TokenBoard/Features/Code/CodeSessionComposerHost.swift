@@ -33,6 +33,7 @@ struct CodeSessionComposerHost: View {
     @State private var showsPromptStash = false
     @State private var attachmentUploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var speechDictation = CodeSpeechDictation()
+    @AppStorage(ClaudeFeaturePreference.codeVoiceDictationKey) private var voiceDictationEnabled = false
 
     private static let attachmentLimit = 8 * 1024 * 1024
     private static let attachmentCountLimit = 5
@@ -82,7 +83,15 @@ struct CodeSessionComposerHost: View {
                     CodeQuestionCardView(
                         request: req,
                         isSubmitting: store.isSubmittingApproval,
-                        onSubmit: { answers in Task { await store.answerQuestions(req, answers: answers) } },
+                        onSubmit: { answers, attachmentsByQuestion in
+                            Task {
+                                await store.answerQuestions(
+                                    req,
+                                    answers: answers,
+                                    attachmentsByQuestionId: attachmentsByQuestion
+                                )
+                            }
+                        },
                         onDismiss: { Task { await store.dismissQuestion(req) } }
                     )
                     .id(req.id)
@@ -105,6 +114,11 @@ struct CodeSessionComposerHost: View {
                             }
                         },
                         onInput: { val in Task { await store.resolveApproval(req, value: val) } },
+                        onSubmitForm: { content in
+                            Task {
+                                await store.resolveApproval(req, confirmed: true, elicitationContent: content)
+                            }
+                        },
                         onCancel: { Task { await store.resolveApproval(req, cancelled: true) } }
                     )
                     .id(req.id)
@@ -262,6 +276,9 @@ struct CodeSessionComposerHost: View {
                 }
                 queuedEditRun = nil
             }
+        }
+        .onChange(of: voiceDictationEnabled) { _, enabled in
+            if !enabled { speechDictation.stop() }
         }
         .alert("语音输入", isPresented: Binding(
             get: { speechDictation.errorMessage != nil },
@@ -693,7 +710,7 @@ struct CodeSessionComposerHost: View {
                     submit(draft, attachments: pendingAttachments, fileQuotes: fileQuotes, mode: "queue")
                 },
                 prefersPendingQueueIcon: isPendingDeliveryMode,
-                voiceAccessory: AnyView(voiceInputButton)
+                voiceAccessory: voiceDictationEnabled ? AnyView(voiceInputButton) : nil
             )
         }
     }

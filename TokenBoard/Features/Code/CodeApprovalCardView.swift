@@ -8,12 +8,15 @@ struct CodeApprovalCardView: View {
     let allowsSelectionNote: Bool
     let onSelect: (String?, String) -> Void
     let onInput: (String) -> Void
+    let onSubmitForm: (([String: CodeJSONValue]) -> Void)?
     let onCancel: () -> Void
 
     @State private var inputText: String
     @State private var showsRejectReason = false
     @State private var rejectReason = ""
     @State private var selectionNote = ""
+    @State private var formStrings: [String: String] = [:]
+    @State private var formBools: [String: Bool] = [:]
 
     init(
         request: CodeApprovalRequest,
@@ -23,6 +26,7 @@ struct CodeApprovalCardView: View {
         allowsSelectionNote: Bool,
         onSelect: @escaping (String?, String) -> Void,
         onInput: @escaping (String) -> Void,
+        onSubmitForm: (([String: CodeJSONValue]) -> Void)? = nil,
         onCancel: @escaping () -> Void
     ) {
         self.request = request
@@ -32,8 +36,22 @@ struct CodeApprovalCardView: View {
         self.allowsSelectionNote = allowsSelectionNote
         self.onSelect = onSelect
         self.onInput = onInput
+        self.onSubmitForm = onSubmitForm
         self.onCancel = onCancel
         _inputText = State(initialValue: request.prefill)
+        var initialStrings: [String: String] = [:]
+        var initialBools: [String: Bool] = [:]
+        for field in request.mcpFormFields ?? [] {
+            if field.fieldType == "boolean" {
+                initialBools[field.name] = field.defaultValue == "true"
+            } else if let def = field.defaultValue {
+                initialStrings[field.name] = def
+            } else if let firstEnum = field.enumValues?.first {
+                initialStrings[field.name] = firstEnum
+            }
+        }
+        _formStrings = State(initialValue: initialStrings)
+        _formBools = State(initialValue: initialBools)
     }
 
     var body: some View {
@@ -59,7 +77,17 @@ struct CodeApprovalCardView: View {
                     .textSelection(.enabled)
             }
 
-            if request.method == "confirm" {
+            if let urlStr = request.elicitationUrl, let url = URL(string: urlStr) {
+                Link(destination: url) {
+                    Label("打开外部授权页面", systemImage: "arrow.up.right.square")
+                        .font(BoardFont.sans(13, weight: .semibold))
+                        .foregroundStyle(BoardTheme.accent)
+                }
+            }
+
+            if request.method == "mcp_form", let fields = request.mcpFormFields, !fields.isEmpty {
+                mcpFormSection(fields)
+            } else if request.method == "confirm" {
                 if showsRejectReason, let onRejectWithReason {
                     let reason = rejectReason.trimmingCharacters(in: .whitespacesAndNewlines)
                     approvalField("输入拒绝原因", text: $rejectReason, axis: .vertical, lines: 1...3)
@@ -131,6 +159,85 @@ struct CodeApprovalCardView: View {
                 .strokeBorder(BoardTheme.accent.opacity(0.42), lineWidth: 1)
         }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+    }
+
+    private func mcpFormSection(_ fields: [CodeMcpFormField]) -> some View {
+        let canSubmitForm = fields.allSatisfy { field in
+            if !field.required || field.fieldType == "boolean" { return true }
+            return !(formStrings[field.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(fields) { field in
+                VStack(alignment: .leading, spacing: 4) {
+                    if field.fieldType == "boolean" {
+                        Toggle(field.title, isOn: Binding(
+                            get: { formBools[field.name] ?? false },
+                            set: { formBools[field.name] = $0 }
+                        ))
+                        .font(BoardFont.sans(13.5, weight: .medium))
+                        .tint(BoardTheme.accent)
+                    } else {
+                        Text(field.title + (field.required ? " *" : ""))
+                            .font(BoardFont.sans(12.5, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                        if let detail = field.detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(BoardFont.sans(11.5))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        if field.fieldType == "enum", let values = field.enumValues, !values.isEmpty {
+                            Picker(field.title, selection: Binding(
+                                get: { formStrings[field.name] ?? values[0] },
+                                set: { formStrings[field.name] = $0 }
+                            )) {
+                                ForEach(Array(values.enumerated()), id: \.offset) { idx, val in
+                                    let display = (field.enumNames?.indices.contains(idx) == true) ? field.enumNames![idx] : val
+                                    Text(display).tag(val)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .tint(BoardTheme.accent)
+                        } else {
+                            approvalField(
+                                field.detail ?? "输入 \(field.title)",
+                                text: Binding(
+                                    get: { formStrings[field.name] ?? "" },
+                                    set: { formStrings[field.name] = $0 }
+                                ),
+                                axis: .horizontal,
+                                lines: 1...2
+                            )
+                            .keyboardType((field.fieldType == "number" || field.fieldType == "integer") ? .decimalPad : .default)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                actionButton("拒绝", height: 38, ink: ClaudePalette.secondaryInk) {
+                    onConfirm(false)
+                }
+                actionButton("提交表单", tint: canSubmitForm ? BoardTheme.accent : ClaudePalette.disabledSendFill, height: 38) {
+                    var content: [String: CodeJSONValue] = [:]
+                    for field in fields {
+                        if field.fieldType == "boolean" {
+                            content[field.name] = .bool(formBools[field.name] ?? false)
+                        } else {
+                            let raw = (formStrings[field.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if raw.isEmpty && !field.required { continue }
+                            if field.fieldType == "integer", let i = Int(raw) {
+                                content[field.name] = .int(i)
+                            } else if field.fieldType == "number", let d = Double(raw) {
+                                content[field.name] = .double(d)
+                            } else {
+                                content[field.name] = .string(raw)
+                            }
+                        }
+                    }
+                    onSubmitForm?(content)
+                }
+                .disabled(!canSubmitForm)
+            }
+        }
     }
 
     private func approvalField(_ placeholder: String, text: Binding<String>, axis: Axis, lines: ClosedRange<Int>) -> some View {

@@ -7,11 +7,15 @@ struct CodeToolCardView: View {
     let tool: CodeToolCall
     var sessionID: String? = nil
     var itemID: String? = nil
+    var onHydrateOmitted: (() async -> Void)? = nil
+    var onOpenThread: ((String) -> Void)? = nil
     @State private var expanded = false
     @State private var copyFeedback: (section: CopySection, id: UUID)?
     @State private var liveOutput: String = ""
     @State private var isStreamingLiveOutput = false
     @State private var liveOutputTruncated = false
+    @State private var isHydratingOmitted = false
+    @State private var didAttemptHydrate = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -106,6 +110,39 @@ struct CodeToolCardView: View {
                         CodeInlineDiffBlock(diff: diff, showsFullPath: false)
                     }
 
+                    if let images = tool.outputImages, !images.isEmpty {
+                        CodeViewedImagesStrip(images: images, title: "工具图片输出")
+                    }
+
+                    if let childThreadId = tool.childThreadId, !childThreadId.isEmpty, let onOpenThread {
+                        Button {
+                            ClaudeHaptics.selection()
+                            onOpenThread(childThreadId)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 12))
+                                Text("打开子会话：\(tool.childThreadTitle ?? tool.name)")
+                                    .font(BoardFont.sans(12.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(BoardTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(BoardTheme.accent.opacity(0.1), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if isHydratingOmitted {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在从 T3 拉取完整内容…")
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                    }
+
                     let displayedOutput = !liveOutput.isEmpty ? liveOutput : tool.output
                     if !displayedOutput.isEmpty || isStreamingLiveOutput {
                         VStack(alignment: .leading, spacing: 4) {
@@ -142,6 +179,13 @@ struct CodeToolCardView: View {
             }
         }
         .claudeCard()
+        .task(id: expanded) {
+            guard expanded, tool.isContentOmitted, !didAttemptHydrate, let onHydrateOmitted else { return }
+            didAttemptHydrate = true
+            isHydratingOmitted = true
+            await onHydrateOmitted()
+            isHydratingOmitted = false
+        }
         .task(id: liveStreamKey) {
             guard expanded, tool.status == "running", tool.kind == "bash",
                   let sessionID, let itemID, !itemID.isEmpty else {

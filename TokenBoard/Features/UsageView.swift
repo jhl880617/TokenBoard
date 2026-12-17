@@ -40,6 +40,11 @@ struct UsageView: View {
                     if snapshot?.isDemo == true { DemoNotice() }
                     if snapshot != nil, let error = store.errorMessage {
                         Text(error).font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk).padding(.leading, 4)
+                    } else if snapshot != nil, let staleMessage = store.visibleStaleMessage {
+                        ConnectionNoticeBanner(message: staleMessage, onDismiss: {
+                            ClaudeHaptics.impact()
+                            store.dismissCurrentStaleSources()
+                        })
                     } else if let warning = store.cacheWarningMessage {
                         Text(warning).font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk).padding(.leading, 4)
                     }
@@ -56,10 +61,6 @@ struct UsageView: View {
                             .foregroundStyle(BoardTheme.accent)
                         }
                         .padding(.horizontal, 4)
-                    }
-                    if snapshot?.staleSources?.contains("t3") == true {
-                        Text("T3 用量尚未完整更新，当前显示可用记录。")
-                            .font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
                     }
                     if let fixedProvider {
                         let account = snapshot?.accounts.first(where: { $0.id == fixedProvider.id }) ?? fixedProvider

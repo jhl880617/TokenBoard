@@ -463,6 +463,15 @@ struct CodeToolDiff: Codable, Hashable, Sendable {
     let truncated: Bool?
 }
 
+struct CodeToolOutputImage: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    var attachmentId: String? = nil
+    var path: String? = nil
+    var mimeType: String? = nil
+    var dataBase64: String? = nil
+    var label: String? = nil
+}
+
 struct CodeToolCall: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var name: String
@@ -474,6 +483,10 @@ struct CodeToolCall: Codable, Identifiable, Hashable, Sendable {
     var status: String
     var durationMs: Double?
     var diff: CodeToolDiff?
+    var isContentOmitted: Bool = false
+    var outputImages: [CodeToolOutputImage]? = nil
+    var childThreadId: String? = nil
+    var childThreadTitle: String? = nil
 }
 
 struct CodeTimelineAttachment: Codable, Hashable, Sendable {
@@ -563,6 +576,233 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct CodeHTMLRenderHeightSample: Codable, Hashable, Sendable {
+    let width: Int
+    let height: Int
+}
+
+/// T3 `html_render` 工具产出的内嵌网页附件。
+struct CodeHTMLRender: Codable, Hashable, Sendable {
+    let attachmentId: String
+    var title: String? = nil
+    var height: Int? = nil
+    var heights: [CodeHTMLRenderHeightSample]? = nil
+
+    var displayTitle: String {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "HTML 预览" : trimmed
+    }
+
+    var fileName: String {
+        let base = displayTitle
+        return base.lowercased().hasSuffix(".html") ? base : "\(base).html"
+    }
+
+    func estimatedHeight(forWidth width: Double) -> Double {
+        let targetWidth = Int(width.rounded())
+        if let samples = heights, !samples.isEmpty {
+            let sorted = samples.sorted { $0.width < $1.width }
+            if let exact = sorted.first(where: { $0.width >= targetWidth }) {
+                return Double(max(140, exact.height))
+            }
+            if let last = sorted.last {
+                return Double(max(140, last.height))
+            }
+        }
+        if let height, height > 0 {
+            return Double(max(140, height))
+        }
+        return 360
+    }
+}
+
+/// T3 MCP App（`t3McpApp`）工具返回的嵌入式交互视图。
+struct CodeMcpAppRender: Codable, Hashable, Sendable {
+    let resourceUri: String
+    var server: String? = nil
+    var toolName: String? = nil
+    var title: String? = nil
+    var height: Int? = nil
+    var toolInputJSON: String? = nil
+    var toolOutputJSON: String? = nil
+
+    var displayTitle: String {
+        let t = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !t.isEmpty { return t }
+        if let toolName, !toolName.isEmpty { return toolName }
+        return "MCP 应用"
+    }
+}
+
+/// T3 `t3_widget_set` 工具关联的首页小组件。
+struct CodeHomeWidgetRef: Codable, Hashable, Sendable {
+    let widgetId: String
+    var title: String? = nil
+}
+
+/// T3 `todo_list` 单条任务步骤（保留 pending / running / completed 三态）。
+struct CodeTodoStep: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    var text: String
+    var status: String
+}
+
+/// T3 `secret_request` 表单字段。
+struct CodeSecretRequestField: Codable, Identifiable, Hashable, Sendable {
+    let name: String
+    var label: String
+    var placeholder: String? = nil
+    var isSecret: Bool = true
+    var isOptional: Bool = false
+
+    var id: String { name }
+}
+
+/// T3 `secret_request` 敏感凭据请求卡。
+struct CodeSecretRequestInfo: Codable, Hashable, Sendable {
+    var label: String
+    var reason: String
+    var url: String? = nil
+    var placeholder: String? = nil
+    var delivery: String? = nil
+    var fields: [CodeSecretRequestField]? = nil
+    var status: String
+}
+
+/// T3 `feedback_request` 代理反馈上报请求卡。
+struct CodeFeedbackRequestInfo: Codable, Hashable, Sendable {
+    var kind: String
+    var subject: String
+    var expected: String
+    var actual: String
+    var workaround: String
+    var hasConversationTrace: Bool = false
+    var status: String
+}
+
+/// T3 `link_request` 跨机关联请求卡。
+struct CodeLinkRequestInfo: Codable, Hashable, Sendable {
+    var url: String? = nil
+    var reason: String
+    var environmentId: String? = nil
+    var label: String? = nil
+    var hint: String? = nil
+    var requestedAccess: String? = nil
+    var status: String
+    var linkedLabel: String? = nil
+    var failure: String? = nil
+    var runId: String? = nil
+    var nodeId: String? = nil
+}
+
+/// T3 `handoff_request` 跨机移交请求卡。
+struct CodeHandoffRequestInfo: Codable, Hashable, Sendable {
+    var environmentId: String? = nil
+    var label: String? = nil
+    var projectId: String? = nil
+    var continuationPrompt: String? = nil
+    var status: String
+    var acceptedLabel: String? = nil
+    var runId: String? = nil
+    var nodeId: String? = nil
+}
+
+struct CodeAnsweredQA: Codable, Hashable, Sendable, Identifiable {
+    let question: String
+    let answer: String
+    var id: String { question + "|" + answer }
+}
+
+/// T3 线程级/结构化事件卡（通知、新建子线程、分叉、移交、计划状态、已回答提问、已处理审批、检查点）。
+struct CodeThreadEventInfo: Codable, Hashable, Sendable {
+    let eventKind: String
+    var title: String? = nil
+    var summary: String? = nil
+    var detail: String? = nil
+    var outcome: String? = nil
+    var targetThreadId: String? = nil
+    var targetModel: String? = nil
+    var strategy: String? = nil
+    var planId: String? = nil
+    var planStatus: String? = nil
+    var fileCount: Int? = nil
+    var additions: Int? = nil
+    var deletions: Int? = nil
+    var files: [String]? = nil
+    var filesOmitted: Bool? = nil
+    var answeredPairs: [CodeAnsweredQA]? = nil
+}
+
+/// T3 `error` 条目结构化重试与验证链接信息。
+struct CodeErrorDetail: Codable, Hashable, Sendable {
+    var failureClass: String? = nil
+    var verificationUrl: String? = nil
+    var retryAttempt: Int? = nil
+    var retryMaxAttempts: Int? = nil
+    var retryDelayMs: Int? = nil
+}
+
+/// T3 `system_notice` 里的 MCP 登录提示。
+struct CodeMcpSignInNotice: Codable, Hashable, Sendable {
+    let server: String
+    var requested: Bool = false
+}
+
+/// T3 `t3-context://v1/<kind>/<id>` 上下文引用记录。
+struct CodeContextRecord: Codable, Identifiable, Hashable, Sendable {
+    let contextId: String
+    let kind: String
+    let label: String
+    var filePath: String? = nil
+    var rangeLabel: String? = nil
+    var attachmentId: String? = nil
+    var threadId: String? = nil
+    var snippet: String? = nil
+
+    var id: String { "\(kind):\(contextId)" }
+
+    static func extract(from context: CodeJSONValue?) -> [CodeContextRecord] {
+        guard let records = context?.t3Array("records"), !records.isEmpty else { return [] }
+        return records.prefix(200).compactMap { rec in
+            guard let contextId = rec.t3String("contextId"),
+                  let kind = rec.t3String("kind") else { return nil }
+            let label = rec.t3String("label")
+                ?? rec.t3String("title")
+                ?? rec.t3String("fileName")
+                ?? rec.t3String("filePath")
+                ?? kind
+            let snippet = rec.t3String("diff")
+                ?? rec.t3String("text")
+                ?? rec.t3String("excerpt")
+                ?? rec.t3String("output")
+            return CodeContextRecord(
+                contextId: contextId,
+                kind: kind,
+                label: label,
+                filePath: rec.t3String("filePath") ?? rec.t3String("path"),
+                rangeLabel: rec.t3String("rangeLabel"),
+                attachmentId: rec.t3String("attachmentId") ?? rec.field("attachment")?.t3String("id"),
+                threadId: rec.t3String("threadId"),
+                snippet: snippet
+            )
+        }
+    }
+}
+
+/// MCP `mode: "form"` elicitation 的动态表单字段。
+struct CodeMcpFormField: Codable, Identifiable, Hashable, Sendable {
+    let name: String
+    var title: String
+    var detail: String? = nil
+    var fieldType: String
+    var required: Bool = false
+    var enumValues: [String]? = nil
+    var enumNames: [String]? = nil
+    var defaultValue: String? = nil
+
+    var id: String { name }
+}
+
 struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var role: String
@@ -575,6 +815,7 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var timestamp: String
     var toolCall: CodeToolCall?
     var attachments: [CodeTimelineAttachment]? = nil
+    var htmlRender: CodeHTMLRender? = nil
     /// 所属 run，用于把同一条消息的重复投递合并成一个气泡。
     var runId: String? = nil
     var itemKind: String? = nil
@@ -586,6 +827,20 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var ordinal: Int? = nil
     /// Stable v2 message identity: a raw message and its turn item represent the same input.
     var originMessageID: String? = nil
+    var isContentOmitted: Bool = false
+    var viewedImages: [CodeToolOutputImage]? = nil
+    var mcpApp: CodeMcpAppRender? = nil
+    var homeWidget: CodeHomeWidgetRef? = nil
+    var todoSteps: [CodeTodoStep]? = nil
+    var secretRequest: CodeSecretRequestInfo? = nil
+    var feedbackRequest: CodeFeedbackRequestInfo? = nil
+    var linkRequest: CodeLinkRequestInfo? = nil
+    var handoffRequest: CodeHandoffRequestInfo? = nil
+    var threadEvent: CodeThreadEventInfo? = nil
+    var errorDetail: CodeErrorDetail? = nil
+    var mcpSignIn: CodeMcpSignInNotice? = nil
+    var compactionSummary: String? = nil
+    var contextRecords: [CodeContextRecord]? = nil
 }
 
 extension CodeTimelineItem {
@@ -593,29 +848,48 @@ extension CodeTimelineItem {
     var isCommentaryItem: Bool { phase == "commentary" }
     var isFinalAnswerItem: Bool { phase == "final_answer" }
     var isAutomationMessage: Bool { isAutomation == true || scheduledTaskId != nil }
+    var hasAttachments: Bool { !(attachments?.isEmpty ?? true) }
+    var hasAlwaysVisibleCard: Bool {
+        htmlRender != nil
+            || mcpApp != nil
+            || homeWidget != nil
+            || secretRequest != nil
+            || feedbackRequest != nil
+            || linkRequest != nil
+            || handoffRequest != nil
+            || threadEvent != nil
+            || itemKind == "sent_message"
+            || itemKind == "preview_recording"
+            || !(viewedImages?.isEmpty ?? true)
+    }
 
     /// 是否适合作为对话流主文案或会话摘要（排除 todo_list 与 commentary 过程播报）。
     var isPrimaryAssistantText: Bool {
         role == "assistant"
-            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments)
             && !isTodoListItem
             && !isCommentaryItem
     }
 
     /// 计算一轮回复中应在主对话流展示的助手消息 ID；其余中间播报与任务清单折叠进思考过程。
     static func visibleResponseItemIDs(in items: [CodeTimelineItem], isRunning: Bool) -> Set<String> {
+        var visible = Set<String>()
+        for item in items where item.hasAlwaysVisibleCard {
+            visible.insert(item.id)
+        }
         let candidates: [(offset: Int, item: CodeTimelineItem)] = items.enumerated().compactMap { offset, item in
+            let hasBody = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || item.hasAttachments
             guard item.role == "assistant",
-                  !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !item.hasAlwaysVisibleCard,
+                  hasBody,
                   !item.isTodoListItem else {
                 return nil
             }
             return (offset, item)
         }
-        guard !candidates.isEmpty else { return [] }
+        guard !candidates.isEmpty else { return visible }
 
-        var visible = Set<String>()
-        for (_, item) in candidates where item.isFinalAnswerItem || item.itemKind == "proposed_plan" {
+        for (_, item) in candidates where item.isFinalAnswerItem || item.itemKind == "proposed_plan" || item.hasAttachments {
             visible.insert(item.id)
         }
 
@@ -851,6 +1125,14 @@ struct CodeTimelineGroupIndex: Sendable {
         a.id == b.id && a.role == b.role && a.itemKind == b.itemKind &&
         a.phase == b.phase && a.delivery == b.delivery && a.runId == b.runId &&
         a.timestamp == b.timestamp && a.durationMs == b.durationMs && a.toolCall == b.toolCall &&
+        a.attachments == b.attachments && a.htmlRender == b.htmlRender &&
+        a.mcpApp == b.mcpApp && a.homeWidget == b.homeWidget &&
+        a.viewedImages == b.viewedImages && a.isContentOmitted == b.isContentOmitted &&
+        a.todoSteps == b.todoSteps && a.secretRequest == b.secretRequest &&
+        a.feedbackRequest == b.feedbackRequest && a.linkRequest == b.linkRequest &&
+        a.handoffRequest == b.handoffRequest && a.threadEvent == b.threadEvent &&
+        a.errorDetail == b.errorDetail && a.mcpSignIn == b.mcpSignIn &&
+        a.compactionSummary == b.compactionSummary && a.contextRecords == b.contextRecords &&
         a.thinking.isEmpty == b.thinking.isEmpty && hasText(a.text) == hasText(b.text)
     }
 
@@ -872,12 +1154,18 @@ struct CodeApprovalRequest: Codable, Identifiable, Hashable, Sendable {
     /// 智能体在问用户问题（区别于工具审批）；有值时界面改用提问卡片。
     var questions: [CodeQuestion]? = nil
     var optionWarnings: [String: String]? = nil
+    /// MCP `mode: "form"` elicitation 表单字段定义。
+    var mcpFormFields: [CodeMcpFormField]? = nil
+    /// MCP `mode: "url"` elicitation 外部链接。
+    var elicitationUrl: String? = nil
+    var elicitationMode: String? = nil
 }
 
 struct CodeQuestionOption: Codable, Hashable, Sendable, Identifiable {
     let label: String
     let detail: String
     let value: String
+    var preview: String? = nil
 
     var id: String { value + "|" + label }
 }

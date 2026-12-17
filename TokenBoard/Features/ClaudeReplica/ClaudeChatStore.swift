@@ -820,6 +820,29 @@ final class ClaudeChatStore {
         return true
     }
 
+    /// 浏览页（最近会话 / 项目列表）手动下拉刷新：
+    /// - 直连 API 模式：真实探测直连通道连通性与直连余额，不做空转。
+    /// - Mac 网关模式：并行刷新远端会话列表并强制做一次通道健康检查。
+    func refreshForPullToRefresh() async {
+        if isDirectMode {
+            async let healthTask: Void = checkHealth(force: true, silent: false)
+            if DirectChatSettings.isConfigured {
+                async let balanceTask: Void = DirectChatUsageStore.shared.refreshBalance(
+                    config: DirectChatSettings.currentConfig,
+                    remote: nil,
+                    force: true
+                )
+                _ = await (healthTask, balanceTask)
+            } else {
+                await healthTask
+            }
+            return
+        }
+        async let sessionsTask: Void = refreshSessions(silent: false)
+        async let healthTask: Void = checkHealth(force: true, silent: true)
+        _ = await (sessionsTask, healthTask)
+    }
+
     func refreshSessions(silent: Bool = false) async {
         guard !isDirectMode else { return }
         guard ClaudeChatClient.isConfigured, !isLoadingSessions else { return }

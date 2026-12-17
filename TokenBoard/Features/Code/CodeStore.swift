@@ -857,6 +857,8 @@ final class CodeStore {
     }
 
     private var refreshGeneration = 0
+    @ObservationIgnored private var refreshForced = false
+    @ObservationIgnored private var refreshForceQueued = false
 
     func refreshAll(silent: Bool = false) async {
         #if DEBUG
@@ -869,24 +871,35 @@ final class CodeStore {
             return
         }
         startShellObservation()
-        if !silent { isRefreshing = true }
+        let wantsForce = !silent
+        if wantsForce { isRefreshing = true }
         if let refreshTask {
+            if wantsForce && !refreshForced { refreshForceQueued = true }
             await refreshTask.value
             return
         }
         refreshGeneration += 1
         let generation = refreshGeneration
-        let task = Task { await fetchIndex(generation: generation, force: !silent) }
+        refreshForced = wantsForce
+        refreshForceQueued = false
+        let task = Task {
+            await fetchIndex(generation: generation, force: wantsForce)
+            if refreshForceQueued, refreshGeneration == generation {
+                refreshForceQueued = false
+                refreshForced = true
+                await fetchIndex(generation: generation, force: true)
+            }
+        }
         refreshTask = task
         await task.value
         if refreshGeneration == generation {
             refreshTask = nil
+            refreshForced = false
             isRefreshing = false
         }
     }
 
     private func fetchIndex(generation: Int, force: Bool) async {
-        async let statusFailure = updateHostStatus(generation: generation)
         var listFailure: String?
         do {
             let list = try await T3CodeBackend.shared.listSessions(engine: "all", force: force)
@@ -914,8 +927,18 @@ final class CodeStore {
         } catch {
             listFailure = error.localizedDescription
         }
-        let hostFailure = await statusFailure
-        if listFailure == nil, force || archivedSessions.isEmpty {
+        let hostFailure = await updateHostStatus(generation: generation)
+        if listFailure == nil, force {
+            let currentProjects = self.projects
+            async let archivedTask: [CodeSessionSummary]? = try? await T3CodeBackend.shared.archivedSessions()
+            async let modelsTask: Void = loadFavoriteModels()
+            async let iconsTask: Void = CodeProjectIconCache.shared.reloadForRefresh(projects: currentProjects)
+            let archived = await archivedTask
+            _ = await (modelsTask, iconsTask)
+            if let archived, self.refreshGeneration == generation, self.archivedSessions != archived {
+                self.archivedSessions = archived
+            }
+        } else if listFailure == nil, archivedSessions.isEmpty {
             Task { [weak self] in
                 guard let archived = try? await T3CodeBackend.shared.archivedSessions(),
                       let self, self.refreshGeneration == generation else { return }
@@ -935,7 +958,9 @@ final class CodeStore {
             persistIndexSnapshot()
             schedulePreload()
             refreshWorkingTreeStats(for: sessions)
-            Task { [weak self] in await self?.loadFavoriteModels() }
+            if !force {
+                Task { [weak self] in await self?.loadFavoriteModels() }
+            }
         }
     }
 
@@ -1904,7 +1929,8 @@ final class CodeStore {
         confirmed: Bool? = nil,
         value: String? = nil,
         cancelled: Bool = false,
-        feedback: String? = nil
+        feedback: String? = nil,
+        elicitationContent: [String: CodeJSONValue]? = nil
     ) async {
         guard !isSubmittingApproval,
               let session = activeSession, session.id == req.sessionId, session.readOnly != true,
@@ -1927,7 +1953,8 @@ final class CodeStore {
                     feedback: feedback,
                     confirmed: confirmed,
                     value: value,
-                    cancelled: cancelled
+                    cancelled: cancelled,
+                    elicitationContent: elicitationContent
                 )
             }
         } catch {
@@ -2966,8 +2993,12 @@ final class CodeStore {
         }
     }
 
-    /// 回答智能体的提问；answers 是「问题 id → 选中的值」。
-    func answerQuestions(_ request: CodeApprovalRequest, answers: [String: [String]]) async {
+    /// 回答智能体的提问；answers 是「问题 id → 选中的值」，可选附带按问题挂载的附件。
+    func answerQuestions(
+        _ request: CodeApprovalRequest,
+        answers: [String: [String]],
+        attachmentsByQuestionId: [String: [CodeAttachmentUpload]] = [:]
+    ) async {
         guard !isSubmittingApproval,
               let session = activeSession, session.id == request.sessionId,
               pendingApprovals.contains(where: { $0.id == request.id })
@@ -2979,7 +3010,8 @@ final class CodeStore {
             try await T3CodeBackend.shared.respondQuestions(
                 sessionId: request.sessionId,
                 requestId: request.id,
-                answers: answers
+                answers: answers,
+                attachmentsByQuestionId: attachmentsByQuestionId
             )
         } catch {
             sessionError = error.localizedDescription
@@ -2987,6 +3019,155 @@ final class CodeStore {
         }
         pendingApprovals.removeAll { $0.id == request.id }
         activeSession?.awaitingApproval = !pendingApprovals.isEmpty
+    }
+
+    /// 按需向 T3 拉取被省略的正文/输出/diff（`orchestration.getTurnItem`）并原地回填时间线。
+    @discardableResult
+    func hydrateOmittedTurnItem(itemId: String) async -> CodeTimelineItem? {
+        guard let sessionId = activeSession?.id else { return nil }
+        do {
+            guard let hydrated = try await T3CodeBackend.shared.fetchTurnItemDetail(
+                threadId: sessionId,
+                itemId: itemId
+            ) else { return nil }
+            guard activeSession?.id == sessionId else { return nil }
+            if let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { $0 = hydrated }
+            }
+            return hydrated
+        } catch {
+            if activeSession?.id == sessionId {
+                sessionError = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    /// 回复 `secret_request` 凭据请求。
+    func answerSecretRequest(
+        itemId: String,
+        secret: String? = nil,
+        values: [String: String]? = nil,
+        decline: Bool = false
+    ) async -> Bool {
+        guard let sessionId = activeSession?.id else { return false }
+        sessionError = nil
+        do {
+            try await T3CodeBackend.shared.answerSecretRequest(
+                threadId: sessionId,
+                turnItemId: itemId,
+                secret: secret,
+                values: values,
+                decline: decline
+            )
+            if activeSession?.id == sessionId, let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { item in
+                    item.secretRequest?.status = decline ? "declined" : "saved"
+                }
+            }
+            return true
+        } catch {
+            if activeSession?.id == sessionId { sessionError = error.localizedDescription }
+            return false
+        }
+    }
+
+    /// 回复 `feedback_request` 代理反馈上报。
+    func answerFeedbackRequest(
+        itemId: String,
+        send: Bool,
+        includeConversation: Bool = false
+    ) async -> Bool {
+        guard let sessionId = activeSession?.id else { return false }
+        sessionError = nil
+        do {
+            try await T3CodeBackend.shared.answerFeedbackRequest(
+                threadId: sessionId,
+                turnItemId: itemId,
+                send: send,
+                includeConversation: includeConversation
+            )
+            if activeSession?.id == sessionId, let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { item in
+                    item.feedbackRequest?.status = send ? "sent" : "declined"
+                }
+            }
+            return true
+        } catch {
+            if activeSession?.id == sessionId { sessionError = error.localizedDescription }
+            return false
+        }
+    }
+
+    /// 回复 `link_request` 跨机关联请求。
+    func recordLinkRequestDecision(
+        itemId: String,
+        info: CodeLinkRequestInfo,
+        status: String
+    ) async -> Bool {
+        guard let sessionId = activeSession?.id else { return false }
+        sessionError = nil
+        do {
+            try await T3CodeBackend.shared.recordLinkRequestDecision(
+                threadId: sessionId,
+                turnItemId: itemId,
+                info: info,
+                status: status
+            )
+            if activeSession?.id == sessionId, let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { item in
+                    item.linkRequest?.status = status
+                }
+            }
+            return true
+        } catch {
+            if activeSession?.id == sessionId { sessionError = error.localizedDescription }
+            return false
+        }
+    }
+
+    /// 回复 `handoff_request` 跨机移交请求。
+    func recordHandoffRequestDecision(
+        itemId: String,
+        info: CodeHandoffRequestInfo,
+        status: String
+    ) async -> Bool {
+        guard let sessionId = activeSession?.id else { return false }
+        sessionError = nil
+        do {
+            try await T3CodeBackend.shared.recordHandoffRequestDecision(
+                threadId: sessionId,
+                turnItemId: itemId,
+                info: info,
+                status: status
+            )
+            if activeSession?.id == sessionId, let idx = timelineOffset(for: itemId) {
+                replaceTimelineItem(at: idx) { item in
+                    item.handoffRequest?.status = status
+                }
+            }
+            return true
+        } catch {
+            if activeSession?.id == sessionId { sessionError = error.localizedDescription }
+            return false
+        }
+    }
+
+    /// 按计划实施（触发 `sourcePlanRef` + 可选 `freshContext`）。
+    func implementPlan(planId: String, freshContext: Bool) async -> Bool {
+        guard let sessionId = activeSession?.id else { return false }
+        sessionError = nil
+        do {
+            try await T3CodeBackend.shared.implementPlan(
+                sessionId: sessionId,
+                planId: planId,
+                freshContext: freshContext
+            )
+            return true
+        } catch {
+            if activeSession?.id == sessionId { sessionError = error.localizedDescription }
+            return false
+        }
     }
 
     func dismissQuestion(_ request: CodeApprovalRequest) async {

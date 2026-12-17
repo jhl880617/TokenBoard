@@ -1649,7 +1649,8 @@ actor T3CodeBackend {
                 guard let payload else { break }
                 let previousItem = payload.t3String("id").flatMap { state.items[$0] }
                 insert(payload, into: &state)
-                if hidesQueuedInput(payload, state: state, isTurnItem: true) { break }
+                if hidesQueuedInput(payload, state: state, isTurnItem: true)
+                    || isDuplicateAsyncAnswerUserMessage(payload, in: state) { break }
                 if let previousItem,
                    let id = payload.t3String("id"),
                    let itemType = payload.t3String("type"),
@@ -1982,8 +1983,24 @@ actor T3CodeBackend {
         return T3Mapping.timelineEntry(
             item,
             model: T3Mapping.modelFullId(selection: selection),
-            engine: engineName(threadId: threadId, state: state)
+            engine: engineName(threadId: threadId, state: state),
+            plans: state.plans
         )
+    }
+
+    private func isDuplicateAsyncAnswerUserMessage(_ item: CodeJSONValue, in state: ThreadStream) -> Bool {
+        guard item.t3String("type") == "user_message",
+              let msgId = item.t3String("messageId"),
+              msgId.hasPrefix("async-answer:") else {
+            return false
+        }
+        let reqId = String(msgId.dropFirst("async-answer:".count))
+        let runId = item.t3String("runId")
+        return state.items.values.contains { candidate in
+            candidate.t3String("type") == "user_input_request"
+                && candidate.field("questionAnswer")?.t3String("requestId") == reqId
+                && (runId == nil || candidate.t3String("runId") == runId)
+        }
     }
 
     private func timelineItems(
@@ -2001,9 +2018,23 @@ actor T3CodeBackend {
         let selection = threadRow(threadId)?.field("modelSelection")
             ?? state.projection?.field("thread")?.field("modelSelection")
         let model = T3Mapping.modelFullId(selection: selection)
+        var asyncAnswerRuns: [String: String] = [:]
+        for item in state.items.values {
+            if item.t3String("type") == "user_input_request",
+               let reqId = item.field("questionAnswer")?.t3String("requestId"),
+               let runId = item.t3String("runId") {
+                asyncAnswerRuns["async-answer:\(reqId)"] = runId
+            }
+        }
         return (ids ?? state.order[...]).compactMap { id in
             guard let item = state.items[id], !hidesQueuedInput(item, state: state, isTurnItem: true) else { return nil }
-            return T3Mapping.timelineEntry(item, model: model, engine: engine)?.item
+            if item.t3String("type") == "user_message",
+               let msgId = item.t3String("messageId"),
+               let answeredRunId = asyncAnswerRuns[msgId],
+               answeredRunId == item.t3String("runId") {
+                return nil
+            }
+            return T3Mapping.timelineEntry(item, model: model, engine: engine, plans: state.plans)?.item
         }
     }
 
@@ -2281,7 +2312,15 @@ actor T3CodeBackend {
     }
 
     func listSessions(engine: String, force: Bool) async throws -> CodeSessionsListResponse {
+        if force {
+            retryTimer?.cancel()
+            retryTimer = nil
+        }
+        let wasAlreadyConnected = client != nil && hasShellSnapshot && linkPhase.isConnected && activeHostKey == pairedHostKey
         try await ensureConnected()
+        if force && wasAlreadyConnected {
+            try await forceSyncFromServer()
+        }
         let indexed = indexedShell().list
         guard engine != "all" else { return indexed }
         let sessions = indexed.sessions.filter { $0.engine == engine }
@@ -2291,6 +2330,51 @@ actor T3CodeBackend {
             projects: T3Mapping.projects(shell: shellValue(), sessions: sessions),
             subagentsByParent: indexed.subagentsByParent
         )
+    }
+
+    /// 手动下拉刷新时主动向 T3 拉取最新配置与完整 Shell 快照；若现有长连接已半死，自动触发重连。
+    private func forceSyncFromServer() async throws {
+        guard let source = client, activeHostKey == pairedHostKey else {
+            try await ensureConnected()
+            return
+        }
+        let subscription = await source.subscription("orchestration.subscribeShell", payload: T3ShellWire.sparseRequest)
+        do {
+            async let freshConfig = call("server.getConfig", payload: .object([:]), timeoutSeconds: 8)
+            async let freshSnapshot = Self.awaitFullShell(subscription.stream, attempt: 1)
+            let snapshot = try await freshSnapshot
+            guard client === source else {
+                await source.cancelSubscription(subscription)
+                return
+            }
+            handleShellValue(snapshot, from: source)
+            startShellSubscription(on: source, existing: subscription.stream)
+            if let rawConfig = try? await freshConfig, client === source {
+                let nextConfig = rawConfig.field("config") ?? rawConfig
+                let streamFields: CodeJSONValue = .object([
+                    "usageLimitSources": config?.field("usageLimitSources") ?? .array([])
+                ])
+                config = T3Mapping.configuration(nextConfig, previous: streamFields)
+                resumeConfigWaiters()
+                persistRoutes()
+                notifyShellObservers()
+                notifyUsageAccountsObservers()
+            }
+        } catch is CancellationError {
+            await source.cancelSubscription(subscription)
+            throw CancellationError()
+        } catch {
+            await source.cancelSubscription(subscription)
+            let failure = mapped(error)
+            if client === source, isRetryableError(failure) {
+                handleUnexpectedDrop(for: source)
+                retryTimer?.cancel()
+                retryTimer = nil
+                try await ensureConnected()
+                return
+            }
+            throw failure
+        }
     }
 
     /// 归档线程不在 shell 流里，单独拉一份快照。
@@ -3344,9 +3428,12 @@ actor T3CodeBackend {
         )
     }
 
-    /// 校验当前线程仍待用户回答，按服务器给出的原始选项值提交。
+    /// 校验当前线程仍待用户回答，按服务器给出的原始选项值提交（支持按问题附带附件）。
     func respondQuestions(
-        sessionId: String, requestId: String, answers: [String: [String]]
+        sessionId: String,
+        requestId: String,
+        answers: [String: [String]],
+        attachmentsByQuestionId: [String: [CodeAttachmentUpload]] = [:]
     ) async throws {
         try await ensureConnected()
         let context = try currentApproval(threadID: sessionId, requestID: requestId)
@@ -3354,8 +3441,236 @@ actor T3CodeBackend {
               let encoded = T3RuntimeReplyBook.encodedAnswers(answers, questions: questions) else {
             throw T3CodeError.invalidApproval
         }
+        var fields: [String: CodeJSONValue] = ["answers": encoded]
+        if !attachmentsByQuestionId.isEmpty {
+            var encodedAttachments: [String: CodeJSONValue] = [:]
+            for (qid, uploads) in attachmentsByQuestionId where !uploads.isEmpty {
+                var list: [CodeJSONValue] = []
+                for uploadItem in uploads {
+                    let attachmentId: String
+                    let sizeBytes: Int
+                    if let existingId = uploadItem.uploadedAttachmentId, !existingId.isEmpty {
+                        attachmentId = existingId
+                        sizeBytes = uploadItem.uploadedSizeBytes ?? Data(base64Encoded: uploadItem.dataBase64)?.count ?? 0
+                    } else {
+                        let uploaded = try await uploadAttachment(uploadItem)
+                        attachmentId = uploaded.attachmentId
+                        sizeBytes = uploaded.sizeBytes
+                    }
+                    list.append(.object([
+                        "type": .string(uploadItem.kind == "image" ? "image" : "file"),
+                        "id": .string(attachmentId),
+                        "name": .string(uploadItem.name),
+                        "mimeType": .string(uploadItem.mimeType),
+                        "sizeBytes": .int(sizeBytes),
+                    ]))
+                }
+                if !list.isEmpty {
+                    encodedAttachments[qid] = .array(list)
+                }
+            }
+            if !encodedAttachments.isEmpty {
+                fields["attachmentsByQuestionId"] = .object(encodedAttachments)
+            }
+        }
         try await submitRuntimeReply(threadID: sessionId, requestID: requestId,
-                                     type: "runtime-request.respond", fields: ["answers": encoded])
+                                     type: "runtime-request.respond", fields: fields)
+    }
+
+    /// 按需拉取被服务端省略正文的 turnItem（`outputOmitted` / `diffOmitted` / `textOmitted` / `resultOmitted` / `filesOmitted`）。
+    func fetchTurnItemDetail(threadId: String, itemId: String) async throws -> CodeTimelineItem? {
+        try await ensureConnected()
+        let response = try await call(
+            "orchestration.getTurnItem",
+            payload: .object([
+                "threadId": .string(threadId),
+                "itemId": .string(itemId),
+            ]),
+            timeoutSeconds: 15
+        )
+        guard let rawItem = response.field("item"), !rawItem.isNull else { return nil }
+        if var state = threadStreams[threadId] {
+            state.items[itemId] = rawItem
+            threadStreams[threadId] = state
+            return timelineEntry(rawItem, threadId: threadId, state: state)?.item
+        }
+        let row = threadRow(threadId)
+        let selection = row?.field("modelSelection")
+        let engine = row?.t3String("providerInstanceId") ?? "t3"
+        return T3Mapping.timelineEntry(rawItem, model: T3Mapping.modelFullId(selection: selection), engine: engine)?.item
+    }
+
+    /// 回复 T3 `secret_request` 凭据请求卡片（支持单值、多字段或拒绝）。
+    func answerSecretRequest(
+        threadId: String,
+        turnItemId: String,
+        secret: String? = nil,
+        values: [String: String]? = nil,
+        decline: Bool = false
+    ) async throws {
+        try await ensureConnected()
+        let answerPayload: CodeJSONValue
+        if decline {
+            answerPayload = .object(["type": .string("decline")])
+        } else if let values, !values.isEmpty {
+            let encoded = values.mapValues { CodeJSONValue.string($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            answerPayload = .object([
+                "type": .string("save"),
+                "values": .object(encoded),
+            ])
+        } else if let secret = secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty {
+            answerPayload = .object([
+                "type": .string("save"),
+                "secret": .string(secret),
+            ])
+        } else {
+            throw T3CodeError.invalidApproval
+        }
+        _ = try await call(
+            "secrets.answerRequest",
+            payload: .object([
+                "threadId": .string(threadId),
+                "turnItemId": .string(turnItemId),
+                "answer": answerPayload,
+            ])
+        )
+    }
+
+    /// 回复 T3 `feedback_request` 代理反馈上报卡片。
+    func answerFeedbackRequest(
+        threadId: String,
+        turnItemId: String,
+        send: Bool,
+        includeConversation: Bool = false
+    ) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "threadId": .string(threadId),
+            "turnItemId": .string(turnItemId),
+            "answer": .string(send ? "send" : "decline"),
+        ]
+        if send {
+            payload["includeConversation"] = .bool(includeConversation)
+        }
+        _ = try await call("agentFeedback.answerRequest", payload: .object(payload))
+    }
+
+    /// 回复 T3 `link_request` 跨机关联请求（拒绝等状态记录）。
+    func recordLinkRequestDecision(
+        threadId: String,
+        turnItemId: String,
+        info: CodeLinkRequestInfo,
+        status: String
+    ) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "commandId": .string(UUID().uuidString),
+            "type": .string("link_request.record"),
+            "threadId": .string(threadId),
+            "runId": .string(info.runId ?? ""),
+            "nodeId": .string(info.nodeId ?? ""),
+            "turnItemId": .string(turnItemId),
+            "reason": .string(info.reason),
+            "linkStatus": .string(status),
+        ]
+        if let url = info.url, !url.isEmpty { payload["url"] = .string(url) }
+        if let envId = info.environmentId, !envId.isEmpty { payload["environmentId"] = .string(envId) }
+        if let label = info.label, !label.isEmpty { payload["label"] = .string(label) }
+        if let hint = info.hint, !hint.isEmpty { payload["hint"] = .string(hint) }
+        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
+    }
+
+    /// 回复 T3 `handoff_request` 跨机移交请求（拒绝等状态记录）。
+    func recordHandoffRequestDecision(
+        threadId: String,
+        turnItemId: String,
+        info: CodeHandoffRequestInfo,
+        status: String
+    ) async throws {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "commandId": .string(UUID().uuidString),
+            "type": .string("handoff_request.record"),
+            "threadId": .string(threadId),
+            "runId": .string(info.runId ?? ""),
+            "nodeId": .string(info.nodeId ?? ""),
+            "turnItemId": .string(turnItemId),
+            "handoffStatus": .string(status),
+        ]
+        if let envId = info.environmentId, !envId.isEmpty { payload["environmentId"] = .string(envId) }
+        if let label = info.label, !label.isEmpty { payload["label"] = .string(label) }
+        if let projectId = info.projectId, !projectId.isEmpty { payload["projectId"] = .string(projectId) }
+        if let prompt = info.continuationPrompt, !prompt.isEmpty { payload["continuationPrompt"] = .string(prompt) }
+        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
+    }
+
+    /// 从 `proposed_plan` 一键按计划实施（传 `sourcePlanRef` 与可选 `freshContext`）。
+    func implementPlan(sessionId: String, planId: String, freshContext: Bool) async throws {
+        try await ensureConnected()
+        let messageId = UUID().uuidString.lowercased()
+        let payload: [String: CodeJSONValue] = [
+            "commandId": .string("tokenboard:plan:\(messageId)"),
+            "type": .string("message.dispatch"),
+            "createdBy": .string("user"),
+            "creationSource": .string("mobile"),
+            "threadId": .string(sessionId),
+            "messageId": .string(messageId),
+            "text": .string("Implement the proposed plan."),
+            "attachments": .array([]),
+            "dispatchMode": .object(["type": .string("start_immediately")]),
+            "deliveryIntent": .string("auto"),
+            "sourcePlanRef": .object([
+                "threadId": .string(sessionId),
+                "planId": .string(planId),
+            ]),
+            "freshContext": .bool(freshContext),
+        ]
+        _ = try await call("orchestration.dispatchCommand", payload: .object(payload))
+    }
+
+    /// 读取 MCP App 视图的 HTML/文本资源（`mcpApps.readResource`）。
+    func readMcpAppResource(threadId: String, itemId: String, uri: String) async throws -> String {
+        try await ensureConnected()
+        let result = try await call(
+            "mcpApps.readResource",
+            payload: .object([
+                "threadId": .string(threadId),
+                "itemId": .string(itemId),
+                "uri": .string(uri),
+            ]),
+            timeoutSeconds: 15
+        )
+        for content in result.t3Array("contents") {
+            if let text = content.t3String("text"), !text.isEmpty {
+                return text
+            }
+            if let blob = content.t3String("blob"),
+               let data = Data(base64Encoded: blob),
+               let text = String(data: data, encoding: .utf8) {
+                return text
+            }
+        }
+        throw T3CodeError.invalidResponse
+    }
+
+    /// 在 MCP App 交互视图里代理调用 MCP 工具（`mcpApps.callTool`）。
+    func callMcpAppTool(
+        threadId: String,
+        itemId: String,
+        name: String,
+        arguments: [String: CodeJSONValue]
+    ) async throws -> CodeJSONValue {
+        try await ensureConnected()
+        return try await call(
+            "mcpApps.callTool",
+            payload: .object([
+                "threadId": .string(threadId),
+                "itemId": .string(itemId),
+                "name": .string(name),
+                "arguments": .object(arguments),
+            ]),
+            timeoutSeconds: 30
+        )
     }
 
     func dismissQuestion(sessionId: String, requestId: String) async throws {
@@ -3837,17 +4152,26 @@ actor T3CodeBackend {
     }
 
     /// 取附件内容：先用 `assets.createUrl` 换成签名 URL，再带 token 下载字节。
-    func attachmentData(attachmentId: String) async throws -> Data {
+    func attachmentData(
+        attachmentId: String,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        disposition: String? = nil
+    ) async throws -> Data {
         try await ensureConnected()
         let host = pairedHostKey
         guard let source = client, let baseURL = activeBaseURL else { throw T3CodeError.disconnected }
+        var resource: [String: CodeJSONValue] = [
+            "_tag": .string("attachment"),
+            "attachmentId": .string(attachmentId),
+        ]
+        if let fileName, !fileName.isEmpty { resource["fileName"] = .string(fileName) }
+        if let mimeType, !mimeType.isEmpty { resource["mimeType"] = .string(mimeType) }
+        if let disposition, !disposition.isEmpty { resource["disposition"] = .string(disposition) }
         let result = try await call(
             "assets.createUrl",
             payload: .object([
-                "resource": .object([
-                    "_tag": .string("attachment"),
-                    "attachmentId": .string(attachmentId),
-                ]),
+                "resource": .object(resource),
             ])
         )
         guard source === client, pairedHostKey == host, activeBaseURL == baseURL else { throw T3CodeError.disconnected }
@@ -3944,7 +4268,8 @@ actor T3CodeBackend {
         feedback: String?,
         confirmed: Bool?,
         value: String?,
-        cancelled: Bool
+        cancelled: Bool,
+        elicitationContent: [String: CodeJSONValue]? = nil
     ) async throws {
         try await ensureConnected()
         let requestId = request.id
@@ -3960,6 +4285,9 @@ actor T3CodeBackend {
         guard let chosen = fallback ?? value.flatMap({ context.decisions[$0] }),
               context.decisions.values.contains(chosen) else { throw T3CodeError.invalidApproval }
         fields["decision"] = .string(chosen)
+        if let elicitationContent, !elicitationContent.isEmpty, chosen == "accept" {
+            fields["content"] = .object(elicitationContent)
+        }
         if let feedback = feedback?.trimmingCharacters(in: .whitespacesAndNewlines), !feedback.isEmpty {
             guard chosen == "decline", context.supportsFeedback else { throw T3CodeError.approvalFeedbackUnavailable }
             fields["feedback"] = .string(feedback)
