@@ -12,7 +12,7 @@ enum T3ThreadDelta {
 
     private static let legacyItemMetadata = [
         "id", "type", "ordinal", "status", "phase", "delivery", "runId", "messageId",
-        "startedAt", "completedAt", "streaming", "textOmitted", "attachments", "mediaSizes",
+        "startedAt", "completedAt", "streaming", "textOmitted", "attachments", "mediaSizes", "context",
     ]
 
     static func legacyItemSuffix(from previous: CodeJSONValue, to current: CodeJSONValue) -> String? {

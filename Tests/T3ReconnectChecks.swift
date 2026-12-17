@@ -225,13 +225,15 @@ struct T3ReconnectChecks {
                     break
                 }
             }
-            let steps: [(kind: String, id: String, text: String, ordinal: Int?, file: String?)] = [
-                ("text_delta", "answer", "\u{200D}💻", nil, nil),
-                ("thinking_delta", "thinking", "\u{301}", nil, nil),
-                ("timeline_item", "thinking", "é!", 2, nil),
-                ("timeline_item", "answer", "👩‍💻 ready", 1, "fixture.txt"),
-                ("text_delta", "answer", ".", nil, nil),
-                ("timeline_item", "answer", "👩‍💻 ready. Again", 3, "fixture.txt"),
+            let steps: [(kind: String, id: String, text: String, ordinal: Int?, file: String?, reference: String?)] = [
+                ("text_delta", "answer", "\u{200D}💻", nil, nil, nil),
+                ("thinking_delta", "thinking", "\u{301}", nil, nil, nil),
+                ("timeline_item", "thinking", "é!", 2, nil, nil),
+                ("timeline_item", "answer", "👩‍💻 ready", 1, "fixture.txt", nil),
+                ("text_delta", "answer", ".", nil, nil, nil),
+                ("timeline_item", "answer", "👩‍💻 ready. Again", 3, "fixture.txt", nil),
+                ("timeline_item", "answer", "👩‍💻 ready. Again, see", 3, "fixture.txt", "code-reference"),
+                ("text_delta", "answer", " below", nil, nil, nil),
             ]
             for step in steps {
                 _ = try await backend.fetchUsageSummary(payload: .object([:]))
@@ -244,6 +246,7 @@ struct T3ReconnectChecks {
                         guard let item = event.timelineItem else { preconditionFailure("expected a native Code item") }
                         precondition(item.id == step.id && item.ordinal == step.ordinal)
                         precondition(item.attachments?.first?.name == step.file)
+                        precondition(item.contextRecords?.first?.contextId == step.reference)
                         let text = step.id == "thinking" ? item.thinking : item.text
                         precondition(Array(text.utf8) == Array(step.text.utf8))
                     } else {
@@ -255,7 +258,7 @@ struct T3ReconnectChecks {
                 }
                 precondition(received)
             }
-            print("legacy full text: Unicode-only deltas; rewritten bytes, new attachments and moved ordinals replaced in full")
+            print("legacy full text: Unicode-only deltas; rewritten bytes, attachments, references and moved ordinals replaced in full")
             return
         }
         if mode == "approvalRows" {

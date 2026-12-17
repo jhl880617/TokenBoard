@@ -289,11 +289,16 @@ class Host(BaseHTTPRequestHandler):
                         stage = self.server.legacy_unicode_stage
                         with_file = {**text, "attachments": [{"type": "file", "id": "test-file",
                                      "name": "fixture.txt", "mimeType": "text/plain", "sizeBytes": 12}]}
+                        with_reference = {**with_file, "ordinal": 3, "context": {
+                            "records": [{"contextId": "code-reference", "kind": "file",
+                                         "label": "Code reference", "filePath": "/fixture/file.swift"}]}}
                         value = [{**text, "text": "👩\u200d💻"}, {**thinking, "text": "e\u0301"},
                                  {**thinking, "text": "é!"},
                                  {**with_file, "text": "👩\u200d💻 ready"},
                                  {**with_file, "text": "👩\u200d💻 ready."},
-                                 {**with_file, "text": "👩\u200d💻 ready. Again", "ordinal": 3}][stage - 1]
+                                 {**with_file, "text": "👩\u200d💻 ready. Again", "ordinal": 3},
+                                 {**with_reference, "text": "👩\u200d💻 ready. Again, see"},
+                                 {**with_reference, "text": "👩\u200d💻 ready. Again, see below"}][stage - 1]
                         value["updatedAt"] = f"2026-12-16T01:00:0{stage}.000Z"
                         send_chunk(subscriptions["thread"], {"kind": "event", "sequence": stage + 1,
                                    "event": {"type": "turn-item.updated", "payload": value}})
@@ -567,7 +572,7 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].projection_reads, ["ready", "held"])
                 self.assertEqual(len(servers[0].mutations), 1)
             if mode == "legacyUnicode":
-                self.assertEqual(servers[0].legacy_unicode_stage, 6)
+                self.assertEqual(servers[0].legacy_unicode_stage, 8)
                 self.assertEqual(servers[0].mutations, [])
             if mode == "approvalRows":
                 self.assertEqual(servers[0].approval_stage, 4)

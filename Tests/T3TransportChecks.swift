@@ -422,6 +422,7 @@ struct T3TransportChecks {
             ("completedAt", .string(stamp)),
             ("streaming", .bool(false)),
             ("attachments", .array([.object(["name": .string("fixture.txt")])])),
+            ("context", .object(["records": .array([.object(["contextId": .string("q")])])])),
         ] {
             var replacement = suffixItem
             replacement[field] = value
