@@ -948,6 +948,42 @@ enum T3QueueChange: Sendable {
     }
 }
 
+/// Shared by shell mapping and pure bulk eligibility; independent of UI and provider metadata.
+enum T3ShellRuntime {
+    private static let activeStatuses: Set<String> = ["preparing", "starting", "running"]
+
+    /// 对齐 T3 `nOt` + `gR` + `jI`：从原始 Shell 行 `OE` 派生有效运行时状态（无 active/latestRun 且无待等后台任务时返回 nil）。
+    static func effectiveStatus(row: CodeJSONValue) -> String? {
+        if let explicit = row.field("runtime")?.t3String("status") {
+            return explicit
+        }
+        let status = row.t3String("status") ?? "idle"
+        let bgTasks = row.t3Array("pendingBackgroundTasks")
+        let hasAwaitedBg = bgTasks.contains { task in
+            if task.t3Bool("awaited") == true { return true }
+            let kind = task.t3String("kind") ?? ""
+            return kind == "subagent" || kind == "background_task"
+        }
+        let isWaitingBg = hasAwaitedBg && status != "failed"
+        let activityRunStatus = row.t3String("activityRunStatus")
+        if row.t3String("latestRunId") == nil && !isWaitingBg && activityRunStatus == nil {
+            return nil
+        }
+        return isWaitingBg ? "idle" : (activityRunStatus ?? status)
+    }
+
+    /// 对齐 T3 `eOt` / `pR(gR(row))`：运行态需结合 `activityRunStatus` 与 `blockedOnThreadWait`，并在等待审批时让位给审批态。
+    static func isRunning(row: CodeJSONValue) -> Bool {
+        if row.field("pendingRuntimeRequest") != nil { return false }
+        if row.t3Bool("blockedOnThreadWait") == true { return false }
+        if let runtimeStatus = effectiveStatus(row: row) {
+            if activeStatuses.contains(runtimeStatus) || runtimeStatus == "queued" { return true }
+            if runtimeStatus == "waiting" { return row.t3String("activeRunId") != nil }
+        }
+        return false
+    }
+}
+
 /// Reversible T3 list actions only. Batch mode never stops a live run or deletes a thread.
 enum CodeBulkTriage: Sendable {
     case settle
@@ -977,7 +1013,7 @@ enum CodeBulkTriage: Sendable {
         let status = row.t3String("activityRunStatus") ?? row.t3String("status") ?? ""
         let waitingForInput = row.field("pendingRuntimeRequest") != nil
         let busy = waitingForInput
-            || T3Mapping.isRunning(row: row)
+            || T3ShellRuntime.isRunning(row: row)
             || row.t3String("activeRunId") != nil
             || row.t3Bool("blockedOnThreadWait") == true
             || (row.t3Int("runningSubagentCount") ?? 0) > 0
@@ -1426,6 +1462,82 @@ struct CodeSessionDetailResponse: Codable, Sendable {
     var hasMoreHistory: Bool? = nil
     var historyCursor: String? = nil
     var queuedRuns: [CodeQueuedRun]? = nil
+}
+
+// MARK: - Workflow 数据模型
+
+struct CodeWorkflowCounts: Sendable, Equatable {
+    var needsYou: Int = 0
+    var active: Int = 0
+    var total: Int = 0
+
+    var badgeCount: Int {
+        needsYou > 0 ? needsYou : active
+    }
+}
+
+struct CodeWorkflowQuestion: Identifiable, Sendable, Equatable {
+    let id: String
+    let runId: String
+    let name: String
+    let title: String
+    let prompt: String
+    let choices: [String]
+    let createdAt: String?
+}
+
+struct CodeWorkflowRun: Identifiable, Sendable, Equatable {
+    let id: String
+    let workflowName: String
+    let title: String
+    let status: String
+    let summary: String?
+    let currentStep: String?
+    let updatedAt: String?
+    let createdAt: String?
+
+    var isActive: Bool {
+        ["running", "waiting", "paused"].contains(status.lowercased())
+    }
+
+    var needsAttention: Bool {
+        ["waiting", "paused"].contains(status.lowercased())
+    }
+
+    var canResume: Bool {
+        ["paused", "stopped"].contains(status.lowercased())
+    }
+
+    var canCancel: Bool {
+        ["running", "waiting", "paused"].contains(status.lowercased())
+    }
+
+    var statusLabel: String {
+        switch status.lowercased() {
+        case "running": return "运行中"
+        case "waiting": return "等待你"
+        case "paused": return "已暂停"
+        case "completed": return "已完成"
+        case "stopped": return "已中止"
+        case "skipped": return "已跳过"
+        case "cancelled": return "已取消"
+        default: return status.isEmpty ? "未知" : status
+        }
+    }
+
+}
+
+struct CodeWorkflowStep: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let status: String
+    let summary: String?
+}
+
+struct CodeWorkflowDetail: Sendable, Equatable {
+    let run: CodeWorkflowRun
+    let steps: [CodeWorkflowStep]
+    let questions: [CodeWorkflowQuestion]
 }
 
 struct CodeSessionsListResponse: Codable, Sendable {

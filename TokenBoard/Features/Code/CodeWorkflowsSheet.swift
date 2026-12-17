@@ -1,66 +1,6 @@
 import SwiftUI
 
-// MARK: - Workflow 数据模型
-
-struct CodeWorkflowCounts: Sendable, Equatable {
-    var needsYou: Int = 0
-    var active: Int = 0
-    var total: Int = 0
-
-    var badgeCount: Int {
-        needsYou > 0 ? needsYou : active
-    }
-}
-
-struct CodeWorkflowQuestion: Identifiable, Sendable, Equatable {
-    let id: String
-    let runId: String
-    let name: String
-    let title: String
-    let prompt: String
-    let choices: [String]
-    let createdAt: String?
-}
-
-struct CodeWorkflowRun: Identifiable, Sendable, Equatable {
-    let id: String
-    let workflowName: String
-    let title: String
-    let status: String
-    let summary: String?
-    let currentStep: String?
-    let updatedAt: String?
-    let createdAt: String?
-
-    var isActive: Bool {
-        ["running", "waiting", "paused"].contains(status.lowercased())
-    }
-
-    var needsAttention: Bool {
-        ["waiting", "paused"].contains(status.lowercased())
-    }
-
-    var canResume: Bool {
-        ["paused", "stopped"].contains(status.lowercased())
-    }
-
-    var canCancel: Bool {
-        ["running", "waiting", "paused"].contains(status.lowercased())
-    }
-
-    var statusLabel: String {
-        switch status.lowercased() {
-        case "running": return "运行中"
-        case "waiting": return "等待你"
-        case "paused": return "已暂停"
-        case "completed": return "已完成"
-        case "stopped": return "已中止"
-        case "skipped": return "已跳过"
-        case "cancelled": return "已取消"
-        default: return status.isEmpty ? "未知" : status
-        }
-    }
-
+private extension CodeWorkflowRun {
     var statusColor: Color {
         switch status.lowercased() {
         case "running": return BoardTheme.accent
@@ -70,19 +10,6 @@ struct CodeWorkflowRun: Identifiable, Sendable, Equatable {
         default: return ClaudePalette.secondaryInk
         }
     }
-}
-
-struct CodeWorkflowStep: Identifiable, Sendable, Equatable {
-    let id: String
-    let name: String
-    let status: String
-    let summary: String?
-}
-
-struct CodeWorkflowDetail: Sendable, Equatable {
-    let run: CodeWorkflowRun
-    let steps: [CodeWorkflowStep]
-    let questions: [CodeWorkflowQuestion]
 }
 
 // MARK: - 工作流监控与人工审批页

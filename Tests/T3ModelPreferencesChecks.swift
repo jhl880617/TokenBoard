@@ -128,7 +128,7 @@ struct T3ModelPreferencesChecks {
             },
             {
               "id":"sub-1","projectId":"proj-1","title":"子代理 A","createdAt":"2026-12-13T10:01:00Z","updatedAt":"2026-12-13T10:06:00Z",
-              "status":"running",
+              "status":"running","activeRunId":"run-sub-1","latestRunId":"run-sub-1",
               "lineage":{"parentThreadId":"parent-1","relationshipToParent":"subagent"}
             },
             {
@@ -182,9 +182,11 @@ struct T3ModelPreferencesChecks {
     }
     /// Unchanged passive/forced reads see the same projection until a shell/config revision.
     static func shellCacheFixture(_ config: CodeJSONValue) {
-        let project: CodeJSONValue = .object([
+        var project: CodeJSONValue = .object([
             "id": .string("root"), "title": .string("Repo"), "workspaceRoot": .string("/fixture")
         ])
+        var configuration = config
+
         func row(_ id: String, parent: String? = nil) -> CodeJSONValue {
             var row: [String: CodeJSONValue] = [
                 "id": .string(id), "title": .string("Fixture"), "projectId": .string("root"),
@@ -206,13 +208,24 @@ struct T3ModelPreferencesChecks {
         var cache = T3ShellPresentationCache()
         var builds = 0
         func get(_ label: String = "") -> T3ShellPresentation {
-            cache.read(label: label) {
+            cache.read(label: label, config: configuration) {
                 builds += 1
-                return T3Mapping.shellPresentation(shell: shell, config: config, label: label)
+                return shell
             }
+        }
+        func check(_ actual: T3ShellPresentation, _ label: String = "") {
+            let expected = T3Mapping.shellPresentation(shell: shell, config: configuration, label: label)
+            precondition(actual.status == expected.status && actual.byID == expected.byID)
+            precondition(actual.activeIDs == expected.activeIDs && actual.list.sessions == expected.list.sessions)
+            precondition(actual.list.projects == expected.list.projects)
+            precondition(actual.list.subagentsByParent == expected.list.subagentsByParent)
+        }
+        func patch(_ value: CodeJSONValue, _ fields: [String: CodeJSONValue]) -> CodeJSONValue {
+            .object((value.objectValue ?? [:]).merging(fields) { _, new in new })
         }
 
         let first = get()
+        check(first)
         precondition(first.list.sessions.count == 901 && first.activeIDs.count == 900)
         precondition(first.byID["agent-1"]?.isSubagent == true && first.byID["archived"]?.archived == true)
         precondition(first.byID["parent-1"]?.totalSubagentCount == 1)
@@ -221,15 +234,138 @@ struct T3ModelPreferencesChecks {
             let repeated = get()
             precondition(repeated.byID["parent-0"]?.archived == false)
         }
-        precondition(builds == 1, "passive and forced reads of an unchanged index do not rebuild")
+        precondition(builds == 1 && cache.rowMappingCount == 1_801,
+                     "passive and forced reads of an unchanged index do not rebuild")
+
+        active[1] = patch(active[1], [
+            "runtime": .object(["status": .string("running")]), "title": .string("New child")
+        ])
+        cache.invalidate()
+        let running = get()
+        check(running)
+        precondition(running.byID["parent-0"]?.activeSubagentCount == 1 && cache.rowMappingCount == 1_802)
+
         archived.append(active.removeFirst())
         cache.invalidate()
         let next = get()
+        check(next)
         precondition(!next.activeIDs.contains("parent-0") && next.byID["parent-0"]?.archived == true)
         precondition(next.list.projects?.first?.sessionCount == 899)
-        precondition(get("new host label").status.deviceName == "new host label")
-        precondition(builds == 3)
-        print("shell index: 31 initial reads across 1,801 rows, one rebuild; archive update and host label are reflected")
+        precondition(cache.rowMappingCount == 1_803 && cache.cachedRowCount == 1_801)
+
+        let renamedHost = get("new host label")
+        check(renamedHost, "new host label")
+        precondition(renamedHost.status.deviceName == "new host label" && cache.rowMappingCount == 1_803)
+        precondition(builds == 4)
+
+        // A usage-only update must not invalidate any mapped row.
+        configuration = patch(configuration, ["usageLimitSources": .array([])])
+        cache.invalidate()
+        check(get())
+        precondition(cache.rowMappingCount == 1_803)
+        let updatedProviders = configuration.t3Array("providers").map { provider in
+            provider.t3String("instanceId") == "codex"
+                ? patch(provider, ["displayName": .string("New Code engine"), "driver": .string("custom")])
+                : provider
+        }
+        configuration = patch(configuration, ["providers": .array(updatedProviders)])
+        cache.invalidate()
+        let changedProvider = get()
+        check(changedProvider)
+        precondition(cache.rowMappingCount == 3_604 && changedProvider.byID["archived"]?.engineLabel == "New Code engine")
+        precondition(changedProvider.byID["agent-0"]?.engineDriver == "custom")
+
+        project = patch(project, ["title": .string("Renamed Repo"), "workspaceRoot": .string("/new-root")])
+        cache.invalidate()
+        let changedProject = get()
+        check(changedProject)
+        precondition(cache.rowMappingCount == 5_405 && changedProject.byID["archived"]?.cwd == "/new-root")
+        precondition(changedProject.byID["agent-0"]?.projectName == "Renamed Repo")
+
+        let newID = row("replacement")
+        archived.removeFirst()
+        archived.append(newID)
+        cache.invalidate()
+        let replacement = get()
+        check(replacement)
+        precondition(replacement.byID["archived"] == nil && replacement.byID["replacement"]?.archived == true)
+        precondition(cache.rowMappingCount == 5_406 && cache.cachedRowCount == 1_801)
+
+        cache.reset()
+        precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 0)
+        check(get("different Mac"), "different Mac")
+        precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 1_801,
+                     "first read and a genuine full snapshot project without priming the incremental memo")
+
+        // Beyond the row limit, keep the whole result but do not keep row data.
+        cache.invalidate()
+        let overflow = CodeJSONValue.object(["threads": .array((0..<8_193).map { row("large-\($0)") })])
+        let complete = cache.read(label: "fixture", config: configuration) { overflow }
+        precondition(complete.list.sessions.count == 8_193 && complete.activeIDs.count == 8_193)
+        precondition(cache.cachedRowCount == 0 && cache.rowMappingCount == 1_801)
+        print("shell row cache: exact output for runtime, archive, provider/project edits, deletion, new host and cap")
+
+        // byID carries previously derived parent counts. Reuse must discard
+        // those counts when a child stops/disappears, without losing a count
+        // coming from the server's unchanged parent row itself.
+        cache.reset()
+        let parent = row("parent")
+        let serverParent = patch(row("server-parent"), ["runningSubagentCount": .int(3)])
+        let child = patch(row("child", parent: "parent"), [
+            "runtime": .object(["status": .string("running")]),
+        ])
+        let serverChild = patch(row("server-child", parent: "server-parent"), [
+            "runtime": .object(["status": .string("running")]),
+        ])
+        active = [parent, serverParent, child, serverChild]
+        archived = []
+        let originalParents = get()
+        check(originalParents)
+        precondition(originalParents.byID["parent"]?.runningSubagentCount == 1)
+        precondition(originalParents.byID["server-parent"]?.runningSubagentCount == 3)
+        active[2] = row("child", parent: "parent")
+        cache.invalidate()
+        let idleParents = get()
+        check(idleParents)
+        precondition(idleParents.byID["parent"]?.runningSubagentCount == 0)
+        precondition(idleParents.byID["parent"]?.subagentCount == 1)
+        active = [parent, serverParent]
+        cache.invalidate()
+        let noChildren = get()
+        check(noChildren)
+        precondition(noChildren.byID["parent"]?.subagentCount == nil)
+        precondition(noChildren.byID["parent"]?.runningSubagentCount == nil)
+        precondition(noChildren.byID["server-parent"]?.subagentCount == nil)
+        precondition(noChildren.byID["server-parent"]?.runningSubagentCount == 3)
+
+        // Raw rows with a conflicting id are still projected independently.
+        // Removing one duplicate must not leak its archived flag or title.
+        cache.reset()
+        let liveDuplicate = patch(row("duplicate"), ["title": .string("Live")])
+        let newerDuplicate = patch(row("duplicate"), ["title": .string("Newer"), "updatedAt": .string("2027-01-01T00:00:00Z")])
+        let archivedDuplicate = patch(row("duplicate"), ["title": .string("Archive")])
+        let hidden = patch(row("hidden"), ["lineage": .object(["sideChat": .bool(true)])])
+        active = [liveDuplicate, hidden]
+        let unique = get()
+        check(unique)
+        precondition(unique.byID["hidden"] == nil && unique.byID["duplicate"]?.title == "Live")
+        active.append(newerDuplicate)
+        archived = [archivedDuplicate]
+        cache.invalidate()
+        let conflicting = get()
+        check(conflicting)
+        precondition(conflicting.list.sessions.count == 3)
+        active = [liveDuplicate, row("hidden")]
+        archived = []
+        cache.invalidate()
+        let deduplicated = get()
+        check(deduplicated)
+        precondition(deduplicated.byID["duplicate"]?.title == "Live" && deduplicated.byID["duplicate"]?.archived != true)
+        precondition(deduplicated.byID["hidden"] != nil)
+        active = []
+        cache.invalidate()
+        check(get())
+        precondition(cache.cachedRowCount == 0)
     }
 
 }

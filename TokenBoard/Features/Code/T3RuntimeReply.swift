@@ -89,3 +89,62 @@ struct T3RuntimeReplyBook: Sendable {
         return .object(payload)
     }
 }
+
+/// The server links approval/question turn items to runtime requests by requestId.
+/// On duplicate relations or an oversized index, consult the live canonical
+/// items using the same iteration rule as the original full projection.
+struct T3RuntimeItemIndex {
+    private static let limit = 4_096
+    private var itemsByRequest: [String: Set<String>]? = [:]
+    private var indexedLinks = 0
+
+    mutating func reset() { self = Self() }
+
+    mutating func replace(id: String, previous: CodeJSONValue?, current: CodeJSONValue?) {
+        guard itemsByRequest != nil else { return }
+        let old = previous?.t3String("requestId")
+        let new = current?.t3String("requestId")
+        guard old != new else { return }
+
+        if let old, itemsByRequest?[old]?.remove(id) != nil {
+            indexedLinks -= 1
+            if itemsByRequest?[old]?.isEmpty == true { itemsByRequest?[old] = nil }
+        }
+        if let new {
+            if indexedLinks == Self.limit {
+                itemsByRequest = nil
+                indexedLinks = 0
+                return
+            }
+            if itemsByRequest?[new, default: []].insert(id).inserted == true { indexedLinks += 1 }
+        }
+    }
+
+    func items(for requestIDs: Set<String>, in liveItems: [String: CodeJSONValue]) -> [String: CodeJSONValue] {
+        guard !requestIDs.isEmpty else { return [:] }
+        var result: [String: CodeJSONValue] = [:]
+        var fallback: Set<String> = []
+        if let index = itemsByRequest {
+            for requestID in requestIDs {
+                guard let linked = index[requestID] else { continue }
+                if linked.count == 1, let id = linked.first,
+                   let row = liveItems[id], row.t3String("requestId") == requestID {
+                    result[requestID] = row
+                } else {
+                    fallback.insert(requestID)
+                }
+            }
+        } else {
+            fallback = requestIDs
+        }
+        if !fallback.isEmpty {
+            // One canonical scan for the whole batch, even at the index cap or
+            // when multiple requests have ambiguous links. Last in the live
+            // dictionary's iteration order wins, just as in the old mapper.
+            for item in liveItems.values {
+                if let id = item.t3String("requestId"), fallback.contains(id) { result[id] = item }
+            }
+        }
+        return result
+    }
+}

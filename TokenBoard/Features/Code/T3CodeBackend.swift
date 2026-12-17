@@ -136,6 +136,7 @@ actor T3CodeBackend {
         var snapshotRevision = UUID()
         var runs: [String: CodeJSONValue] = [:]
         var runtimeRequests: [String: CodeJSONValue] = [:]
+        var runtimeItems = T3RuntimeItemIndex()
         var approvals: [String: T3Mapping.ApprovalContext] = [:]
         var consumers: [UUID: AsyncThrowingStream<CodeSSEEvent, Error>.Continuation] = [:]
         var serverSequence = 0
@@ -408,9 +409,7 @@ actor T3CodeBackend {
 
     private func indexedShell() -> T3ShellPresentation {
         let label = T3Settings.label
-        return shellPresentationCache.read(label: label) {
-            T3Mapping.shellPresentation(shell: shellValue(), config: config, label: label)
-        }
+        return shellPresentationCache.read(label: label, config: config) { shellValue() }
     }
 
     // MARK: - 连接相位
@@ -1103,6 +1102,7 @@ actor T3CodeBackend {
         projectsById.removeAll()
         hasShellSnapshot = false
         config = nil
+        shellPresentationCache.reset()
         failWaiters(with: T3CodeError.disconnected)
         for download in historyDownloads.values { download.task.cancel() }
         historyDownloads.removeAll()
@@ -1212,6 +1212,9 @@ actor T3CodeBackend {
             shellRepairTask = nil
             shellCursor.install(snapshot.t3Int("snapshotSequence") ?? value.t3Int("snapshotSequence"))
             shellBaselineIsAuthoritative = shellCursor.sequence != nil
+            // A genuine replacement has no obligation to match the previous rows.
+            // Start it without a retained previous projection; sparse revisions still reuse rows.
+            shellPresentationCache.reset()
             rows.removeAll()
             archivedRows.removeAll()
             projectsById.removeAll()
@@ -1507,13 +1510,16 @@ actor T3CodeBackend {
     }
 
     private func insert(_ item: CodeJSONValue, into state: inout ThreadStream) {
-        if let id = item.t3String("id"), let old = state.items[id], old.t3String("type") == "user_message",
-           let previousMessage = old.t3String("messageId"),
+        guard let id = item.t3String("id") else { return }
+        let old = state.items[id]
+        if old?.t3String("type") == "user_message",
+           let previousMessage = old?.t3String("messageId"),
            previousMessage != item.t3String("messageId") || item.t3String("type") != "user_message",
            state.userItemByMessageID[previousMessage] == id {
             state.userItemByMessageID[previousMessage] = nil
         }
         T3TurnItemOrder.upsert(item, items: &state.items, order: &state.order)
+        state.runtimeItems.replace(id: id, previous: old, current: item)
         indexUserItem(item, state: &state)
     }
 
@@ -1563,9 +1569,11 @@ actor T3CodeBackend {
                 items: &state.items, order: &state.order
             )
             state.userItemByMessageID.removeAll(keepingCapacity: true)
+            state.runtimeItems.reset()
             for id in state.order {
                 let item = state.items[id]
                 indexUserItem(item, state: &state)
+                state.runtimeItems.replace(id: id, previous: nil, current: item)
             }
             state.messages.removeAll()
             state.plans.removeAll()
@@ -1646,17 +1654,7 @@ actor T3CodeBackend {
                    let id = payload.t3String("id"),
                    let itemType = payload.t3String("type"),
                    (itemType == "assistant_message" || itemType == "reasoning"),
-                   previousItem.t3String("type") == itemType,
-                   previousItem.t3Int("ordinal") == payload.t3Int("ordinal"),
-                   previousItem.t3String("status") == payload.t3String("status"),
-                   previousItem.t3String("phase") == payload.t3String("phase"),
-                   previousItem.t3String("delivery") == payload.t3String("delivery"),
-                   let oldText = previousItem.t3String("text"),
-                   let newText = payload.t3String("text"),
-                   !oldText.isEmpty,
-                   newText.count > oldText.count,
-                   newText.hasPrefix(oldText) {
-                    let delta = String(newText.dropFirst(oldText.count))
+                   let delta = T3ThreadDelta.legacyItemSuffix(from: previousItem, to: payload) {
                     pending.append((
                         itemType == "reasoning" ? "thinking_delta" : "text_delta",
                         ["messageId": .string(id), "delta": .string(delta)]
@@ -1666,7 +1664,7 @@ actor T3CodeBackend {
                     projectedItem?.ordinal = entry.ordinal
                     pending.append(("timeline_item", [:]))
                 }
-                if payload.t3String("requestId") != nil {
+                if payload.t3String("requestId") != nil || previousItem?.t3String("requestId") != nil {
                     let before = state.approvals
                     refreshApprovals(&state, threadId: threadId)
                     for (requestId, context) in state.approvals where before[requestId]?.request != context.request {
@@ -1835,19 +1833,16 @@ actor T3CodeBackend {
     }
 
     private func refreshApprovals(_ state: inout ThreadStream, threadId: String) {
-        var itemsByRequestId: [String: CodeJSONValue] = [:]
-        for item in state.items.values {
-            if let requestId = item.t3String("requestId") { itemsByRequestId[requestId] = item }
+        let pending = state.runtimeRequests.values.compactMap { request -> (String, CodeJSONValue)? in
+            guard request.t3String("status") == "pending", let id = request.t3String("id") else { return nil }
+            return (id, request)
         }
+        let items = state.runtimeItems.items(for: Set(pending.map { $0.0 }), in: state.items)
         var next: [String: T3Mapping.ApprovalContext] = [:]
-        for request in state.runtimeRequests.values {
-            guard let id = request.t3String("id"),
-                  let context = T3Mapping.approval(
-                      request: request,
-                      item: itemsByRequestId[id],
-                      threadId: threadId
-                  ) else { continue }
-            next[id] = context
+        for (id, request) in pending {
+            if let context = T3Mapping.approval(request: request, item: items[id], threadId: threadId) {
+                next[id] = context
+            }
         }
         for id in state.approvals.keys where next[id] == nil {
             guard let request = state.runtimeRequests[id], request.t3String("status") != "pending" else { continue }
@@ -3231,6 +3226,7 @@ actor T3CodeBackend {
         for id in added {
             let item = state.items[id]
             indexUserItem(item, state: &state)
+            state.runtimeItems.replace(id: id, previous: nil, current: item)
         }
         for message in page.t3Array("messages") {
             if let id = message.t3String("id"), state.messages[id] == nil { state.messages[id] = message }

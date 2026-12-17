@@ -99,6 +99,7 @@ struct T3TransportChecks {
     }
 
     static func main() async throws {
+        heartbeatPolicy()
         try await streamedFrames()
         try await retryAfterLostAck()
         try await cancellationAndOversize()
@@ -112,9 +113,97 @@ struct T3TransportChecks {
         bulkTriagePolicy()
         fileScopeBoundaries()
         try modelWirePolicy()
+        runtimeItemIndexPolicy()
         try approvalReplyPolicy()
         try scheduledEditPolicy()
         print("T3 v2 wire, fragmented UTF-8, RPC errors, cancellation, bounds, and durable outbox passed")
+    }
+
+    private static func heartbeatPolicy() {
+        let birth = ContinuousClock.now
+        func at(_ second: Int) -> ContinuousClock.Instant { birth + .seconds(second) }
+
+        var policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(4), lastActivity: birth) == .sleep(until: at(5)))
+        precondition(policy.decide(now: at(5), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(10), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(14), lastActivity: birth) == .sleep(until: at(15)))
+        precondition(policy.decide(now: at(15), lastActivity: birth) == .close)
+
+        policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(5), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(9), lastActivity: at(8)) == .sleep(until: at(13)))
+        precondition(policy.decide(now: at(13), lastActivity: at(8)) == .ping)
+        precondition(policy.decide(now: at(15), lastActivity: at(8)) == .sleep(until: at(18)))
+        precondition(policy.decide(now: at(23), lastActivity: at(8)) == .close)
+
+        policy = T3HeartbeatState()
+        precondition(policy.decide(now: at(30), lastActivity: birth) == .ping)
+        precondition(policy.decide(now: at(34), lastActivity: birth) == .sleep(until: at(35)))
+        precondition(policy.decide(now: at(35), lastActivity: birth) == .close,
+                     "slow scheduling must still give the first ping its minimum grace")
+    }
+
+    private static func runtimeItemIndexPolicy() {
+        func item(_ id: String, _ request: String?, _ title: String = "") -> CodeJSONValue {
+            .object(["id": .string(id), "requestId": request.map(CodeJSONValue.string) ?? .null,
+                     "title": .string(title)])
+        }
+        func reference(_ request: String, _ items: [String: CodeJSONValue]) -> CodeJSONValue? {
+            items.values.reduce(nil) { previous, candidate in
+                candidate.t3String("requestId") == request ? candidate : previous
+            }
+        }
+        var index = T3RuntimeItemIndex()
+        var items: [String: CodeJSONValue] = [:]
+        func update(_ id: String, _ current: CodeJSONValue?) {
+            let previous = items[id]
+            items[id] = current
+            index.replace(id: id, previous: previous, current: current)
+        }
+        func lookup(_ id: String) -> CodeJSONValue? { index.items(for: [id], in: items)[id] }
+        update("noise", item("noise", nil))
+        update("one", item("one", "r1", "Old"))
+        precondition(lookup("r1") == items["one"])
+        update("one", item("one", "r1", "Fresh"))
+        precondition(lookup("r1")?.t3String("title") == "Fresh")
+        update("one", item("one", "r2"))
+        precondition(lookup("r1") == nil)
+        update("two", item("two", "r2"))
+        precondition(lookup("r2") == reference("r2", items),
+                     "duplicates use the same canonical selection as an uncached read")
+        update("first-other", item("first-other", "r3"))
+        update("second-other", item("second-other", "r3"))
+        update("single", item("single", "unique"))
+        let contested = index.items(for: ["r2", "r3", "unique", "missing"], in: items)
+        precondition(contested == ["r2": reference("r2", items)!, "r3": reference("r3", items)!,
+                                   "unique": items["single"]!])
+        update("two", item("two", nil))
+        precondition(lookup("r2") == items["one"])
+        update("one", nil)
+        precondition(lookup("r2") == nil)
+
+        // History can add a relation without touching a more recent item.
+        update("older", item("older", "history-request"))
+        precondition(lookup("history-request") == items["older"])
+        for n in 0..<4_100 { update("item-\(n)", item("item-\(n)", "request-\(n)")) }
+        precondition(lookup("request-4099") == items["item-4099"])
+        precondition(lookup("history-request") == items["older"])
+        update("extra", item("extra", "request-4099", "duplicate after the cap"))
+        let pending = Set((4_060..<4_100).map { "request-\($0)" } + ["history-request", "missing"])
+        let expected = Dictionary(uniqueKeysWithValues: pending.compactMap { id in
+            reference(id, items).map { (id, $0) }
+        })
+        precondition(index.items(for: pending, in: items) == expected && expected.count == 41)
+        precondition(index.items(for: [], in: items).isEmpty)
+        update("older", nil)
+        precondition(lookup("history-request") == nil)
+
+        index.reset()
+        items.removeAll()
+        update("later", item("later", "r2"))
+        precondition(lookup("request-4099") == nil)
+        precondition(lookup("r2") == items["later"])
     }
 
     private static func warmShellReplay() throws {
@@ -300,7 +389,44 @@ struct T3TransportChecks {
     }
 
     private static func textDeltaAndHistory() {
+        for (base, suffix) in [
+            ("normal line", "\n- more"),
+            ("用量🧪", "第二行"),
+            ("e", "\u{301}"),
+            ("👩", "\u{200D}💻"),
+            ("🌡", "\u{FE0F}"),
+        ] {
+            let updated = base + suffix
+            let delta = T3ThreadDelta.appendedSuffix(from: base, to: updated)
+            precondition(delta.map { Array($0.utf8) } == Array(suffix.utf8))
+            precondition(Array((base + (delta ?? "")).utf8) == Array(updated.utf8))
+        }
+        precondition(T3ThreadDelta.appendedSuffix(from: "", to: "initial") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "a", to: "a") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "abcdef", to: "abc") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "before", to: "different after") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "Cafe\u{301}", to: "Café!") == nil)
+        precondition(T3ThreadDelta.appendedSuffix(from: "Café", to: "Cafe\u{301}!") == nil)
+
         let stamp = "2026-12-15T00:00:00.000Z"
+        let baseItem: [String: CodeJSONValue] = ["id": .string("legacy"), "type": .string("assistant_message"),
+                                                "ordinal": .int(1), "text": .string("partial"), "streaming": .bool(true)]
+        var suffixItem = baseItem
+        suffixItem["text"] = .string("partial answer")
+        suffixItem["updatedAt"] = .string(stamp)
+        precondition(T3ThreadDelta.legacyItemSuffix(from: .object(baseItem), to: .object(suffixItem)) == " answer")
+        for (field, value) in [
+            ("ordinal", CodeJSONValue.int(2)),
+            ("runId", .string("current-run")),
+            ("startedAt", .string(stamp)),
+            ("completedAt", .string(stamp)),
+            ("streaming", .bool(false)),
+            ("attachments", .array([.object(["name": .string("fixture.txt")])])),
+        ] {
+            var replacement = suffixItem
+            replacement[field] = value
+            precondition(T3ThreadDelta.legacyItemSuffix(from: .object(baseItem), to: .object(replacement)) == nil)
+        }
         var messages: [String: CodeJSONValue] = [
             "message": .object(["id": .string("message"), "text": .string("🧪"),
                                  "streaming": .bool(true)]),
@@ -660,6 +786,17 @@ struct T3TransportChecks {
         }
         precondition(payload(.settle)?.t3String("type") == "thread.settle")
         precondition(payload(.settle, ["activeRunId": .string("busy")]) == nil)
+        let nestedRunning: [String: CodeJSONValue] = ["runtime": .object(["status": .string("running")])]
+        precondition(payload(.settle, nestedRunning) == nil)
+        let running: CodeJSONValue = .object(row.merging(nestedRunning) { _, actual in actual })
+        precondition(T3ShellRuntime.effectiveStatus(row: running) == "running")
+        precondition(T3ShellRuntime.isRunning(row: running))
+        var blocked = running.objectValue ?? [:]
+        blocked["blockedOnThreadWait"] = .bool(true)
+        precondition(!T3ShellRuntime.isRunning(row: .object(blocked)))
+        blocked["blockedOnThreadWait"] = .bool(false)
+        blocked["pendingRuntimeRequest"] = .object(["kind": .string("user_input")])
+        precondition(!T3ShellRuntime.isRunning(row: .object(blocked)))
         precondition(payload(.settle, ["pendingBackgroundTasks": .array([.object(["id": .string("busy")])])]) == nil)
         precondition(payload(.snooze(now.addingTimeInterval(3600)), ["group": .object(["id": .string("other")])]) == nil)
         precondition(payload(.snooze(now)) == nil)

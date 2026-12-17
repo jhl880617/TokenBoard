@@ -11,14 +11,175 @@ struct T3ShellPresentation {
 
 struct T3ShellPresentationCache {
     private var entry: (label: String, value: T3ShellPresentation)?
+    private var previousByID: [String: CodeSessionSummary]?
+    private var lastInput: (shell: CodeJSONValue, config: CodeJSONValue?, primed: Bool)?
+    private var rows: T3ShellRowCache? = T3ShellRowCache()
+    #if TOKENBOARD_SNAPSHOT_CHECKS
+    private var coldMappings = 0
+    #endif
 
-    mutating func invalidate() { entry = nil }
+    /// On invalidation keep only the old lookup table (copy-on-write), not the
+    /// status or sorted lists. The row memo never stores a second full summary.
+    mutating func invalidate() {
+        if lastInput != nil, let entry { previousByID = entry.value.byID }
+        entry = nil
+    }
 
-    mutating func read(label: String, make: () -> T3ShellPresentation) -> T3ShellPresentation {
+    /// Cached requirements, titles and snippets never cross a transport/pairing boundary.
+    mutating func reset() {
+        entry = nil
+        previousByID = nil
+        lastInput = nil
+        rows = T3ShellRowCache()
+        #if TOKENBOARD_SNAPSHOT_CHECKS
+        coldMappings = 0
+        #endif
+    }
+
+    mutating func read(label: String, config: CodeJSONValue?, shell: () -> CodeJSONValue) -> T3ShellPresentation {
         if let entry, entry.label == label { return entry.value }
-        let value = make()
+        let input = shell()
+        let count = input.t3Array("threads").count + input.t3Array("archivedThreads").count
+        let previous = previousByID ?? entry?.value.byID
+        let value: T3ShellPresentation
+        let eligible = count > 0 && count <= T3ShellRowCache.maximumRows
+        if eligible, let previous, let lastInput,
+           Self.likelySparse(previous: lastInput.shell, next: input) {
+            if !lastInput.primed {
+                // The initial projection only takes a reference to the source.
+                // Build the memo at the first incremental read, not on startup.
+                T3Mapping.primeShellRowCache(shell: lastInput.shell, config: lastInput.config, previous: previous, cache: &rows)
+            }
+            value = T3Mapping.shellPresentation(
+                shell: input, config: config, label: label, previous: previous, rowCache: &rows
+            )
+            self.lastInput = (input, config, true)
+        } else {
+            value = T3Mapping.shellPresentation(shell: input, config: config, label: label)
+            rows?.removeAll()
+            lastInput = eligible ? (input, config, false) : nil
+            #if TOKENBOARD_SNAPSHOT_CHECKS
+            if eligible { coldMappings += count }
+            #endif
+        }
+        previousByID = nil
         entry = (label, value)
         return value
+    }
+
+    /// A few raw slots can decide which implementation to use, never what the
+    /// user sees. Heavy replacement/reordering is cheaper through the original
+    /// complete mapper; real cache hits below still require exact input equality.
+    private static func likelySparse(previous: CodeJSONValue, next: CodeJSONValue) -> Bool {
+        var estimate = 0
+        var total = 0
+        for key in ["threads", "archivedThreads"] {
+            let before = previous.t3Array(key)
+            let after = next.t3Array(key)
+            let count = max(before.count, after.count)
+            guard count > 0 else { continue }
+            total += count
+            let samples = min(count, 17)
+            var matching = 0
+            for step in 0..<samples {
+                let index = step * count / samples
+                guard index < after.count else { continue }
+                let nextRow = after[index]
+                if index < before.count, before[index] == nextRow {
+                    matching += 1
+                    continue
+                }
+                // A single insertion or move shifts stable neighbors by a slot.
+                // Probe nearby ids before calling it a large replacement.
+                let lower = max(0, index - 2), upper = min(before.count, index + 3)
+                if lower < upper, let id = nextRow.t3String("id"),
+                   (lower..<upper).contains(where: {
+                       $0 != index && before[$0].t3String("id") == id && before[$0] == nextRow
+                   }) {
+                    matching += 1
+                }
+            }
+            estimate += count * matching / samples
+        }
+        return total < 64 || estimate * 2 >= total
+    }
+
+    #if TOKENBOARD_SNAPSHOT_CHECKS
+    var rowMappingCount: Int { coldMappings + (rows?.mappingCount ?? 0) }
+    var cachedRowCount: Int { rows?.count ?? 0 }
+    #endif
+}
+
+/// Each summary can be recovered from the last presentation when its source
+/// and current metadata match. Duplicate IDs never share that lookup.
+fileprivate struct T3ShellRowCache {
+    static let maximumRows = 8_192
+
+    struct Key: Hashable {
+        let id: String
+        let archived: Bool
+    }
+
+    private struct Entry {
+        let source: CodeJSONValue
+        let project: CodeJSONValue?
+        let label: String?
+        let driver: String?
+        let visible: Bool
+    }
+
+    private var entries: [Key: Entry] = [:]
+    private var duplicateIDs: Set<String> = []
+
+    #if TOKENBOARD_SNAPSHOT_CHECKS
+    private(set) var mappingCount = 0
+    var count: Int { entries.count }
+    #endif
+
+    mutating func read(
+        _ key: Key, row: CodeJSONValue, project: CodeJSONValue?, label: String?, driver: String?,
+        previous: CodeSessionSummary?, duplicateInThisFrame: Bool, build: () -> CodeSessionSummary?
+    ) -> CodeSessionSummary? {
+        if !duplicateInThisFrame, !duplicateIDs.contains(key.id),
+           let entry = entries[key], entry.source == row, entry.project == project,
+           entry.label == label, entry.driver == driver {
+            if !entry.visible { return nil }
+            if var previous {
+                // A parent in byID carries counts derived from *old* children.
+                // Restore its mapper defaults before deriving today's counts.
+                if previous.subagentCount != nil {
+                    previous.subagentCount = nil
+                    previous.runningSubagentCount = row.t3Int("runningSubagentCount").flatMap { $0 > 0 ? $0 : nil }
+                }
+                return previous
+            }
+        }
+        let summary = build()
+        entries[key] = Entry(source: row, project: project, label: label, driver: driver, visible: summary != nil)
+        #if TOKENBOARD_SNAPSHOT_CHECKS
+        mappingCount += 1
+        #endif
+        return summary
+    }
+
+    mutating func seed(_ key: Key, row: CodeJSONValue, project: CodeJSONValue?, label: String?, driver: String?,
+                       visible: Bool) {
+        if entries[key] != nil || entries[.init(id: key.id, archived: !key.archived)] != nil {
+            duplicateIDs.insert(key.id)
+        }
+        entries[key] = Entry(source: row, project: project, label: label, driver: driver, visible: visible)
+    }
+
+    mutating func finish(retaining keys: Set<Key>, duplicates: Set<String>) {
+        duplicateIDs = duplicates
+        // Every kept key has already been looked up or inserted in this read.
+        guard keys.count != entries.count else { return }
+        entries = entries.filter { keys.contains($0.key) }
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+        duplicateIDs.removeAll()
     }
 }
 
@@ -78,7 +239,6 @@ enum T3Mapping {
         return .object(result)
     }
 
-    static let activeStatuses: Set<String> = ["preparing", "starting", "running"]
 
     // MARK: - 时间
 
@@ -600,26 +760,6 @@ enum T3Mapping {
         return nil
     }
 
-    /// 对齐 T3 `nOt` + `gR` + `jI`：从原始 Shell 行 `OE` 派生有效运行时状态（无 active/latestRun 且无待等后台任务时返回 nil）。
-    private static func effectiveRuntimeStatus(row: CodeJSONValue) -> String? {
-        if let explicit = row.field("runtime")?.t3String("status") {
-            return explicit
-        }
-        let status = row.t3String("status") ?? "idle"
-        let bgTasks = row.t3Array("pendingBackgroundTasks")
-        let hasAwaitedBg = bgTasks.contains { task in
-            if task.t3Bool("awaited") == true { return true }
-            let kind = task.t3String("kind") ?? ""
-            return kind == "subagent" || kind == "background_task"
-        }
-        let isWaitingBg = hasAwaitedBg && status != "failed"
-        let activityRunStatus = row.t3String("activityRunStatus")
-        if row.t3String("latestRunId") == nil && !isWaitingBg && activityRunStatus == nil {
-            return nil
-        }
-        return isWaitingBg ? "idle" : (activityRunStatus ?? status)
-    }
-
     /// 与 T3 的 `nOt` + `Yse` + `JK`（resolveThreadListStatus）同优先级：审批 > 提问 > 访客请求 > 运行/等待 > 失败/限额 > 就绪。
     static func listStatus(row: CodeJSONValue, pending: Bool) -> String {
         let req = row.field("pendingRuntimeRequest")
@@ -634,7 +774,7 @@ enum T3Mapping {
         if hasPendingUserInput { return "input" }
         if (row.t3Int("pendingGuestMessageCount") ?? 0) > 0 { return "request" }
 
-        guard let runtimeStatus = effectiveRuntimeStatus(row: row) else {
+        guard let runtimeStatus = T3ShellRuntime.effectiveStatus(row: row) else {
             return pending ? "approval" : "ready"
         }
         if runtimeStatus == "running", row.t3Bool("blockedOnThreadWait") == true { return "waiting" }
@@ -648,15 +788,8 @@ enum T3Mapping {
         return "ready"
     }
 
-    /// 对齐 T3 `eOt` / `pR(gR(row))`：运行态需结合 `activityRunStatus` 与 `blockedOnThreadWait`，并在等待审批时让位给审批态。
     static func isRunning(row: CodeJSONValue) -> Bool {
-        if row.field("pendingRuntimeRequest") != nil { return false }
-        if row.t3Bool("blockedOnThreadWait") == true { return false }
-        if let runtimeStatus = effectiveRuntimeStatus(row: row) {
-            if activeStatuses.contains(runtimeStatus) || runtimeStatus == "queued" { return true }
-            if runtimeStatus == "waiting" { return row.t3String("activeRunId") != nil }
-        }
-        return false
+        T3ShellRuntime.isRunning(row: row)
     }
 
     static func session(
@@ -859,34 +992,87 @@ enum T3Mapping {
         summary.running || summary.listStatus == "working" || summary.listStatus == "preparing"
     }
 
+    private static func projectShellRow(
+        _ row: CodeJSONValue, project: CodeJSONValue?, label: String?, driver: String?, archived: Bool
+    ) -> CodeSessionSummary? {
+        let lineage = row.t3Object("lineage")
+        let subagent = lineage["relationshipToParent"]?.stringValue == "subagent"
+        let parentID = lineage["parentThreadId"]?.stringValue ?? ""
+        if subagent ? parentID.isEmpty : isHiddenLineage(row) { return nil }
+        return session(row: row, project: project, providerLabel: label, providerDriver: driver, archived: archived)
+    }
+
+    fileprivate static func primeShellRowCache(
+        shell: CodeJSONValue,
+        config: CodeJSONValue?,
+        previous: [String: CodeSessionSummary],
+        cache: inout T3ShellRowCache?
+    ) {
+        let projects = projectMap(shell: shell)
+        let labels = providerLabels(config: config)
+        let drivers = providerDrivers(config: config)
+        for archived in [false, true] {
+            for row in shell.t3Array(archived ? "archivedThreads" : "threads") {
+                guard let id = row.t3String("id") else { continue }
+                let instanceID = row.t3String("providerInstanceId") ?? ""
+                cache?.seed(.init(id: id, archived: archived), row: row,
+                            project: projects[row.t3String("projectId") ?? ""], label: labels[instanceID],
+                            driver: drivers[instanceID], visible: previous[id] != nil)
+            }
+        }
+    }
+
     private static func shellThreads(
         shell: CodeJSONValue?,
-        config: CodeJSONValue?
+        config: CodeJSONValue?,
+        previous: [String: CodeSessionSummary] = [:],
+        rowCache: inout T3ShellRowCache?
     ) -> (sessions: [CodeSessionSummary], subagents: [String: [CodeSessionSummary]]) {
         guard let shell else { return ([], [:]) }
         let projects = projectMap(shell: shell)
         let labels = providerLabels(config: config)
         let drivers = providerDrivers(config: config)
+        let liveRows = shell.t3Array("threads")
+        let archivedRows = shell.t3Array("archivedThreads")
+        let rowCount = liveRows.count + archivedRows.count
+        let useCache = rowCache != nil && rowCount <= T3ShellRowCache.maximumRows
+        var retained: Set<T3ShellRowCache.Key> = []
+        var duplicates: Set<String> = []
+        if useCache { retained.reserveCapacity(rowCount) }
         var primary: [CodeSessionSummary] = []
         var children: [String: [CodeSessionSummary]] = [:]
 
         func collect(_ rows: [CodeJSONValue], archived: Bool) {
             for row in rows {
-                let lineage = row.t3Object("lineage")
-                let subagent = lineage["relationshipToParent"]?.stringValue == "subagent"
-                let parentId = lineage["parentThreadId"]?.stringValue ?? ""
-                if subagent ? parentId.isEmpty : isHiddenLineage(row) { continue }
-                let instanceId = row.t3String("providerInstanceId") ?? ""
-                guard let summary = session(
-                    row: row, project: projects[row.t3String("projectId") ?? ""],
-                    providerLabel: labels[instanceId], providerDriver: drivers[instanceId], archived: archived
-                ) else { continue }
-                if subagent { children[parentId, default: []].append(summary) }
+                let instanceID = row.t3String("providerInstanceId") ?? ""
+                let project = projects[row.t3String("projectId") ?? ""]
+                let label = labels[instanceID]
+                let driver = drivers[instanceID]
+                func build() -> CodeSessionSummary? {
+                    projectShellRow(row, project: project, label: label, driver: driver, archived: archived)
+                }
+                let summary: CodeSessionSummary?
+                if useCache, let id = row.t3String("id") {
+                    let key = T3ShellRowCache.Key(id: id, archived: archived)
+                    let repeated = !retained.insert(key).inserted
+                        || retained.contains(.init(id: id, archived: !archived))
+                    if repeated { duplicates.insert(id) }
+                    summary = rowCache?.read(
+                        key, row: row, project: project, label: label, driver: driver,
+                        previous: previous[id], duplicateInThisFrame: repeated, build: build
+                    )
+                } else {
+                    summary = build()
+                }
+                guard let summary else { continue }
+                if let parentID = summary.subagentParentId { children[parentID, default: []].append(summary) }
                 else { primary.append(summary) }
             }
         }
-        collect(shell.t3Array("threads"), archived: false)
-        collect(shell.t3Array("archivedThreads"), archived: true)
+        collect(liveRows, archived: false)
+        collect(archivedRows, archived: true)
+        if useCache { rowCache?.finish(retaining: retained, duplicates: duplicates) }
+        else { rowCache?.removeAll() }
 
         var activeCounts: [String: Int] = [:]
         for (parentId, list) in children {
@@ -907,11 +1093,13 @@ enum T3Mapping {
     }
 
     static func subagentsByParent(shell: CodeJSONValue?, config: CodeJSONValue?) -> [String: [CodeSessionSummary]] {
-        shellThreads(shell: shell, config: config).subagents
+        var uncached: T3ShellRowCache?
+        return shellThreads(shell: shell, config: config, rowCache: &uncached).subagents
     }
 
     static func sessions(shell: CodeJSONValue?, config: CodeJSONValue?) -> [CodeSessionSummary] {
-        shellThreads(shell: shell, config: config).sessions
+        var uncached: T3ShellRowCache?
+        return shellThreads(shell: shell, config: config, rowCache: &uncached).sessions
     }
 
     static func shellPresentation(
@@ -919,7 +1107,18 @@ enum T3Mapping {
         config: CodeJSONValue?,
         label: String
     ) -> T3ShellPresentation {
-        let threads = shellThreads(shell: shell, config: config)
+        var uncached: T3ShellRowCache?
+        return shellPresentation(shell: shell, config: config, label: label, rowCache: &uncached)
+    }
+
+    fileprivate static func shellPresentation(
+        shell: CodeJSONValue,
+        config: CodeJSONValue?,
+        label: String,
+        previous: [String: CodeSessionSummary] = [:],
+        rowCache: inout T3ShellRowCache?
+    ) -> T3ShellPresentation {
+        let threads = shellThreads(shell: shell, config: config, previous: previous, rowCache: &rowCache)
         // Same chronological order as the mounted Code store. Pins are rendered by the existing sidebar.
         let visible = threads.sessions.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }

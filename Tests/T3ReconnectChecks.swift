@@ -97,11 +97,22 @@ struct T3ReconnectChecks {
             precondition(after.isConnected && start.duration(to: .now) < .seconds(1))
             print("旧线路失去响应，切网耗时", start.duration(to: .now))
             await backend.handleNetworkPathChange(signature: "模拟离线", satisfied: false, cellularOnly: false)
+            // No interface is a distinct state from a stopped/unpaired T3 host.
+            // The app uses it to show "无网络" instead of probing the Mac gateway.
             let offline = await backend.currentLinkPhase()
-            precondition(offline == .offline)
+            precondition(offline == .noNetwork)
+            let disconnected = await backend.connectionSnapshot()
+            precondition(!disconnected.isConnected && disconnected.activeURL == nil)
+            precondition(disconnected.routes.allSatisfy { !$0.isActive })
+            do {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                preconditionFailure("T3 must not issue requests without a network path")
+            } catch T3CodeError.disconnected {
+                // Expected: the fixture's total ticket count also checks no extra dial.
+            }
             await backend.handleNetworkPathChange(signature: "模拟无线", satisfied: true, cellularOnly: false)
-            let online = await backend.currentLinkPhase()
-            precondition(online.isConnected)
+            let online = await backend.connectionSnapshot()
+            precondition(online.isConnected && online.activeURL == T3Settings.candidateURLs.first)
             return
         }
         if mode == "threadTimeout" {
@@ -200,6 +211,85 @@ struct T3ReconnectChecks {
             let phase = await backend.currentLinkPhase()
             precondition(recovered && phase.isConnected)
             print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
+            return
+        }
+        if mode == "legacyUnicode" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                if let initial = event.timelineSnapshot {
+                    precondition(initial.timeline.map(\.id) == ["answer", "thinking"])
+                    break
+                }
+            }
+            let steps: [(kind: String, id: String, text: String, ordinal: Int?, file: String?)] = [
+                ("text_delta", "answer", "\u{200D}💻", nil, nil),
+                ("thinking_delta", "thinking", "\u{301}", nil, nil),
+                ("timeline_item", "thinking", "é!", 2, nil),
+                ("timeline_item", "answer", "👩‍💻 ready", 1, "fixture.txt"),
+                ("text_delta", "answer", ".", nil, nil),
+                ("timeline_item", "answer", "👩‍💻 ready. Again", 3, "fixture.txt"),
+            ]
+            for step in steps {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                var received = false
+                while let event = try await iterator.next() {
+                    guard ["text_delta", "thinking_delta", "timeline_item"].contains(event.type) else { continue }
+                    precondition(event.type == step.kind,
+                                 "legacy \(step.id): expected \(step.kind), received \(event.type)")
+                    if step.kind == "timeline_item" {
+                        guard let item = event.timelineItem else { preconditionFailure("expected a native Code item") }
+                        precondition(item.id == step.id && item.ordinal == step.ordinal)
+                        precondition(item.attachments?.first?.name == step.file)
+                        let text = step.id == "thinking" ? item.thinking : item.text
+                        precondition(Array(text.utf8) == Array(step.text.utf8))
+                    } else {
+                        precondition(event.data?.t3String("messageId") == step.id)
+                        precondition(event.data?.t3String("delta").map { Array($0.utf8) } == Array(step.text.utf8))
+                    }
+                    received = true
+                    break
+                }
+                precondition(received)
+            }
+            print("legacy full text: Unicode-only deltas; rewritten bytes, new attachments and moved ordinals replaced in full")
+            return
+        }
+        if mode == "approvalRows" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                if event.timelineSnapshot != nil { break }
+            }
+            for expected in [["拒绝"], ["本会话允许"], []] {
+                _ = try await backend.fetchUsageSummary(payload: .object([:]))
+                var options: [String]?
+                while let event = try await iterator.next() {
+                    guard event.type == "approval_request",
+                          let request = event.data?.field("request")?.decode(as: CodeApprovalRequest.self)
+                    else { continue }
+                    precondition(request.id == "pending" && request.sessionId == "focused")
+                    options = request.options
+                    break
+                }
+                precondition(options == expected)
+            }
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            var resolved = false
+            while let event = try await iterator.next() {
+                if event.type == "approval_resolved" && event.data?.t3String("requestId") == "pending" {
+                    resolved = true
+                    break
+                }
+            }
+            precondition(resolved)
+            print("runtime item index: late item, same-item replacement, request reassignment and resolution passed")
             return
         }
         if mode == "queue" {
@@ -357,7 +447,12 @@ struct T3ReconnectChecks {
                 if count == goal { break }
             }
             precondition(count == goal)
-            if mode == "silent" { precondition(start.duration(to: .now) < .seconds(15)) }
+            if mode == "silent" {
+                let elapsed = start.duration(to: .now)
+                // The idle window itself is 15 seconds, before the next connect.
+                // Exact ping and clock boundaries are exercised without sleeps.
+                precondition(elapsed >= .seconds(15) && elapsed < .seconds(24))
+            }
             print(mode == "drops" ? "连续断线恢复 100 次" : "静默失联恢复", start.duration(to: .now))
             return
         }

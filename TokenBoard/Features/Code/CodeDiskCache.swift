@@ -23,9 +23,11 @@ struct CodeCachedSessionRecord: Codable, Sendable {
 /// Code 模块本地持久缓存（200 MB LRU 上限），支持断联离线浏览与后台异步预加载。
 actor CodeDiskCache {
     nonisolated let scope: String
+    private let storageRoot: URL?
 
-    init(host: String) {
+    init(host: String, storageRoot: URL? = nil) {
         scope = Self.hashedKey(host)
+        self.storageRoot = storageRoot
     }
 
     static let maxDiskBytes: Int64 = 200 * 1024 * 1024
@@ -33,7 +35,7 @@ actor CodeDiskCache {
     static let maxTimelineItemsPerSession = 600
 
     private var rootDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let base = storageRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("TokenBoardCodeCache", isDirectory: true).appendingPathComponent(scope, isDirectory: true)
     }
 
@@ -44,6 +46,7 @@ actor CodeDiskCache {
 
     private var directoriesPrepared = false
     private var sessionUpdatedAtManifest: [String: String]?
+    private var manifestNeedsWrite = false
     private var writesSinceLastTrim = 0
 
     func loadIndex() -> CodeCachedIndexSnapshot? {
@@ -60,9 +63,10 @@ actor CodeDiskCache {
     func isSessionFresh(id: String, updatedAt: String) -> Bool {
         loadManifestIfNeeded()
         guard let cached = sessionUpdatedAtManifest?[id], !cached.isEmpty else { return false }
-        let exists = FileManager.default.fileExists(atPath: sessionFileURL(id: id).path)
-        if !exists {
-            sessionUpdatedAtManifest?.removeValue(forKey: id)
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: sessionFileURL(id: id).path, isDirectory: &directory),
+              !directory.boolValue else {
+            forgetSessionFreshness(id)
             return false
         }
         return cached >= updatedAt
@@ -73,11 +77,13 @@ actor CodeDiskCache {
         loadManifestIfNeeded()
         let url = sessionFileURL(id: id)
         guard let data = try? Data(contentsOf: url),
-              let record = try? JSONDecoder().decode(CodeCachedSessionRecord.self, from: data) else {
+              let record = try? JSONDecoder().decode(CodeCachedSessionRecord.self, from: data),
+              record.sessionId == id else {
+            forgetSessionFreshness(id)
             return nil
         }
         touchModificationDate(at: url)
-        sessionUpdatedAtManifest?[id] = record.updatedAt
+        rememberSessionFreshness(id, updatedAt: record.updatedAt)
         return record
     }
 
@@ -91,9 +97,10 @@ actor CodeDiskCache {
         }
         guard let data = try? JSONEncoder().encode(trimmed) else { return }
         let url = sessionFileURL(id: record.sessionId)
-        try? data.write(to: url, options: .atomic)
-        sessionUpdatedAtManifest?[record.sessionId] = trimmed.updatedAt
-        persistManifest()
+        // A failed write must never mark the previous file as the new revision.
+        do { try data.write(to: url, options: .atomic) }
+        catch { return }
+        rememberSessionFreshness(record.sessionId, updatedAt: trimmed.updatedAt)
         writesSinceLastTrim += 1
         if writesSinceLastTrim >= 8 {
             writesSinceLastTrim = 0
@@ -105,8 +112,7 @@ actor CodeDiskCache {
         prepareDirectoriesIfNeeded()
         loadManifestIfNeeded()
         try? FileManager.default.removeItem(at: sessionFileURL(id: id))
-        sessionUpdatedAtManifest?.removeValue(forKey: id)
-        persistManifest()
+        forgetSessionFreshness(id)
     }
 
     func loadAttachment(id: String) -> Data? {
@@ -185,10 +191,28 @@ actor CodeDiskCache {
         }
     }
 
-    private func persistManifest() {
-        guard let manifest = sessionUpdatedAtManifest,
+    private func rememberSessionFreshness(_ id: String, updatedAt: String) {
+        if sessionUpdatedAtManifest?[id] != updatedAt {
+            sessionUpdatedAtManifest?[id] = updatedAt
+            manifestNeedsWrite = true
+        }
+        persistManifestIfNeeded()
+    }
+
+    private func forgetSessionFreshness(_ id: String) {
+        if sessionUpdatedAtManifest?.removeValue(forKey: id) != nil { manifestNeedsWrite = true }
+        persistManifestIfNeeded()
+    }
+
+    private func persistManifestIfNeeded() {
+        guard manifestNeedsWrite, let manifest = sessionUpdatedAtManifest,
               let data = try? JSONEncoder().encode(manifest) else { return }
-        try? data.write(to: manifestURL, options: .atomic)
+        do {
+            try data.write(to: manifestURL, options: .atomic)
+            manifestNeedsWrite = false
+        } catch {
+            // A later load/save can retry; don't pretend the disk marker moved.
+        }
     }
 
     private func sessionFileURL(id: String) -> URL {

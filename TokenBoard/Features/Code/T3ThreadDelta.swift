@@ -10,6 +10,39 @@ enum T3ThreadDelta {
         let done: Bool
     }
 
+    private static let legacyItemMetadata = [
+        "id", "type", "ordinal", "status", "phase", "delivery", "runId", "messageId",
+        "startedAt", "completedAt", "streaming", "textOmitted", "attachments", "mediaSizes",
+    ]
+
+    static func legacyItemSuffix(from previous: CodeJSONValue, to current: CodeJSONValue) -> String? {
+        // updatedAt normally advances for every token. Keep the bubble's
+        // established timestamp, but let changes to its start/end, position,
+        // run or attachments go through the full native item event.
+        guard legacyItemMetadata.allSatisfy({ previous.field($0) == current.field($0) }),
+              let oldText = previous.t3String("text"), let newText = current.t3String("text") else { return nil }
+        return appendedSuffix(from: oldText, to: newText)
+    }
+
+    /// Old servers may send the full text on every token. Emit a delta
+    /// only for a byte-exact append; canonically equivalent rewrites still
+    /// need the authoritative replacement. A suffix may extend the preceding
+    /// grapheme (a combining mark or emoji joiner) without changing its bytes.
+    static func appendedSuffix(from previous: String, to current: String) -> String? {
+        let before = previous.utf8, after = current.utf8
+        let count = before.count
+        guard count > 0, after.count > count else { return nil }
+        let matched = before.withContiguousStorageIfAvailable { oldBytes in
+            after.withContiguousStorageIfAvailable { newBytes in
+                guard let oldStart = oldBytes.baseAddress, let newStart = newBytes.baseAddress else { return false }
+                return memcmp(oldStart, newStart, count) == 0
+            }
+        } ?? nil
+        guard matched ?? before.elementsEqual(after.prefix(count)) else { return nil }
+        // The prefix was itself a valid String, so count is a scalar boundary.
+        return String(decoding: after.dropFirst(count), as: UTF8.self)
+    }
+
     static func apply(
         _ delta: CodeJSONValue,
         messages: inout [String: CodeJSONValue],

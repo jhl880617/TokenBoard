@@ -19,6 +19,8 @@ class Host(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.attempts += 1
+        if self.server.mode == "silent" and self.server.attempts == 2:
+            self.server.silent_retry_at = time.monotonic()
         if self.server.mode == "warmShellPermission" and self.server.attempts > 1:
             self.send_error(403)
             return
@@ -263,6 +265,75 @@ class Host(BaseHTTPRequestHandler):
                             event("run.updated", run("a", positions[0]))
                             event("run.updated", run("b", positions[1]))
                     continue
+                if mode == "legacyUnicode" and msg.get("_tag") == "Request":
+                    tag, req = msg["tag"], msg["id"]
+                    thread = {"id": "focused", "status": "idle"}
+                    text = {"id": "answer", "type": "assistant_message", "ordinal": 1, "text": "👩",
+                            "streaming": True, "status": "running"}
+                    thinking = {"id": "thinking", "type": "reasoning", "ordinal": 2, "text": "e",
+                                "streaming": True, "status": "running"}
+
+                    def send_chunk(sub, value):
+                        self.send_frame({"_tag": "Chunk", "requestId": sub, "values": [value]})
+
+                    if tag == "orchestration.subscribeShell":
+                        send_chunk(req, {"kind": "snapshot", "snapshot": {"threads": [thread], "projects": []}})
+                    elif tag == "subscribeServerConfig":
+                        send_chunk(req, {"config": {"providers": []}})
+                    elif tag == "orchestration.subscribeThread":
+                        subscriptions["thread"] = req
+                        send_chunk(req, {"kind": "snapshot", "snapshotSequence": 1, "projection": {
+                            "thread": thread, "turnItems": [text, thinking]}})
+                    elif tag == "server.getUsageSummary":
+                        self.server.legacy_unicode_stage += 1
+                        stage = self.server.legacy_unicode_stage
+                        with_file = {**text, "attachments": [{"type": "file", "id": "test-file",
+                                     "name": "fixture.txt", "mimeType": "text/plain", "sizeBytes": 12}]}
+                        value = [{**text, "text": "👩\u200d💻"}, {**thinking, "text": "e\u0301"},
+                                 {**thinking, "text": "é!"},
+                                 {**with_file, "text": "👩\u200d💻 ready"},
+                                 {**with_file, "text": "👩\u200d💻 ready."},
+                                 {**with_file, "text": "👩\u200d💻 ready. Again", "ordinal": 3}][stage - 1]
+                        value["updatedAt"] = f"2026-12-16T01:00:0{stage}.000Z"
+                        send_chunk(subscriptions["thread"], {"kind": "event", "sequence": stage + 1,
+                                   "event": {"type": "turn-item.updated", "payload": value}})
+                        self.send_frame({"_tag": "Exit", "requestId": str(req),
+                                         "exit": {"_tag": "Success", "value": {"result": "ok"}}})
+                    continue
+                if mode == "approvalRows" and msg.get("_tag") == "Request":
+                    tag, req = msg["tag"], msg["id"]
+                    thread = {"id": "focused", "title": "Fixture"}
+                    request = {"id": "pending", "kind": "permission", "status": "pending"}
+                    def chunk(sub, value):
+                        self.send_frame({"_tag": "Chunk", "requestId": sub, "values": [value]})
+                    if tag == "orchestration.subscribeShell":
+                        chunk(req, {"kind": "snapshot", "snapshot": {"threads": [thread], "projects": []}})
+                    elif tag == "subscribeServerConfig":
+                        chunk(req, {"config": {"providers": []}})
+                    elif tag == "orchestration.subscribeThread":
+                        subscriptions["thread"] = req
+                        chunk(req, {"kind": "snapshot", "snapshotSequence": 1, "projection": {
+                              "thread": thread, "runtimeRequests": [request], "turnItems": []}})
+                    elif tag == "server.getUsageSummary":
+                        self.server.approval_stage += 1
+                        stage = self.server.approval_stage
+                        assert 1 <= stage <= 4
+                        if stage == 4:
+                            payload = {**request, "status": "resolved"}
+                            kind = "runtime-request.updated"
+                        else:
+                            payload = {"id": "approval-item", "type": "approval_request", "ordinal": 1,
+                                       "requestId": "pending" if stage < 3 else "another",
+                                       "options": [{"decision": "decline" if stage == 1 else "acceptForSession"}]}
+                            kind = "turn-item.updated"
+                        chunk(subscriptions["thread"], {"kind": "event", "sequence": stage + 1,
+                                                       "event": {"type": kind, "payload": payload}})
+                        self.send_frame({"_tag": "Exit", "requestId": str(req),
+                                         "exit": {"_tag": "Success", "value": {"result": "ok"}}})
+                    elif tag == "orchestration.dispatchCommand":
+                        self.server.mutations.append(msg)
+                        raise AssertionError("read-only fixture must not send an approval")
+                    continue
                 if mode == "controls" and msg.get("_tag") == "Request":
                     tag = msg["tag"]
                     thread = {"id": "focused", "title": "Fixture", "projectId": "project",
@@ -399,6 +470,8 @@ class Host(BaseHTTPRequestHandler):
                             self.send_frame({"_tag": "Chunk", "requestId": subscriptions[tag], "values": [value]})
                     continue
                 if msg.get("_tag") == "Ping":
+                    if mode == "silent" and attempt == 1:
+                        self.server.silent_pings += 1
                     if mode in ("silent", "handover") and attempt == 1:
                         continue
                     reply = {"_tag": "Pong"}
@@ -413,6 +486,8 @@ class Host(BaseHTTPRequestHandler):
                 if mode == "healthy" and reply["_tag"] == "Chunk":
                     reply["values"][0]["snapshot"]["threads"] = [
                         {"id": "focused", "title": "original" if attempt == 1 else "replacement"}]
+                if mode == "silent" and attempt == 1 and reply["_tag"] == "Chunk":
+                    self.server.silent_snapshot_at = time.monotonic()
                 self.send_frame(reply)
                 # 第六次在前台探活成功后主动断开，第七次自动恢复。
                 if mode == "drops" and attempt <= 100 and reply["_tag"] == "Chunk":
@@ -436,7 +511,7 @@ class ReconnectChecks(unittest.TestCase):
                             *(code / (name + ".swift") for name in
                               ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
-            for mode in ("race", "raceLate", "parallel", "protocol", "controls", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
+            for mode in ("race", "raceLate", "parallel", "protocol", "legacyUnicode", "controls", "approvalRows", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
                          "warmShellNoReceipt", "warmShellRejected", "warmShellCredential", "warmShellOld",
                          "warmShellPermission", "handover", "healthy", "inflight", "threadTimeout", "silent", "drops", "normal"):
                 with self.subTest(mode=mode):
@@ -461,8 +536,12 @@ class ReconnectChecks(unittest.TestCase):
                 host.shell_count = 0
                 host.shell_stage = 0
                 host.projection_reads = []
+                host.approval_stage = 0
+                host.legacy_unicode_stage = 0
                 host.resume_cursors = []
                 host.resume_marker_requests = []
+                host.silent_pings = 0
+                host.silent_snapshot_at = host.silent_retry_at = None
                 threading.Thread(target=host.serve_forever, daemon=True).start()
                 stack.callback(host.shutdown)
                 servers.append(host)
@@ -487,16 +566,28 @@ class ReconnectChecks(unittest.TestCase):
             if mode == "bulk":
                 self.assertEqual(servers[0].projection_reads, ["ready", "held"])
                 self.assertEqual(len(servers[0].mutations), 1)
+            if mode == "legacyUnicode":
+                self.assertEqual(servers[0].legacy_unicode_stage, 6)
+                self.assertEqual(servers[0].mutations, [])
+            if mode == "approvalRows":
+                self.assertEqual(servers[0].approval_stage, 4)
+                self.assertEqual(servers[0].mutations, [])
             if mode == "controls":
                 self.assertEqual(servers[0].worktree_reads, ["/workspace/app"])
                 self.assertEqual(len(servers[0].mutations), 4)
                 self.assertEqual(sum(p.get("type") == "runtime-request.respond" for p in servers[0].mutations), 1)
+            if mode == "silent":
+                server = servers[0]
+                self.assertGreaterEqual(server.silent_pings, 1)
+                self.assertIsNotNone(server.silent_snapshot_at)
+                self.assertIsNotNone(server.silent_retry_at)
+                self.assertGreaterEqual(server.silent_retry_at - server.silent_snapshot_at, 15)
             if racing:
                 self.assertTrue(primary_shell_waiting.is_set())
                 self.assertEqual(hedge_requested.is_set(), mode == "raceLate")
                 self.assertEqual([s.attempts for s in servers], [2 if mode == "raceLate" else 1, 2])
             elif mode != "healthy" and not mode.startswith("warmShell"):
-                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "controls": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
+                expected = {"normal": 9, "drops": 101, "silent": 2, "parallel": 1, "protocol": 1, "legacyUnicode": 1, "controls": 1, "approvalRows": 1, "queue": 1, "shellDeltas": 1, "bulk": 1, "handover": 3, "inflight": 2, "threadTimeout": 1}
                 self.assertEqual(servers[0].attempts, expected[mode])
 
 
