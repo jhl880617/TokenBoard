@@ -3513,6 +3513,10 @@ actor T3CodeBackend {
     /// 按需拉取被服务端省略正文的 turnItem（`outputOmitted` / `diffOmitted` / `textOmitted` / `resultOmitted` / `filesOmitted`）。
     func fetchTurnItemDetail(threadId: String, itemId: String) async throws -> CodeTimelineItem? {
         try await ensureConnected()
+        try Task.checkCancellation()
+        let initial = threadStreams[threadId].map {
+            (subscription: $0.subscription, snapshot: $0.snapshotRevision, item: $0.items[itemId])
+        }
         let response = try await call(
             "orchestration.getTurnItem",
             payload: .object([
@@ -3521,11 +3525,34 @@ actor T3CodeBackend {
             ]),
             timeoutSeconds: 15
         )
+        try Task.checkCancellation()
         guard let rawItem = response.field("item"), !rawItem.isNull else { return nil }
-        if var state = threadStreams[threadId] {
-            state.items[itemId] = rawItem
-            threadStreams[threadId] = state
+        guard rawItem.t3String("id") == itemId else { throw T3CodeError.invalidResponse }
+        if let initial {
+            guard var state = threadStreams[threadId], state.subscription == initial.subscription,
+                  state.snapshotRevision == initial.snapshot else { return nil }
+            let current = state.items[itemId]
+            if current != initial.item {
+                return current.flatMap { timelineEntry($0, threadId: threadId, state: state)?.item }
+            }
+            if let current {
+                if let receivedAt = T3Mapping.date(rawItem.t3String("updatedAt")),
+                   let lastSeenAt = T3Mapping.date(current.t3String("updatedAt")), receivedAt < lastSeenAt {
+                    return timelineEntry(current, threadId: threadId, state: state)?.item
+                }
+                // Only update an already-loaded row in this snapshot. Use the
+                // normal insert path so relation and order indexes stay in sync.
+                if current != rawItem {
+                    insert(rawItem, into: &state)
+                    threadStreams[threadId] = state
+                }
+            }
             return timelineEntry(rawItem, threadId: threadId, state: state)?.item
+        }
+        // A view may have opened a new subscription while this read was pending.
+        // Do not overwrite it with a result started against no live snapshot.
+        if let state = threadStreams[threadId] {
+            return state.items[itemId].flatMap { timelineEntry($0, threadId: threadId, state: state)?.item }
         }
         let row = threadRow(threadId)
         let selection = row?.field("modelSelection")

@@ -213,6 +213,50 @@ struct T3ReconnectChecks {
             print("sparse shell sync: explicit null, old-delivery rejection, and focused recovery passed")
             return
         }
+        if mode == "hydrateRace" {
+            await backend.focusThread("focused")
+            let connected = await backend.reconnect()
+            precondition(connected.isConnected)
+            let stream = backend.streamEvents(sessionId: "focused", afterSeq: -1)
+            var iterator = stream.makeAsyncIterator()
+            while let event = try await iterator.next() {
+                if let snapshot = event.timelineSnapshot {
+                    precondition(snapshot.timeline.count == 3 && snapshot.timeline.allSatisfy(\.isContentOmitted))
+                    break
+                }
+            }
+            async let delayed = backend.fetchTurnItemDetail(threadId: "focused", itemId: "racing")
+            while let event = try await iterator.next() {
+                if let item = event.timelineItem {
+                    precondition(item.id == "racing" && item.toolCall?.output == "fresh live output")
+                    break
+                }
+            }
+            // Let the server release the older reply only after the live item
+            // was received; no sleep or network timing assumption.
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            let current = try await delayed
+            precondition(current?.toolCall?.output == "fresh live output", "late detail must not replace newer stream output")
+            let settled = try await backend.fetchTurnItemDetail(threadId: "focused", itemId: "settled")
+            precondition(settled?.toolCall?.output == "complete settled output")
+            let (detail, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
+            precondition(detail.timeline.first?.toolCall?.output == "fresh live output")
+            precondition(detail.timeline.dropFirst().first?.toolCall?.output == "complete settled output")
+            async let beforeSnapshot = backend.fetchTurnItemDetail(threadId: "focused", itemId: "new-snapshot")
+            while let event = try await iterator.next() {
+                if let snapshot = event.timelineSnapshot {
+                    precondition(snapshot.timeline.first?.toolCall?.output == "new baseline output")
+                    break
+                }
+            }
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            let discarded = try await beforeSnapshot
+            precondition(discarded == nil)
+            let (after, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
+            precondition(after.timeline.map { $0.toolCall?.output } == ["new baseline output"])
+            print("omitted item detail: stale stream and snapshot replies ignored, unchanged row hydrated")
+            return
+        }
         if mode == "asyncAnswers" {
             await backend.focusThread("focused")
             let connected = await backend.reconnect()

@@ -214,6 +214,11 @@ final class CodeStore {
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var hasPendingShellSync = false
     @ObservationIgnored private var sessionLoadGeneration: Int = 0
+    private struct TurnItemHydration: Hashable {
+        let generation: Int
+        let itemID: String
+    }
+    @ObservationIgnored private var pendingTurnItemHydrations: Set<TurnItemHydration> = []
     @ObservationIgnored private var timelineSyncGeneration: Int = 0
     @ObservationIgnored private var serverConfigurationRevision: UInt64 = 0
 
@@ -3024,19 +3029,25 @@ final class CodeStore {
     /// 按需向 T3 拉取被省略的正文/输出/diff（`orchestration.getTurnItem`）并原地回填时间线。
     @discardableResult
     func hydrateOmittedTurnItem(itemId: String) async -> CodeTimelineItem? {
-        guard let sessionId = activeSession?.id else { return nil }
+        guard let sessionId = activeSession?.id, let beforeIndex = timelineOffset(for: itemId) else { return nil }
+        let before = timeline[beforeIndex]
+        guard before.isContentOmitted || before.toolCall?.isContentOmitted == true else { return before }
+        let hydration = TurnItemHydration(generation: sessionLoadGeneration, itemID: itemId)
+        guard pendingTurnItemHydrations.insert(hydration).inserted else { return nil }
+        defer { pendingTurnItemHydrations.remove(hydration) }
         do {
             guard let hydrated = try await T3CodeBackend.shared.fetchTurnItemDetail(
                 threadId: sessionId,
                 itemId: itemId
-            ) else { return nil }
-            guard activeSession?.id == sessionId else { return nil }
-            if let idx = timelineOffset(for: itemId) {
-                replaceTimelineItem(at: idx) { $0 = hydrated }
-            }
+            ), !Task.isCancelled, sessionLoadGeneration == hydration.generation,
+               activeSession?.id == sessionId, let index = timelineOffset(for: itemId) else { return nil }
+            // A stream event may already have updated the visible row, or the
+            // same session may have been closed and reopened during the request.
+            guard timeline[index] == before else { return timeline[index] }
+            if hydrated != before { replaceTimelineItem(at: index) { $0 = hydrated } }
             return hydrated
         } catch {
-            if activeSession?.id == sessionId {
+            if !Task.isCancelled, sessionLoadGeneration == hydration.generation, activeSession?.id == sessionId {
                 sessionError = error.localizedDescription
             }
             return nil
