@@ -7,6 +7,18 @@ actor CodeHTMLRenderCache {
     static let shared = CodeHTMLRenderCache()
 
     private var memory: [String: String] = [:]
+    private var memoryOrder: [String] = []
+    private static let maxMemoryEntries = 24
+
+    private func storeInMemory(_ html: String, for key: String) {
+        memory[key] = html
+        memoryOrder.removeAll { $0 == key }
+        memoryOrder.append(key)
+        while memoryOrder.count > Self.maxMemoryEntries {
+            let evicted = memoryOrder.removeFirst()
+            memory.removeValue(forKey: evicted)
+        }
+    }
 
     private static let diskDirectory: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -28,12 +40,13 @@ actor CodeHTMLRenderCache {
     func load(htmlRender: CodeHTMLRender, forceReload: Bool = false) async throws -> String {
         let key = htmlRender.attachmentId
         if !forceReload, let cached = memory[key] {
+            storeInMemory(cached, for: key)
             return cached
         }
         let fileURL = Self.diskURL(for: key)
         if !forceReload, let data = try? Data(contentsOf: fileURL),
            let text = String(data: data, encoding: .utf8), !text.isEmpty {
-            memory[key] = text
+            storeInMemory(text, for: key)
             return text
         }
         let data = try await T3CodeBackend.shared.attachmentData(
@@ -46,7 +59,7 @@ actor CodeHTMLRenderCache {
               !html.isEmpty else {
             throw T3CodeError.invalidResponse
         }
-        memory[key] = html
+        storeInMemory(html, for: key)
         try? data.write(to: fileURL, options: .atomic)
         return html
     }
@@ -56,9 +69,11 @@ actor CodeHTMLRenderCache {
 struct CodeHTMLRenderCard: View {
     let htmlRender: CodeHTMLRender
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var htmlContent: String?
     @State private var loadError: String?
     @State private var isLoading = false
+    @State private var isWebReady = false
     @State private var measuredHeight: CGFloat?
     @State private var containerWidth: CGFloat = 350
     @State private var showsFullscreen = false
@@ -141,6 +156,10 @@ struct CodeHTMLRenderCard: View {
             }
         }
         .task(id: "\(htmlRender.attachmentId)|\(reloadToken)") {
+            if reloadToken == 0 {
+                measuredHeight = nil
+            }
+            isWebReady = false
             await fetchHTML(forceReload: reloadToken > 0)
         }
         .fullScreenCover(isPresented: $showsFullscreen) {
@@ -154,17 +173,40 @@ struct CodeHTMLRenderCard: View {
     @ViewBuilder
     private var contentView: some View {
         if let htmlContent {
-            CodeHTMLRenderWebView(
-                html: htmlContent,
-                scrollEnabled: false,
-                topContentInset: 0,
-                onContentHeight: { height in
-                    guard height.isFinite, height >= 40 else { return }
-                    if abs((measuredHeight ?? 0) - height) > 2 {
-                        measuredHeight = height
+            ZStack {
+                CodeHTMLRenderWebView(
+                    html: htmlContent,
+                    colorScheme: colorScheme,
+                    scrollEnabled: false,
+                    topContentInset: 0,
+                    onContentHeight: { height in
+                        guard height.isFinite, height >= 40 else { return }
+                        if abs((measuredHeight ?? 0) - height) > 3 {
+                            measuredHeight = height
+                        }
+                    },
+                    onReady: {
+                        if !isWebReady {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                isWebReady = true
+                            }
+                        }
                     }
+                )
+                .opacity(isWebReady ? 1 : 0.01)
+
+                if !isWebReady {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在渲染 \(htmlRender.displayTitle)…")
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(ClaudePalette.surface)
                 }
-            )
+            }
         } else if let loadError {
             VStack(spacing: 10) {
                 Text("无法加载 \(htmlRender.displayTitle)")
@@ -222,15 +264,12 @@ struct CodeHTMLRenderFullScreenSheet: View {
     var initialHTML: String? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var htmlContent: String?
+    @State private var exportFileURL: URL?
     @State private var loadError: String?
     @State private var reloadToken = 0
     @State private var copiedFeedback = false
-
-    private var exportFileURL: URL? {
-        guard let htmlContent, let data = htmlContent.data(using: .utf8) else { return nil }
-        return QuickLookPreviewCache.write(data: data, name: htmlRender.fileName, defaultExtension: "html")
-    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -239,6 +278,7 @@ struct CodeHTMLRenderFullScreenSheet: View {
             if let htmlContent {
                 CodeHTMLRenderWebView(
                     html: htmlContent,
+                    colorScheme: colorScheme,
                     scrollEnabled: true,
                     topContentInset: 72
                 )
@@ -330,14 +370,17 @@ struct CodeHTMLRenderFullScreenSheet: View {
         .task(id: reloadToken) {
             if reloadToken == 0, let initialHTML {
                 htmlContent = initialHTML
+                updateExportFileURL(for: initialHTML)
                 return
             }
             loadError = nil
             do {
-                htmlContent = try await CodeHTMLRenderCache.shared.load(
+                let loaded = try await CodeHTMLRenderCache.shared.load(
                     htmlRender: htmlRender,
                     forceReload: reloadToken > 0
                 )
+                htmlContent = loaded
+                updateExportFileURL(for: loaded)
             } catch is CancellationError {
                 return
             } catch {
@@ -345,17 +388,27 @@ struct CodeHTMLRenderFullScreenSheet: View {
             }
         }
     }
+
+    private func updateExportFileURL(for html: String) {
+        guard let data = html.data(using: .utf8) else {
+            exportFileURL = nil
+            return
+        }
+        exportFileURL = QuickLookPreviewCache.write(data: data, name: htmlRender.fileName, defaultExtension: "html")
+    }
 }
 
 /// 渲染 HTML 的 WKWebView 封装：内嵌模式禁用内部滚动并动态上报实际高度；全屏模式允许自由滚动与缩放。
 private struct CodeHTMLRenderWebView: UIViewRepresentable {
     let html: String
+    let colorScheme: ColorScheme
     let scrollEnabled: Bool
     let topContentInset: CGFloat
     var onContentHeight: ((CGFloat) -> Void)? = nil
+    var onReady: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onContentHeight: onContentHeight)
+        Coordinator(onContentHeight: onContentHeight, onReady: onReady)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -365,17 +418,33 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
             let script = WKUserScript(
                 source: """
                 (function() {
-                  function report() {
+                  var lastReported = 0;
+                  var timer = null;
+                  function measure() {
                     var body = document.body;
-                    var doc = document.documentElement;
-                    var h = Math.max(
-                      body ? body.scrollHeight : 0,
-                      doc ? doc.scrollHeight : 0,
-                      body ? Math.ceil(body.getBoundingClientRect().height) : 0
-                    );
-                    if (h > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tbHeight) {
+                    if (!body) return 0;
+                    var rectH = Math.ceil(body.getBoundingClientRect().height);
+                    var scrollH = body.scrollHeight || 0;
+                    var maxChildBottom = 0;
+                    var children = body.children;
+                    for (var i = 0; i < children.length; i++) {
+                      var r = children[i].getBoundingClientRect();
+                      if (r.bottom > maxChildBottom) maxChildBottom = Math.ceil(r.bottom);
+                    }
+                    return Math.max(rectH, scrollH, maxChildBottom);
+                  }
+                  function report() {
+                    var h = measure();
+                    if (h > 0 && Math.abs(h - lastReported) > 2 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tbHeight) {
+                      lastReported = h;
                       window.webkit.messageHandlers.tbHeight.postMessage(h);
                     }
+                  }
+                  function scheduleReport() {
+                    if (timer) clearTimeout(timer);
+                    timer = setTimeout(function() {
+                      requestAnimationFrame(report);
+                    }, 80);
                   }
                   window.addEventListener('load', function() {
                     report();
@@ -385,7 +454,7 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
                   if (typeof ResizeObserver !== 'undefined') {
                     window.addEventListener('DOMContentLoaded', function() {
                       if (document.body) {
-                        new ResizeObserver(report).observe(document.body);
+                        new ResizeObserver(scheduleReport).observe(document.body);
                       }
                       report();
                     });
@@ -404,6 +473,7 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
@@ -417,6 +487,11 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onContentHeight = onContentHeight
+        context.coordinator.onReady = onReady
+        let targetStyle: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+        if webView.overrideUserInterfaceStyle != targetStyle {
+            webView.overrideUserInterfaceStyle = targetStyle
+        }
         guard context.coordinator.lastHTML != html else { return }
         context.coordinator.lastHTML = html
         webView.loadHTMLString(html, baseURL: nil)
@@ -430,9 +505,11 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var lastHTML: String?
         var onContentHeight: ((CGFloat) -> Void)?
+        var onReady: (() -> Void)?
 
-        init(onContentHeight: ((CGFloat) -> Void)?) {
+        init(onContentHeight: ((CGFloat) -> Void)?, onReady: (() -> Void)?) {
             self.onContentHeight = onContentHeight
+            self.onReady = onReady
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -453,11 +530,21 @@ private struct CodeHTMLRenderWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard onContentHeight != nil else { return }
-            webView.evaluateJavaScript("Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)") { [weak self] result, _ in
+            guard onContentHeight != nil else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onReady?()
+                }
+                return
+            }
+            webView.evaluateJavaScript("document.body ? Math.max(document.body.scrollHeight, Math.ceil(document.body.getBoundingClientRect().height)) : document.documentElement.scrollHeight") { [weak self] result, _ in
                 if let num = result as? NSNumber {
                     DispatchQueue.main.async {
                         self?.onContentHeight?(CGFloat(num.doubleValue))
+                        self?.onReady?()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self?.onReady?()
                     }
                 }
             }

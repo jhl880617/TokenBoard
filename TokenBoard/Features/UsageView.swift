@@ -68,12 +68,12 @@ struct UsageView: View {
                             if verticalSizeClass == .compact {
                                 HStack(alignment: .top, spacing: 12) {
                                     section("订阅额度") { ProviderCard(account: account, showsChevron: false) }
-                                    section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.resetCredits != nil || account.id == "codex") }
+                                    section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
                                 }
                             }
                             VStack(alignment: .leading, spacing: 20) {
                                 section("订阅额度") { ProviderCard(account: account, showsChevron: false) }
-                                section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.resetCredits != nil || account.id == "codex") }
+                                section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
                             }
                         }
                     }

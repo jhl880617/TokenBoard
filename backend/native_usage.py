@@ -10,9 +10,11 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -595,14 +597,41 @@ def _agy_proto_field(data, target):
     return None
 
 
+@contextmanager
+def _open_readonly_sqlite_snapshot(path: Path):
+    """只读打开 SQLite 数据库：若存在非空 WAL，则复制主库与 WAL/SHM 到临时目录再只读回放，不锁定也不改动原文件。"""
+    wal = Path(f"{path}-wal")
+    has_wal = False
+    try:
+        has_wal = wal.is_file() and wal.stat().st_size > 0
+    except OSError:
+        has_wal = False
+    if not has_wal:
+        uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            yield db
+        return
+    with tempfile.TemporaryDirectory(prefix="tb-sqlite-snap-") as tmp_dir:
+        snap_db = Path(tmp_dir) / path.name
+        shutil.copy2(path, snap_db)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{path}{suffix}")
+            if sidecar.is_file():
+                try:
+                    shutil.copy2(sidecar, Path(f"{snap_db}{suffix}"))
+                except OSError:
+                    pass
+        # 临时目录中的副本与原库完全隔离，允许 SQLite 正常恢复并回放拷贝过来的 WAL/SHM。
+        with closing(sqlite3.connect(snap_db)) as db:
+            yield db
+
+
 def _agy_native_models(path, steps):
     models = {}
     if not steps or not path.is_file():
         return models
-    # shortcut: 只读取已写回主库的记录，有实时 WAL 归属需求时再增加快照读取。
-    uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        with _open_readonly_sqlite_snapshot(path) as db:
             for step in steps:
                 try:
                     source = db.execute("SELECT metadata FROM steps WHERE idx = ?", (step,)).fetchone()

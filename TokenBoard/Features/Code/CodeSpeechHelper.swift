@@ -32,6 +32,8 @@ final class CodeSpeechDictation {
     }
 
     func stop() {
+        let wasActive = isPreparing || isRecording || audioEngine != nil || recognitionRequest != nil || recognitionTask != nil
+        guard wasActive else { return }
         isPreparing = false
         isRecording = false
         if let engine = audioEngine {
@@ -45,7 +47,9 @@ final class CodeSpeechDictation {
         audioEngine = nil
         recognitionRequest = nil
         recognitionTask = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        Task.detached(priority: .utility) {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func startFlow() async {

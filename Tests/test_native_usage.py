@@ -432,6 +432,52 @@ class NativeUsageChecks(unittest.TestCase):
             # 500k uncached * 4 + 100k output * 20 + 500k cacheRead * 0.2 = 2.0 + 2.0 + 0.1 = 4.1
             self.assertAlmostEqual(summary["cost_usd"], 4.1)
 
+    def test_agy_native_models_reads_uncheckpointed_wal(self):
+        import sqlite3
+        from backend.native_usage import _agy_native_models
+
+        def encode_varint(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                chunk = value & 0x7F
+                value >>= 7
+                if value:
+                    out.append(chunk | 0x80)
+                else:
+                    out.append(chunk)
+                    return bytes(out)
+
+        def proto_varint(field, value):
+            return encode_varint((field << 3) | 0) + encode_varint(value)
+
+        def proto_bytes(field, payload: bytes):
+            return encode_varint((field << 3) | 2) + encode_varint(len(payload)) + payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "agy.sqlite"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+                conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+                # 写入仅留在 WAL 中、尚未 checkpoint 到主库的记录
+                step_meta = proto_bytes(20, proto_varint(3, 7))
+                gen_data = proto_bytes(1, proto_bytes(21, b"claude-sonnet-5"))
+                conn.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (1, step_meta))
+                conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (7, gen_data))
+                conn.commit()
+
+                wal_path = Path(f"{db_path}-wal")
+                self.assertTrue(wal_path.is_file() and wal_path.stat().st_size > 0)
+                models = _agy_native_models(db_path, [1])
+                self.assertEqual(models, {1: "claude-sonnet-5"})
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

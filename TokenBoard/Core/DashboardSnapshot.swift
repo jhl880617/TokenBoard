@@ -598,6 +598,12 @@ struct ProviderAccount: Identifiable, Codable, Sendable, Equatable {
     var isUpstreamIssue: Bool {
         statusCode?.hasPrefix("upstream_") == true
     }
+    /// 是否展示「重置次数」详情项：优先以服务端下发的 `resetCredits` 为准，兼容 Codex 及其多实例标识。
+    var supportsResetCredits: Bool {
+        if resetCredits != nil { return true }
+        let base = id.lowercased().split(separator: "@", maxSplits: 1).first.map(String.init) ?? id.lowercased()
+        return base == "codex" || base.hasPrefix("codex-") || base.hasPrefix("codex_")
+    }
 }
 
 extension QuotaWindow {

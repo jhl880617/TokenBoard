@@ -1011,6 +1011,25 @@ private enum ClaudeCodeHighlighter {
 
 // MARK: - Markdown 内联媒体块（图片 / 音视频，支持本地路径、网络链接与 t3-context://v1/image）
 
+private final class ClaudeInlineMediaImageCache: @unchecked Sendable {
+    static let shared = ClaudeInlineMediaImageCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 48
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+
+    func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
+    }
+}
+
 private struct ClaudeInlineMediaCard: View {
     let alt: String
     let source: String
@@ -1023,6 +1042,7 @@ private struct ClaudeInlineMediaCard: View {
     @State private var failedMessage: String?
     @State private var fullscreenImage: IdentifiablePreviewImage?
     @State private var player: AVPlayer?
+    @State private var reloadToken = 0
 
     private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm"]
     private static let audioExtensions: Set<String> = ["mp3", "wav", "m4a", "aac", "flac", "ogg"]
@@ -1095,6 +1115,14 @@ private struct ClaudeInlineMediaCard: View {
                         .font(BoardFont.sans(13))
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("重试") {
+                        ClaudeHaptics.selection()
+                        reloadToken += 1
+                    }
+                    .font(BoardFont.sans(12.5, weight: .medium))
+                    .foregroundStyle(BoardTheme.accent)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -1112,7 +1140,7 @@ private struct ClaudeInlineMediaCard: View {
                     .foregroundStyle(ClaudePalette.secondaryInk)
             }
         }
-        .task(id: source) { await loadMedia() }
+        .task(id: "\(source)|\(reloadToken)") { await loadMedia(forceReload: reloadToken > 0) }
         .onDisappear { player?.pause() }
         .fullScreenCover(item: $fullscreenImage) { target in
             FullscreenImageViewer(image: target.image, title: target.title) {
@@ -1121,10 +1149,9 @@ private struct ClaudeInlineMediaCard: View {
         }
     }
 
-    private func loadMedia() async {
+    private func loadMedia(forceReload: Bool = false) async {
         isLoading = true
         failedMessage = nil
-        image = nil
         player = nil
         mediaFileURL = nil
         isAudioOnly = false
@@ -1132,12 +1159,19 @@ private struct ClaudeInlineMediaCard: View {
 
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
+        let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
+        if !forceReload, let cached = ClaudeInlineMediaImageCache.shared.image(forKey: cacheKey) {
+            image = cached
+            return
+        }
+        image = nil
 
         // 1. data:image/...;base64,...
         if lower.hasPrefix("data:image/"), let comma = trimmed.firstIndex(of: ",") {
             let b64 = String(trimmed[trimmed.index(after: comma)...])
             if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
                let img = UIImage(data: data) {
+                ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
                 image = img
                 return
             }
@@ -1155,6 +1189,7 @@ private struct ClaudeInlineMediaCard: View {
                 fileName: displayCaption,
                 mimeType: "image/png"
             ), let img = UIImage(data: data) {
+                ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
                 image = img
                 return
             }
@@ -1184,6 +1219,7 @@ private struct ClaudeInlineMediaCard: View {
                     }
                 }
                 if let decoded = UIImage(data: data) {
+                    ClaudeInlineMediaImageCache.shared.store(decoded, forKey: cacheKey)
                     image = decoded
                     return
                 }
@@ -1205,6 +1241,7 @@ private struct ClaudeInlineMediaCard: View {
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
                 if let img = UIImage(data: data) {
+                    ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
                     image = img
                     return
                 }
@@ -1265,6 +1302,15 @@ struct ClaudeInlineAudioBar: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
         )
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
+            guard let finishedItem = notification.object as? AVPlayerItem,
+                  finishedItem === player.currentItem else { return }
+            isPlaying = false
+        }
+        .onDisappear {
+            player.pause()
+            isPlaying = false
+        }
     }
 }
 
@@ -1304,10 +1350,11 @@ private struct ClaudeDetailsBlockCard: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .frame(width: 14)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     ClaudeInlineMarkdown.text(summary, baseSize: max(13.5, bodySize - 0.5), defaultWeight: .medium)
                         .foregroundStyle(ClaudePalette.ink)
                         .multilineTextAlignment(.leading)
@@ -1331,6 +1378,7 @@ private struct ClaudeDetailsBlockCard: View {
                     fontScale: fontScale
                 )
                 .padding(12)
+                .transition(.opacity)
             }
         }
         .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
