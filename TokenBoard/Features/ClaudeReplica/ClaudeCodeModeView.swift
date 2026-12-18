@@ -33,6 +33,9 @@ struct ClaudeCodeModeView: View {
     @State private var createdSessionID: String?
     @State private var expandedShelves: Set<String> = []
     @State private var collapsedProjects: Set<String> = []
+    @AppStorage("code.pinnedSectionCollapsed") private var pinnedSectionCollapsed = false
+    @State private var pinnedExpanded: Bool = !UserDefaults.standard.bool(forKey: "code.pinnedSectionCollapsed")
+    @State private var pinnedContentHeight: CGFloat = 0
     @State private var showsArchived = false
     @State private var showsScheduledTasks = false
     @State private var showsWorkflows = false
@@ -204,7 +207,7 @@ struct ClaudeCodeModeView: View {
                     return lhs.id < rhs.id
                 }
             }
-            groups.append(SessionGroup(id: "pinned", title: "置顶", sessions: ordered))
+            groups.append(SessionGroup(id: "pinned", title: "置顶", sessions: ordered, collapsible: true, defaultCollapsed: false))
         }
         if !active.isEmpty {
             groups.append(SessionGroup(id: "active", title: "进行中", sessions: byUpdated(active)))
@@ -1102,37 +1105,21 @@ struct ClaudeCodeModeView: View {
     private var sessionsSection: some View {
         let sessions = filteredSessions
         let projectsByID = listIndex.projects
-        HStack(spacing: 8) {
-            Text(sectionTitle)
-                .font(BoardFont.sans(13.5))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-            Spacer()
-            if !sessions.isEmpty {
-                Text("\(sessions.count) 个")
-                    .font(BoardFont.sans(12.5))
-                    .foregroundStyle(ClaudePalette.placeholderInk)
-            }
-        }
-        .padding(.horizontal, 24)
-        .padding(.top, 24)
-        .padding(.bottom, 12)
-
         if !codeStore.isConfigured {
             unconfiguredCard
                 .padding(.horizontal, 20)
+                .padding(.top, 18)
         } else if sessions.isEmpty {
-            emptyStateCard.padding(.horizontal, 20)
+            emptyStateCard
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
         } else {
             let groups = listIndex.groups
-            let hasLeadingGroups = groups.contains { $0.id == "pinned" || $0.id == "active" }
+            Spacer().frame(height: 14)
             ForEach(groups) { group in
                 if group.id == "pinned" {
-                    groupHeader(group)
-                    pinnedSessionList(group.sessions, projectsByID: projectsByID)
+                    pinnedSectionCard(group, projectsByID: projectsByID)
                 } else if group.id == "main" {
-                    if hasLeadingGroups {
-                        groupHeader(SessionGroup(id: "main", title: "全部会话", sessions: group.sessions))
-                    }
                     sessionList(group.sessions, projectsByID: projectsByID)
                 } else {
                     groupHeader(group)
@@ -1144,23 +1131,116 @@ struct ClaudeCodeModeView: View {
         }
     }
 
+    private struct NoHighlightButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+        }
+    }
+
+    @ViewBuilder
+    private func pinnedSectionCard(_ group: SessionGroup, projectsByID: [String: CodeProject]) -> some View {
+        let expanded = pinnedExpanded
+        let canToggle = group.collapsible && batchID == nil
+        VStack(spacing: 0) {
+            Button {
+                guard canToggle else { return }
+                let nextExpanded = !pinnedExpanded
+                ClaudeHaptics.impact()
+                if !nextExpanded && selectingSessions {
+                    selectedSessions.subtract(group.sessions.map(\.id))
+                }
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    pinnedExpanded = nextExpanded
+                }
+                UserDefaults.standard.set(!nextExpanded, forKey: "code.pinnedSectionCollapsed")
+            } label: {
+                HStack(spacing: 8) {
+                    ClaudeGlyph.pinOutline.sized(ClaudeGlyph.Size.inline)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    Text(group.title)
+                        .font(BoardFont.sans(13, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.ink.opacity(0.9))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text("\(group.sessions.count)")
+                            .font(BoardFont.sans(12, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                        ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                    }
+                }
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 42)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NoHighlightButtonStyle())
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    ClaudeDivider(leading: 14, trailing: 14)
+                    VStack(spacing: 0) {
+                        ForEach(Array(group.sessions.enumerated()), id: \.element.id) { index, session in
+                            sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.surface)
+                            if index + 1 < group.sessions.count {
+                                ClaudeDivider(leading: 42, trailing: 12)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { newHeight in
+                    if newHeight > 0 {
+                        pinnedContentHeight = newHeight
+                    }
+                }
+                .opacity(expanded ? 1 : 0)
+                .allowsHitTesting(expanded)
+                .accessibilityHidden(!expanded)
+            }
+            .frame(
+                height: expanded ? (pinnedContentHeight > 0 ? pinnedContentHeight : nil) : 0,
+                alignment: .top
+            )
+            .clipped()
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .claudeCard()
+        .padding(.horizontal, 20)
+        .padding(.top, 2)
+        .padding(.bottom, 12)
+    }
+
     @ViewBuilder
     private func groupHeader(_ group: SessionGroup) -> some View {
         let expanded = isExpanded(group)
         Button {
             guard group.collapsible, batchID == nil else { return }
             ClaudeHaptics.impact()
-            if expanded {
-                if selectingSessions { selectedSessions.subtract(group.sessions.map(\.id)) }
-                if group.defaultCollapsed {
-                    expandedShelves.remove(group.id)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if expanded {
+                    if selectingSessions { selectedSessions.subtract(group.sessions.map(\.id)) }
+                    if group.id == "pinned" {
+                        pinnedSectionCollapsed = true
+                    } else if group.defaultCollapsed {
+                        expandedShelves.remove(group.id)
+                    } else {
+                        collapsedProjects.insert(group.id)
+                    }
+                } else if group.id == "pinned" {
+                    pinnedSectionCollapsed = false
+                } else if group.defaultCollapsed {
+                    expandedShelves.insert(group.id)
                 } else {
-                    collapsedProjects.insert(group.id)
+                    collapsedProjects.remove(group.id)
                 }
-            } else if group.defaultCollapsed {
-                expandedShelves.insert(group.id)
-            } else {
-                collapsedProjects.remove(group.id)
             }
         } label: {
             HStack(spacing: 6) {
@@ -1173,47 +1253,37 @@ struct ClaudeCodeModeView: View {
                 Spacer()
                 if group.collapsible {
                     (expanded ? ClaudeGlyph.down : ClaudeGlyph.chevron).sized(ClaudeGlyph.Size.inline)
-                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 44, height: 32, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
             }
             .font(BoardFont.sans(12.5, weight: .medium))
             .foregroundStyle(ClaudePalette.placeholderInk)
             .lineLimit(1)
-            .padding(.horizontal, 24)
-            .padding(.top, 14)
-            .padding(.bottom, 6)
+            .padding(.leading, 24)
+            .padding(.trailing, 20)
+            .padding(.top, group.collapsible ? 8 : 14)
+            .padding(.bottom, group.collapsible ? 2 : 6)
+            .frame(minHeight: group.collapsible ? 40 : nil)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var sectionTitle: String {
-        guard let projectFilter, let option = projectOptions.first(where: { $0.id == projectFilter }) else {
-            return "最近会话"
-        }
-        return "\(option.title) · 最近会话"
-    }
-
-    private func pinnedSessionList(_ sessions: [CodeSessionSummary], projectsByID: [String: CodeProject]) -> some View {
-        VStack(spacing: 0) {
-            ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
-                sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.surface)
-                if index + 1 < sessions.count {
-                    ClaudeDivider(leading: 42, trailing: 12)
-                }
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
-        .claudeCard()
-        .padding(.horizontal, 20)
-        .padding(.bottom, 6)
-    }
-
     private func sessionList(_ sessions: [CodeSessionSummary], projectsByID: [String: CodeProject]) -> some View {
-        LazyVStack(spacing: 1) {
-            ForEach(sessions) { session in
+        let eagerCount = 20
+        let eagerSessions = Array(sessions.prefix(eagerCount))
+        let lazySessions = Array(sessions.dropFirst(eagerCount))
+        return VStack(spacing: 1) {
+            ForEach(eagerSessions) { session in
                 sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.canvas)
+            }
+            if !lazySessions.isEmpty {
+                LazyVStack(spacing: 1) {
+                    ForEach(lazySessions) { session in
+                        sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.canvas)
+                    }
+                }
             }
         }
         .padding(.horizontal, 20)
@@ -1345,6 +1415,7 @@ struct ClaudeCodeModeView: View {
     /// 与 T3 的 shouldRecedeThreadListRow 一致：已读或进行中的行退到背景里。
     private func isExpanded(_ group: SessionGroup) -> Bool {
         guard group.collapsible else { return true }
+        if group.id == "pinned" { return !pinnedSectionCollapsed }
         return group.defaultCollapsed ? expandedShelves.contains(group.id) : !collapsedProjects.contains(group.id)
     }
 
@@ -1749,6 +1820,13 @@ private struct CodeSessionRowLabel: View, Equatable {
         let isAttentionRow = ["approval", "input", "request"].contains(listStatus)
         let highlightRow = isRunningRow || isAttentionRow
         let rowTint = isAttentionRow ? ClaudePalette.claudeCoral : BoardTheme.accent
+        let hasTrailingBadge = isRunningRow
+            || isAttentionRow
+            || listStatus == "waiting"
+            || listStatus == "failed"
+            || listStatus == "limited"
+            || unread
+            || isSnoozed
 
         return HStack(spacing: 12) {
             CodeHarnessIcon(engine: engine, driver: engineDriver)
@@ -1765,6 +1843,9 @@ private struct CodeSessionRowLabel: View, Equatable {
                         .font(BoardFont.sans(16, weight: .medium))
                         .foregroundStyle(ClaudePalette.ink)
                         .lineLimit(1)
+                    if !hasTrailingBadge {
+                        Spacer(minLength: 0)
+                    }
                 }
                 HStack(spacing: 4) {
                     if let errorText {
@@ -1804,26 +1885,39 @@ private struct CodeSessionRowLabel: View, Equatable {
                             }
                             .foregroundStyle(runningSubagentCount > 0 ? BoardTheme.accent : ClaudePalette.secondaryInk)
                         }
-                        if addedLines > 0 { Text("+\(addedLines)").foregroundStyle(ClaudePalette.statusGreen) }
-                        if removedLines > 0 { Text("−\(removedLines)").foregroundStyle(ClaudePalette.destructive) }
+                        if addedLines > 0 {
+                            Text("+\(addedLines)")
+                                .font(BoardFont.sans(11.5))
+                                .foregroundStyle(ClaudePalette.statusGreen.opacity(0.72))
+                        }
+                        if removedLines > 0 {
+                            Text("−\(removedLines)")
+                                .font(BoardFont.sans(11.5))
+                                .foregroundStyle(ClaudePalette.destructive.opacity(0.72))
+                        }
+                    }
+                    if !hasTrailingBadge {
+                        Spacer(minLength: 4)
+                        Text(Self.relativeTimeString(from: updatedAt))
+                            .font(BoardFont.sans(11.5))
+                            .foregroundStyle(ClaudePalette.placeholderInk)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.secondaryInk)
             }
-            Spacer(minLength: 4)
-            HStack(spacing: 6) {
-                if isPinned {
-                    ClaudeGlyph.pinFilled.sized(11)
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .accessibilityLabel("已置顶")
+            if hasTrailingBadge {
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    if isSnoozed {
+                        ClaudeGlyph.history.sized(ClaudeGlyph.Size.inline)
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .accessibilityLabel("已设提醒")
+                    }
+                    statusTrailing
                 }
-                if isSnoozed {
-                    ClaudeGlyph.history.sized(ClaudeGlyph.Size.inline)
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .accessibilityLabel("已设提醒")
-                }
-                statusTrailing
             }
         }
         .padding(.horizontal, 9)
