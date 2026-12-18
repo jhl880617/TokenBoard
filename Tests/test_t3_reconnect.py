@@ -308,7 +308,8 @@ class Host(BaseHTTPRequestHandler):
                         chunk(req, {"kind": "snapshot", "snapshotSequence": 1, "projection": {"thread": thread,
                               "turnItems": [{**tool, "id": "racing", "ordinal": 1},
                                             {**tool, "id": "settled", "ordinal": 2},
-                                            {**tool, "id": "new-snapshot", "ordinal": 3}]}})
+                                            {**tool, "id": "new-snapshot", "ordinal": 3},
+                                            {**tool, "id": "omitted-update", "ordinal": 4}]}})
                     elif tag == "orchestration.getTurnItem":
                         item_id = msg["payload"]["itemId"]
                         self.server.hydrate_reads.append(item_id)
@@ -322,6 +323,13 @@ class Host(BaseHTTPRequestHandler):
                         elif item_id == "settled":
                             finish(req, {"item": {**tool, "id": "settled", "ordinal": 2,
                                                   "outputOmitted": False, "output": "complete settled output"}})
+                        elif item_id == "omitted-update":
+                            subscriptions["hydration"] = req
+                            updated = {**tool, "id": item_id, "ordinal": 4, "outputOmitted": True,
+                                       "updatedAt": "2026-12-17T01:00:01.000Z"}
+                            chunk(subscriptions["thread"], {"kind": "event", "sequence": 3,
+                                  "event": {"type": "turn-item.updated", "payload": updated}})
+                            subscriptions["hydrated-id"] = item_id
                         else:
                             assert item_id == "new-snapshot"
                             subscriptions["hydration"] = req
@@ -333,9 +341,14 @@ class Host(BaseHTTPRequestHandler):
                     elif tag == "server.getUsageSummary":
                         assert "hydration" in subscriptions
                         item_id = subscriptions.pop("hydrated-id")
-                        finish(subscriptions.pop("hydration"), {"item": {**tool, "id": item_id,
-                               "ordinal": 1 if item_id == "racing" else 3, "outputOmitted": False,
-                               "output": "old result captured before the event"}})
+                        if item_id == "omitted-update":
+                            finish(subscriptions.pop("hydration"), {"item": {**tool, "id": item_id,
+                                   "ordinal": 4, "outputOmitted": False, "output": "complete after omitted update",
+                                   "updatedAt": "2026-12-17T01:00:01.000Z"}})
+                        else:
+                            finish(subscriptions.pop("hydration"), {"item": {**tool, "id": item_id,
+                                   "ordinal": 1 if item_id == "racing" else 3, "outputOmitted": False,
+                                   "output": "old result captured before the event"}})
                         finish(req, {"result": "ok"})
                     continue
                 if mode == "asyncAnswers" and msg.get("_tag") == "Request":
@@ -678,7 +691,7 @@ class ReconnectChecks(unittest.TestCase):
                 self.assertEqual(servers[0].projection_reads, ["ready", "held"])
                 self.assertEqual(len(servers[0].mutations), 1)
             if mode == "hydrateRace":
-                self.assertEqual(servers[0].hydrate_reads, ["racing", "settled", "new-snapshot"])
+                self.assertEqual(servers[0].hydrate_reads, ["racing", "settled", "omitted-update", "new-snapshot"])
                 self.assertEqual(servers[0].mutations, [])
             if mode == "asyncAnswers":
                 self.assertEqual(servers[0].async_answer_stage, 3)

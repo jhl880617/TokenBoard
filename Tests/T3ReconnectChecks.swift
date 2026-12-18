@@ -221,7 +221,7 @@ struct T3ReconnectChecks {
             var iterator = stream.makeAsyncIterator()
             while let event = try await iterator.next() {
                 if let snapshot = event.timelineSnapshot {
-                    precondition(snapshot.timeline.count == 3 && snapshot.timeline.allSatisfy(\.isContentOmitted))
+                    precondition(snapshot.timeline.count == 4 && snapshot.timeline.allSatisfy(\.isContentOmitted))
                     break
                 }
             }
@@ -242,6 +242,19 @@ struct T3ReconnectChecks {
             let (detail, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
             precondition(detail.timeline.first?.toolCall?.output == "fresh live output")
             precondition(detail.timeline.dropFirst().first?.toolCall?.output == "complete settled output")
+            async let omittedDelayed = backend.fetchTurnItemDetail(threadId: "focused", itemId: "omitted-update")
+            while let event = try await iterator.next() {
+                if let item = event.timelineItem, item.id == "omitted-update" {
+                    precondition(item.toolCall?.isContentOmitted == true)
+                    break
+                }
+            }
+            _ = try await backend.fetchUsageSummary(payload: .object([:]))
+            let hydratedAfterUpdate = try await omittedDelayed
+            precondition(hydratedAfterUpdate?.toolCall?.output == "complete after omitted update")
+            let (afterHydration, _) = try await backend.getSessionDetail(id: "focused", withResources: false)
+            precondition(afterHydration.timeline.first(where: { $0.id == "omitted-update" })?.toolCall?.output
+                         == "complete after omitted update")
             async let beforeSnapshot = backend.fetchTurnItemDetail(threadId: "focused", itemId: "new-snapshot")
             while let event = try await iterator.next() {
                 if let snapshot = event.timelineSnapshot {

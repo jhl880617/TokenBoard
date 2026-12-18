@@ -131,6 +131,18 @@ enum T3HistoryMerge {
         }
         return older + current
     }
+
+    /// Keep a locally cached older prefix when a live snapshot only holds the recent tail.
+    static func preservingCachedPrefix(
+        in current: [CodeTimelineItem], snapshot: [CodeTimelineItem], hasMore: Bool
+    ) -> [CodeTimelineItem] {
+        guard hasMore, !snapshot.isEmpty, current.count > snapshot.count else { return snapshot }
+        let snapshotIDs = Set(snapshot.map(\.id))
+        guard let prefixEnd = current.firstIndex(where: { snapshotIDs.contains($0.id) }), prefixEnd > 0 else {
+            return snapshot
+        }
+        return Array(current[..<prefixEnd]) + snapshot
+    }
 }
 
 /// A T3 async answer is represented by both an answered question card and

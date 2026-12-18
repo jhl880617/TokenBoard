@@ -3043,8 +3043,11 @@ final class CodeStore {
                activeSession?.id == sessionId, let index = timelineOffset(for: itemId) else { return nil }
             // A stream event may already have updated the visible row, or the
             // same session may have been closed and reopened during the request.
-            guard timeline[index] == before else { return timeline[index] }
-            if hydrated != before { replaceTimelineItem(at: index) { $0 = hydrated } }
+            let current = timeline[index]
+            let currentOmitted = current.isContentOmitted || current.toolCall?.isContentOmitted == true
+            let hydratedOmitted = hydrated.isContentOmitted || hydrated.toolCall?.isContentOmitted == true
+            guard current == before || (currentOmitted && !hydratedOmitted) else { return current }
+            if hydrated != current { replaceTimelineItem(at: index) { $0 = hydrated } }
             return hydrated
         } catch {
             if !Task.isCancelled, sessionLoadGeneration == hydration.generation, activeSession?.id == sessionId {
@@ -3534,21 +3537,28 @@ final class CodeStore {
                 pendingApprovals = approvals
                 activeSession?.awaitingApproval = !approvals.isEmpty
             }
-            if let items = snapshot?.timeline ?? payload["timeline"]?.decode(as: [CodeTimelineItem].self), timeline != items {
-                let sid = activeSession?.id ?? syncedSession?.id
-                let fileRoot = activeSession?.cwd ?? syncedSession?.cwd
-                let gen = sessionLoadGeneration
-                let sessionSnapshot = syncedSession ?? activeSession
-                let groups = await Task.detached(priority: .userInitiated) {
-                    Self.buildAndPrewarmGroups(items: items, fileRoot: fileRoot, prewarmTailGroups: 8)
-                }.value
-                // The serial event loop awaits the snapshot before applying later deltas.
-                guard !Task.isCancelled, sessionLoadGeneration == gen, activeSession?.id == sid else { return }
-                setTimeline(items, prebuiltGroups: groups)
-                if let syncedHasMore { hasMoreHistory = syncedHasMore }
-                if let sid {
-                    storeInRAMCache(id: sid, items: items, groups: groups, hasMore: hasMoreHistory)
-                    persistSessionRecord(id: sid, session: sessionSnapshot, timeline: items, hasMore: hasMoreHistory)
+            if let snapshotItems = snapshot?.timeline ?? payload["timeline"]?.decode(as: [CodeTimelineItem].self) {
+                let items = T3HistoryMerge.preservingCachedPrefix(
+                    in: timeline, snapshot: snapshotItems, hasMore: syncedHasMore ?? hasMoreHistory
+                )
+                if timeline != items {
+                    let sid = activeSession?.id ?? syncedSession?.id
+                    let fileRoot = activeSession?.cwd ?? syncedSession?.cwd
+                    let gen = sessionLoadGeneration
+                    let sessionSnapshot = syncedSession ?? activeSession
+                    let groups = await Task.detached(priority: .userInitiated) {
+                        Self.buildAndPrewarmGroups(items: items, fileRoot: fileRoot, prewarmTailGroups: 8)
+                    }.value
+                    // The serial event loop awaits the snapshot before applying later deltas.
+                    guard !Task.isCancelled, sessionLoadGeneration == gen, activeSession?.id == sid else { return }
+                    setTimeline(items, prebuiltGroups: groups)
+                    if let syncedHasMore { hasMoreHistory = syncedHasMore }
+                    if let sid {
+                        storeInRAMCache(id: sid, items: items, groups: groups, hasMore: hasMoreHistory)
+                        persistSessionRecord(id: sid, session: sessionSnapshot, timeline: items, hasMore: hasMoreHistory)
+                    }
+                } else if let syncedHasMore {
+                    hasMoreHistory = syncedHasMore
                 }
             } else if let syncedHasMore {
                 hasMoreHistory = syncedHasMore

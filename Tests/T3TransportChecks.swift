@@ -531,6 +531,14 @@ struct T3TransportChecks {
         precondition(merged.map(\.text) == ["earlier", "new", "streaming"])
         let interleaved = T3HistoryMerge.prepend([row("gap", 11, "restored")], to: live)
         precondition(interleaved.map(\.id) == ["shared", "gap", "live"])
+        let cached = [row("old-1", 1, "older"), row("old-2", 2, "older"), row("shared", 10, "new"), row("live", 12, "streaming")]
+        let synced = [row("shared", 10, "newer"), row("live", 12, "streaming")]
+        let preserved = T3HistoryMerge.preservingCachedPrefix(in: cached, snapshot: synced, hasMore: true)
+        precondition(preserved.map(\.id) == ["old-1", "old-2", "shared", "live"] && preserved[2].text == "newer")
+        precondition(T3HistoryMerge.preservingCachedPrefix(in: cached, snapshot: synced, hasMore: false).map(\.id)
+                     == ["shared", "live"])
+        precondition(T3HistoryMerge.preservingCachedPrefix(in: [row("other", 0, "x")], snapshot: synced, hasMore: true)
+                     .map(\.id) == ["shared", "live"])
 
         let base = String(repeating: "模型输出 🧪 ", count: 4_000)
         let chunk = "新增片段" + String(repeating: "x", count: 120)

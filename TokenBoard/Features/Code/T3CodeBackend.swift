@@ -3533,7 +3533,16 @@ actor T3CodeBackend {
                   state.snapshotRevision == initial.snapshot else { return nil }
             let current = state.items[itemId]
             if current != initial.item {
-                return current.flatMap { timelineEntry($0, threadId: threadId, state: state)?.item }
+                let currentItem = current.flatMap { timelineEntry($0, threadId: threadId, state: state)?.item }
+                let currentOmitted = currentItem.map { $0.isContentOmitted || $0.toolCall?.isContentOmitted == true } ?? false
+                let rawDate = T3Mapping.date(rawItem.t3String("updatedAt"))
+                let currentDate = current.flatMap { T3Mapping.date($0.t3String("updatedAt")) }
+                let rawItemOlder = if let rawDate, let currentDate {
+                    rawDate < currentDate
+                } else {
+                    rawDate == nil && currentDate != nil
+                }
+                if !currentOmitted || rawItemOlder { return currentItem }
             }
             if let current {
                 if let receivedAt = T3Mapping.date(rawItem.t3String("updatedAt")),
