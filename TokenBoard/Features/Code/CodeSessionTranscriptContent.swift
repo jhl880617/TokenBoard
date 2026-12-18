@@ -319,6 +319,8 @@ struct CodeSessionTranscriptContent: View {
         case "user":
             if item.isAutomationMessage {
                 automationUserBubble(item)
+            } else if item.isCrossThreadAgentMessage {
+                agentUserBubble(item)
             } else {
                 VStack(alignment: .trailing, spacing: 4) {
                     if item.sourceClient == "desktop" {
@@ -456,6 +458,139 @@ struct CodeSessionTranscriptContent: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
+    @ViewBuilder
+    private func agentUserBubble(_ item: CodeTimelineItem) -> some View {
+        let expanded = expandedAutomationIDs.contains(item.id)
+        let senderTitle = resolvedSenderThreadTitle(for: item)
+        let previewLine = firstNonEmptyLine(item.text)
+
+        VStack(alignment: .trailing, spacing: 4) {
+            if expanded {
+                userAttachments(item)
+            }
+            HStack {
+                Spacer(minLength: expanded ? 24 : 42)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                            if expanded {
+                                expandedAutomationIDs.remove(item.id)
+                            } else {
+                                expandedAutomationIDs.insert(item.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            Text(senderTitle)
+                                .font(BoardFont.sans(13.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                                .layoutPriority(1)
+                            if !expanded, !previewLine.isEmpty {
+                                Text(previewLine)
+                                    .font(BoardFont.sans(13.5))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            ClaudeGlyph.chevron.sized(11)
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if expanded {
+                        ClaudeDivider(leading: 14, trailing: 14)
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !item.text.isEmpty {
+                                Text(item.text)
+                                    .font(BoardFont.sans(14.5))
+                                    .foregroundStyle(ClaudePalette.ink)
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if let tid = item.senderThreadId, !tid.isEmpty, let onOpenThread {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        ClaudeHaptics.selection()
+                                        onOpenThread(tid)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.up.right.square")
+                                                .font(.system(size: 11.5))
+                                            Text("打开来源会话")
+                                                .font(BoardFont.sans(12.5, weight: .medium))
+                                        }
+                                        .foregroundStyle(BoardTheme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                }
+                .background(ClaudePalette.warmSand, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.5)
+                }
+                .contextMenu {
+                    if !item.text.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = item.text
+                            ClaudeHaptics.impact()
+                        } label: {
+                            Label("复制", image: "ClaudeIconCopy")
+                        }
+                        Button {
+                            ClaudeHaptics.impact()
+                            sharingText = IdentifiableCodeText(text: item.text)
+                        } label: {
+                            Label("发送到", image: "ClaudeIconMessageForward")
+                        }
+                        Button {
+                            ClaudeHaptics.impact()
+                            selectingText = IdentifiableCodeText(text: item.text)
+                        } label: {
+                            Label("选择文本", image: "ClaudeIconMessageSelection")
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func resolvedSenderThreadTitle(for item: CodeTimelineItem) -> String {
+        if let tid = item.senderThreadId, !tid.isEmpty {
+            if let title = store.sessions.first(where: { $0.id == tid })?.title,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return title
+            }
+            if let title = store.archivedSessions.first(where: { $0.id == tid })?.title,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return title
+            }
+        }
+        if let linked = item.senderThreadTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !linked.isEmpty {
+            return linked
+        }
+        return "Agent"
+    }
+
     private func firstNonEmptyLine(_ text: String) -> String {
         text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -566,9 +701,6 @@ private struct CodeResponseGroupRow: View, Equatable {
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if let viewedImages = item.viewedImages, !viewedImages.isEmpty {
-                    CodeViewedImagesStrip(images: viewedImages, title: "查看了图片")
-                }
                 if let attachments = item.attachments, !attachments.isEmpty {
                     CodeAttachmentRichStrip(
                         store: store,

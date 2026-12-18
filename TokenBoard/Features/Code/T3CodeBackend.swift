@@ -3869,6 +3869,238 @@ actor T3CodeBackend {
         }
     }
 
+    // MARK: - VCS / Git Controls (T3 Parity)
+
+    func fetchVcsStatus(cwd: String, localOnly: Bool = false) async throws -> T3VcsStatus {
+        try await ensureConnected()
+        let result = try await call(
+            "vcs.refreshStatus",
+            payload: .object([
+                "cwd": .string(cwd),
+                "localOnly": .bool(localOnly),
+            ]),
+            timeoutSeconds: localOnly ? 10 : 20
+        )
+        let isRepo = result.t3Bool("isRepo") ?? false
+        let tree = result.field("workingTree")
+        let files = tree?.field("files")?.arrayValue ?? []
+        let fileCount = tree?.t3Int("fileCount") ?? files.count
+        let insertions = tree?.t3Int("insertions") ?? 0
+        let deletions = tree?.t3Int("deletions") ?? 0
+        var pr: T3VcsPullRequest?
+        if let prObj = result.field("pr"),
+           let number = prObj.t3Int("number"),
+           let url = prObj.t3String("url") {
+            pr = T3VcsPullRequest(
+                number: number,
+                title: prObj.t3String("title") ?? "PR #\(number)",
+                url: url,
+                baseRef: prObj.t3String("baseRef") ?? "",
+                headRef: prObj.t3String("headRef") ?? "",
+                state: prObj.t3String("state") ?? "open",
+                isDraft: prObj.t3Bool("isDraft") ?? false
+            )
+        }
+        return T3VcsStatus(
+            isRepo: isRepo,
+            refName: result.t3String("refName"),
+            isDefaultRef: result.t3Bool("isDefaultRef") ?? false,
+            hasPrimaryRemote: result.t3Bool("hasPrimaryRemote") ?? false,
+            hasWorkingTreeChanges: result.t3Bool("hasWorkingTreeChanges") ?? (fileCount > 0),
+            changedFileCount: fileCount,
+            insertions: insertions,
+            deletions: deletions,
+            hasUpstream: result.t3Bool("hasUpstream") ?? false,
+            aheadCount: result.t3Int("aheadCount") ?? 0,
+            behindCount: result.t3Int("behindCount") ?? 0,
+            aheadOfDefaultCount: result.t3Int("aheadOfDefaultCount"),
+            pr: pr
+        )
+    }
+
+    func listVcsRefs(cwd: String, query: String? = nil, refresh: Bool = false) async throws -> [T3VcsRef] {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "cwd": .string(cwd),
+            "limit": .int(100),
+            "refresh": .bool(refresh),
+        ]
+        if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            payload["query"] = .string(q)
+        }
+        let result = try await call("vcs.listRefs", payload: .object(payload), timeoutSeconds: 15)
+        let rawRefs = result.field("refs")?.arrayValue ?? []
+        return rawRefs.compactMap { item -> T3VcsRef? in
+            guard let name = item.t3String("name"), !name.isEmpty else { return nil }
+            return T3VcsRef(
+                name: name,
+                isRemote: item.t3Bool("isRemote") ?? false,
+                remoteName: item.t3String("remoteName"),
+                upstreamRef: item.t3String("upstreamRef"),
+                current: item.t3Bool("current") ?? false,
+                isDefault: item.t3Bool("isDefault") ?? false,
+                worktreePath: item.t3String("worktreePath")
+            )
+        }
+    }
+
+    func switchVcsRef(cwd: String, refName: String) async throws {
+        try await ensureConnected()
+        _ = try await call(
+            "vcs.switchRef",
+            payload: .object(["cwd": .string(cwd), "refName": .string(refName)]),
+            timeoutSeconds: 20
+        )
+    }
+
+    func createVcsRef(cwd: String, refName: String, switchRef: Bool = true) async throws {
+        try await ensureConnected()
+        _ = try await call(
+            "vcs.createRef",
+            payload: .object([
+                "cwd": .string(cwd),
+                "refName": .string(refName),
+                "switchRef": .bool(switchRef),
+            ]),
+            timeoutSeconds: 20
+        )
+    }
+
+    func createVcsWorktree(cwd: String, refName: String, newRefName: String? = nil) async throws -> String {
+        try await ensureConnected()
+        var payload: [String: CodeJSONValue] = [
+            "cwd": .string(cwd),
+            "refName": .string(refName),
+            "path": .null,
+        ]
+        if let newRef = newRefName?.trimmingCharacters(in: .whitespacesAndNewlines), !newRef.isEmpty {
+            payload["newRefName"] = .string(newRef)
+        }
+        let result = try await call("vcs.createWorktree", payload: .object(payload), timeoutSeconds: 30)
+        return result.field("worktree")?.t3String("path") ?? ""
+    }
+
+    func pullVcs(cwd: String) async throws {
+        try await ensureConnected()
+        _ = try await call("vcs.pull", payload: .object(["cwd": .string(cwd)]), timeoutSeconds: 30)
+    }
+
+    func runGitStackedAction(
+        cwd: String,
+        action: T3GitStackedAction,
+        commitMessage: String? = nil,
+        expectedBranch: String? = nil,
+        threadId: String? = nil,
+        projectId: String? = nil,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async throws -> T3GitActionOutcome {
+        try await ensureConnected()
+        guard let client else { throw T3CodeError.disconnected }
+        var payload: [String: CodeJSONValue] = [
+            "actionId": .string(UUID().uuidString),
+            "cwd": .string(cwd),
+            "action": .string(action.rawValue),
+        ]
+        if let msg = commitMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+            payload["commitMessage"] = .string(msg)
+        }
+        if let branch = expectedBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+            payload["expectedBranch"] = .string(branch)
+        }
+        if let threadId, !threadId.isEmpty {
+            payload["threadId"] = .string(threadId)
+        }
+        if let projectId, !projectId.isEmpty {
+            payload["projectId"] = .string(projectId)
+        }
+
+        let stream = await client.subscribe("git.runStackedAction", payload: .object(payload))
+        var finalSummary = "\(action.displayName)完成"
+        var finalPrURL: String?
+
+        for try await event in stream {
+            let kind = event.t3String("kind") ?? ""
+            switch kind {
+            case "phase_started":
+                if let label = event.t3String("label"), !label.isEmpty {
+                    onProgress(label)
+                }
+            case "hook_started":
+                if let hook = event.t3String("hookName"), !hook.isEmpty {
+                    onProgress("正在运行 Hook：\(hook)…")
+                }
+            case "action_finished":
+                if let resultObj = event.field("result") {
+                    if let pr = resultObj.field("pr"), let url = pr.t3String("url") {
+                        finalPrURL = url
+                    }
+                    if let toast = resultObj.field("toast"), let title = toast.t3String("title"), !title.isEmpty {
+                        finalSummary = title
+                    }
+                }
+            case "action_failed":
+                let message = event.t3String("message")
+                    ?? event.field("error")?.t3String("message")
+                    ?? "\(action.displayName)失败"
+                throw T3ClientError.serverFailure(message)
+            default:
+                break
+            }
+        }
+        return T3GitActionOutcome(summary: finalSummary, prURL: finalPrURL)
+    }
+
+    func resolveAndLinkPullRequest(cwd: String, threadId: String, reference: String) async throws -> T3VcsPullRequest {
+        try await ensureConnected()
+        let cleanedRef = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedRef.isEmpty else { throw T3CodeError.invalidResponse }
+        let resolved = try await call(
+            "git.resolvePullRequest",
+            payload: .object([
+                "cwd": .string(cwd),
+                "reference": .string(cleanedRef),
+            ]),
+            timeoutSeconds: 20
+        )
+        guard let prObj = resolved.field("pullRequest"),
+              let number = prObj.t3Int("number"),
+              let urlString = prObj.t3String("url"),
+              let parsedURL = URL(string: urlString),
+              let host = parsedURL.host, !host.isEmpty else {
+            throw T3ClientError.serverFailure("无法解析该 Pull Request")
+        }
+        // Extract owner/repo from path like /owner/repo/pull/123
+        let parts = parsedURL.pathComponents.filter { $0 != "/" }
+        let repository: String
+        if parts.count >= 2 {
+            repository = "\(parts[0])/\(parts[1])"
+        } else {
+            throw T3ClientError.serverFailure("无法从 PR 链接识别仓库名")
+        }
+        let repoWebUrl = "\(parsedURL.scheme ?? "https")://\(host)/\(repository)"
+        let command: [String: CodeJSONValue] = [
+            "type": .string("thread.pull-request.link"),
+            "commandId": .string(UUID().uuidString),
+            "threadId": .string(threadId),
+            "host": .string(host),
+            "repository": .string(repository),
+            "number": .int(number),
+            "url": .string(urlString),
+            "source": .string("manual"),
+            "repositoryWebUrl": .string(repoWebUrl),
+        ]
+        _ = try await call("orchestration.dispatchCommand", payload: .object(command), timeoutSeconds: 15)
+        return T3VcsPullRequest(
+            number: number,
+            title: prObj.t3String("title") ?? "PR #\(number)",
+            url: urlString,
+            baseRef: prObj.t3String("baseBranch") ?? prObj.t3String("baseRef") ?? "",
+            headRef: prObj.t3String("headBranch") ?? prObj.t3String("headRef") ?? "",
+            state: prObj.t3String("state") ?? "open",
+            isDraft: prObj.t3Bool("isDraft") ?? false
+        )
+    }
+
     nonisolated func streamEvents(sessionId: String, afterSeq: Int) -> AsyncThrowingStream<CodeSSEEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream<CodeSSEEvent, Error>.makeStream()
         let token = UUID()

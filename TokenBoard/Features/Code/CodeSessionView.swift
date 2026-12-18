@@ -19,13 +19,10 @@ struct CodeSessionView: View {
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsDiff = false
+    @State private var showsGitControls = false
+    @State private var showsCustomSnooze = false
     @State private var showsNewSession = false
     @State private var createdSessionID: String?
-    @State private var showsRenameAlert = false
-    @State private var renameDraft = ""
-    @State private var showsRollbackConfirm = false
-    @State private var showsTagAlert = false
-    @State private var tagDraft = ""
     @State private var activityID: String?
     @State private var showsModelPicker = false
     @State private var modelPickerRequiresImages = false
@@ -660,6 +657,7 @@ struct CodeSessionView: View {
                         if let tool = item.toolCall {
                             CodeToolCardView(
                                 tool: tool,
+                                viewedImages: item.viewedImages,
                                 sessionID: sessionID,
                                 itemID: item.id,
                                 onHydrateOmitted: {
@@ -674,6 +672,8 @@ struct CodeSessionView: View {
                                     }
                                 }
                             )
+                        } else if let viewedImages = item.viewedImages, !viewedImages.isEmpty {
+                            CodeViewedImagesStrip(images: viewedImages, title: "查看了图片")
                         }
                     }
                 } else {
@@ -694,10 +694,29 @@ struct CodeSessionView: View {
                 thinking: optionalThinkingLevel,
                 requiresImages: modelPickerRequiresImages,
                 projectID: session?.projectId,
-                engine: session?.engine
+                engine: session?.engine,
+                runtimeMode: session?.runtimeMode,
+                availableRuntimeModes: session?.readOnly == true ? [] : store.availableRuntimeModes,
+                onSelectRuntimeMode: { mode in
+                    Task { await store.updateRuntimeMode(mode) }
+                }
             ) { modelID, level in
                 updateSessionConfig(model: modelID, thinking: level ?? "")
             }
+        }
+        .sheet(isPresented: $showsCustomSnooze) {
+            CodeSnoozeCustomSheet { targetDate in
+                Task { try? await store.organizeSession(id: sessionID, action: "snooze", snoozedUntil: targetDate) }
+            }
+        }
+        .sheet(isPresented: $showsGitControls) {
+            CodeGitControlsSheet(store: store) {
+                showsDiff = true
+            }
+        }
+        .task(id: session?.cwd) {
+            guard let cwd = session?.cwd, !cwd.isEmpty else { return }
+            await store.refreshActiveVcsStatus(localOnly: true)
         }
         .sheet(isPresented: $showsNewSession, onDismiss: {
             guard let id = createdSessionID else { return }
@@ -747,32 +766,6 @@ struct CodeSessionView: View {
     /// 提示与预览层。
     private var chatWithPreviews: some View {
         chatWithSheets
-        .alert("重命名编程会话", isPresented: $showsRenameAlert) {
-            TextField("会话名称", text: $renameDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let clean = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { return }
-                updateSessionConfig(title: clean)
-            }
-        }
-        .alert("撤销上一轮改动？", isPresented: $showsRollbackConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("撤销改动", role: .destructive) {
-                Task { await store.rollbackActiveSessionLatestTurn(restoreFiles: true) }
-            }
-        } message: {
-            Text("将回退到上一轮之前的检查点，并恢复工作区文件改动。")
-        }
-        .alert("添加会话标签", isPresented: $showsTagAlert) {
-            TextField("标签名称", text: $tagDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let clean = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { return }
-                Task { try? await store.setSessionTag(id: sessionID, tag: clean, tagged: true) }
-            }
-        }
         .sheet(item: $sharingText) { target in
             ClaudeMessageShare(text: target.text)
         }
@@ -949,216 +942,200 @@ struct CodeSessionView: View {
 
     }
 
-    private var diffMenuTitle: String {
+    private var gitBranchMenuHeader: String {
+        let branch = store.activeVcsStatus?.branchLabel ?? session?.gitBranch ?? "Git"
+        if let vcs = store.activeVcsStatus {
+            return "\(branch) · \(vcs.compactMenuSubtitle)"
+        }
         if let s = session {
             let stats = store.workingTreeStats[s.cwd]
             let added = stats?.added ?? s.gitAdded
             let removed = stats?.removed ?? s.gitRemoved
             if (added + removed) > 0 {
-                return "工作区 Diff 变更 (+\(added) −\(removed))"
+                return "\(branch) · +\(added) −\(removed)"
             }
         }
-        return "工作区 Diff 变更"
+        return branch
     }
 
     @ViewBuilder
     private var sessionMenu: some View {
-        Button {
-            ClaudeHaptics.impact()
-            isComposerFocused = false
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                showsSearchBar = true
-            }
-            Task {
-                await Task.yield()
-                isSearchFocused = true
-            }
-        } label: {
-            Label("查找消息", image: "ClaudeIconSearch")
-        }
-
-        Button {
-            renameDraft = session?.title ?? ""
-            showsRenameAlert = true
-        } label: {
-            Label("重命名会话", image: "ClaudeIconRename")
-        }
-
+        // MARK: T3 稍后处理 & 搞定
         if session?.readOnly != true {
-            Button {
-                ClaudeHaptics.impact()
-                Task { await store.regenerateCurrentSessionTitle() }
-            } label: {
-                Label("重新生成标题", image: "ClaudeIconRegenerate")
-            }
-            .disabled(!canSubmit || session?.running == true)
+            Section {
+                Menu {
+                    let now = Date()
+                    let oneHour = CodeSnoozePreset.oneHour(from: now)
+                    let threeHours = CodeSnoozePreset.threeHours(from: now)
+                    let tomorrow = CodeSnoozePreset.tomorrowMorning(from: now)
+                    let nextWeek = CodeSnoozePreset.nextMondayMorning(from: now)
 
-            Button {
-                ClaudeHaptics.impact()
-                Task { await store.toggleCurrentSessionSettled() }
-            } label: {
-                Label(
-                    session?.settled == true ? "取消已处理" : "标记已处理",
-                    image: "ClaudeIconCheck"
-                )
-            }
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { try? await store.organizeSession(id: sessionID, action: "snooze", snoozedUntil: oneHour) }
+                    } label: {
+                        Text("1 小时后")
+                        Text(CodeSnoozePreset.timeLabel(oneHour))
+                    }
 
-            Button {
-                ClaudeHaptics.impact()
-                Task { try? await store.organizeSession(id: sessionID, action: "mark_unread") }
-            } label: {
-                Label("标为未读", image: "ClaudeIconNotifications")
-            }
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { try? await store.organizeSession(id: sessionID, action: "snooze", snoozedUntil: threeHours) }
+                    } label: {
+                        Text("3 小时后")
+                        Text(CodeSnoozePreset.timeLabel(threeHours))
+                    }
 
-            Button {
-                ClaudeHaptics.impact()
-                tagDraft = ""
-                showsTagAlert = true
-            } label: {
-                Label("添加标签", systemImage: "tag")
-            }
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { try? await store.organizeSession(id: sessionID, action: "snooze", snoozedUntil: tomorrow) }
+                    } label: {
+                        Text("明天")
+                        Text(CodeSnoozePreset.timeLabel(tomorrow))
+                    }
 
-            if store.canRollbackActiveSession, session?.running != true {
-                Button(role: .destructive) {
-                    ClaudeHaptics.impact()
-                    showsRollbackConfirm = true
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task { try? await store.organizeSession(id: sessionID, action: "snooze", snoozedUntil: nextWeek) }
+                    } label: {
+                        Text("下周")
+                        Text(CodeSnoozePreset.weekdayTimeLabel(nextWeek))
+                    }
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        Task {
+                            try? await store.organizeSession(
+                                id: sessionID,
+                                action: "snooze",
+                                snoozedUntilISO: CodeSnoozePreset.indefiniteISO
+                            )
+                        }
+                    } label: {
+                        Text("无限期")
+                    }
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        showsCustomSnooze = true
+                    } label: {
+                        Text("自定义...")
+                    }
+
+                    if session?.snoozedUntil != nil {
+                        Divider()
+                        Button {
+                            ClaudeHaptics.impact()
+                            Task { try? await store.organizeSession(id: sessionID, action: "unsnooze") }
+                        } label: {
+                            Label("取消推迟", image: "ClaudeIconNotifications")
+                        }
+                    }
                 } label: {
-                    Label("撤销上一轮改动", systemImage: "arrow.uturn.backward")
+                    Label("推迟至", image: "ClaudeIconHistory")
+                }
+
+                Button {
+                    ClaudeHaptics.impact()
+                    Task { await store.toggleCurrentSessionSettled() }
+                } label: {
+                    Label(
+                        session?.settled == true ? "取消搞定" : "搞定",
+                        image: "ClaudeIconCheck"
+                    )
                 }
             }
         }
 
-        Button {
-            showsModelPicker = true
-        } label: {
-            Label("模型与思考", image: "ClaudeIconSliders")
-        }
-        .disabled(!canSubmit || session?.running == true)
-
-        if session?.readOnly != true, !store.availableRuntimeModes.isEmpty {
+        // MARK: T3 Git 控件 & 工作区文件（不含终端）
+        Section {
             Menu {
-                ForEach(store.availableRuntimeModes, id: \.self) { mode in
+                Section("Git 控件") {
+                    Button {} label: {
+                        Label(gitBranchMenuHeader, image: "ClaudeIconBranch")
+                    }
+                    .disabled(true)
+
                     Button {
-                        Task { await store.updateRuntimeMode(mode) }
+                        ClaudeHaptics.impact()
+                        Task { _ = try? await store.runGitAction(.commitPush) }
                     } label: {
-                        if session?.runtimeMode == mode {
-                            Label(Self.runtimeModeLabel(mode), image: "ClaudeIconCheck")
-                        } else {
-                            Text(Self.runtimeModeLabel(mode))
+                        Label("提交并推送", image: "ClaudeIconSend")
+                    }
+                    .disabled(store.isRunningGitAction || store.activeVcsStatus?.isRepo == false)
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        showsDiff = true
+                    } label: {
+                        Label {
+                            Text("查看更改")
+                            Text("轮次差异和工作树更改")
+                        } icon: {
+                            Image("ClaudeIconChat")
+                        }
+                    }
+
+                    Button {
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        showsGitControls = true
+                    } label: {
+                        Label {
+                            Text("更多")
+                            Text("提交、文件、分支")
+                        } icon: {
+                            Image("ClaudeIconMore")
                         }
                     }
                 }
             } label: {
-                Label(runtimeModeMenuTitle, image: "CodeMenuShield")
+                Label("Git 控件", image: "ClaudeIconBranch")
+            }
+
+            if let cwd = session?.cwd, !cwd.isEmpty {
+                Button {
+                    ClaudeHaptics.impact()
+                    isComposerFocused = false
+                    previewPath = IdentifiableMacFilePath(path: cwd)
+                } label: {
+                    Label("浏览工作区文件", image: "ClaudeIconFolder")
+                }
             }
         }
 
-        if session?.readOnly != true, !store.availableInteractionModes.isEmpty {
-            Menu {
-                ForEach(store.availableInteractionModes, id: \.self) { mode in
+        if !subagents.isEmpty || session?.running == true {
+            Section {
+                if !subagents.isEmpty {
                     Button {
-                        Task { await store.updateInteractionMode(mode) }
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        showsSubagents = true
                     } label: {
-                        if session?.interactionMode == mode {
-                            Label(Self.interactionModeLabel(mode), image: "ClaudeIconCheck")
-                        } else {
-                            Text(Self.interactionModeLabel(mode))
-                        }
+                        Label("子代理（\(subagents.count)）", image: "ClaudeIconBranch")
                     }
                 }
-            } label: {
-                Label(interactionModeMenuTitle, image: "ClaudeIconNote")
-            }
-        }
 
-        if !subagents.isEmpty {
-            Button {
-                ClaudeHaptics.impact()
-                isComposerFocused = false
-                showsSubagents = true
-            } label: {
-                Label("子代理（\(subagents.count)）", image: "ClaudeIconBranch")
-            }
-        }
-
-        Button {
-            showsDiff = true
-        } label: {
-            Label(diffMenuTitle, image: "ClaudeIconCodeBlock")
-        }
-
-        if session?.readOnly != true {
-            Button {
-                ClaudeHaptics.impact()
-                Task { await store.setAutoResumeLimitedThreads(!store.autoResumeLimitedThreads) }
-            } label: {
-                Label(
-                    store.autoResumeLimitedThreads ? "限额重置后自动继续：已开" : "限额重置后自动继续",
-                    image: store.autoResumeLimitedThreads ? "ClaudeIconSelectedCircle" : "ClaudeIconHistory"
-                )
-            }
-        }
-
-        Button {
-            Task { await store.forkCurrentSession() }
-        } label: {
-            Label("从此处分叉成新会话", image: "CodeMenuFork")
-        }
-        .disabled(!canSubmit || session?.running == true)
-
-        if store.forkParentId != nil {
-            Button {
-                Task { await store.mergeBackCurrentSession() }
-            } label: {
-                Label("合并回原会话", image: "CodeMenuMerge")
-            }
-            .disabled(session?.running == true)
-        }
-
-        if session?.running == true {
-            Button(role: .destructive) {
-                Task { await store.abortActiveTurn() }
-            } label: {
-                Label("中断当前生成", image: "CodeMenuStop")
-            }
-            Button(role: .destructive) {
-                Task { await store.forceStopActiveTurn() }
-            } label: {
-                Label("强制停止进程", image: "CodeMenuStop")
+                if session?.running == true {
+                    Button(role: .destructive) {
+                        Task { await store.abortActiveTurn() }
+                    } label: {
+                        Label("中断当前生成", image: "CodeMenuStop")
+                    }
+                    Button(role: .destructive) {
+                        Task { await store.forceStopActiveTurn() }
+                    } label: {
+                        Label("强制停止进程", image: "CodeMenuStop")
+                    }
+                }
             }
         }
     }
 
     private var currentModel: CodeModelOption? {
         store.model(session?.model, engine: session?.engine)
-    }
-
-    private var runtimeModeMenuTitle: String {
-        guard let mode = session?.runtimeMode else { return "运行模式" }
-        return "运行模式 · \(Self.runtimeModeLabel(mode))"
-    }
-
-    private var interactionModeMenuTitle: String {
-        guard let mode = session?.interactionMode else { return "交互模式" }
-        return "交互模式 · \(Self.interactionModeLabel(mode))"
-    }
-
-    private static func runtimeModeLabel(_ mode: String) -> String {
-        switch mode {
-        case "approval-required": return "每步都问我"
-        case "auto-accept-edits": return "改文件不用问"
-        case "auto": return "自动处理"
-        case "full-access": return "完全放行"
-        default: return mode
-        }
-    }
-
-    private static func interactionModeLabel(_ mode: String) -> String {
-        switch mode {
-        case "default": return "正常"
-        case "plan": return "先出计划"
-        default: return mode
-        }
     }
 
     private var optionalThinkingLevel: CodeThinkingLevel? {

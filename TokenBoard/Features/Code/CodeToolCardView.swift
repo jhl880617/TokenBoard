@@ -5,6 +5,7 @@ struct CodeToolCardView: View {
     private enum CopySection { case command, arguments, output }
 
     let tool: CodeToolCall
+    var viewedImages: [CodeToolOutputImage]? = nil
     var sessionID: String? = nil
     var itemID: String? = nil
     var onHydrateOmitted: (() async -> Void)? = nil
@@ -108,6 +109,10 @@ struct CodeToolCardView: View {
 
                     if let diff = tool.diff, !diff.text.isEmpty {
                         CodeInlineDiffBlock(diff: diff, showsFullPath: false)
+                    }
+
+                    if let viewedImages, !viewedImages.isEmpty {
+                        CodeViewedImagesStrip(images: viewedImages, title: "查看了图片")
                     }
 
                     if let images = tool.outputImages, !images.isEmpty {

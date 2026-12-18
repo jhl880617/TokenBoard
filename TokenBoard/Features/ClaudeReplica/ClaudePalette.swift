@@ -124,6 +124,11 @@ enum ClaudeHaptics {
         guard enabled else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
+
+    static func error() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+    }
 }
 
 enum ClaudeGlyph: String {
@@ -156,6 +161,7 @@ enum ClaudeGlyph: String {
     case filter = "Filter"
 
     case down = "Down"
+    case download = "Download"
     case send = "Send"
     case steer = "Steer"
     case queue = "Queue"

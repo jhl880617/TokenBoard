@@ -1,4 +1,5 @@
 import AVKit
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -56,8 +57,12 @@ private struct CodeAttachmentMediaPlayerCard: View {
     let isAudioOnly: Bool
 
     @State private var player: AVPlayer?
+    @State private var mediaFileURL: URL?
     @State private var isLoading = true
     @State private var errorText: String?
+    @State private var isSavingVideo = false
+    @State private var saveToast: (message: String, isError: Bool)?
+    @State private var showsShareSheet = false
 
     private var displayName: String {
         let base = (attachment.name as NSString).lastPathComponent
@@ -68,7 +73,27 @@ private struct CodeAttachmentMediaPlayerCard: View {
         Group {
             if let player {
                 if isAudioOnly {
-                    ClaudeInlineAudioBar(player: player, title: displayName)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ClaudeInlineAudioBar(player: player, title: displayName)
+                        if mediaFileURL != nil {
+                            HStack(spacing: 12) {
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    showsShareSheet = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        ClaudeGlyph.share.sized(ClaudeGlyph.Size.inline)
+                                        Text("保存 / 分享")
+                                            .font(BoardFont.sans(12, weight: .medium))
+                                    }
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 4)
+                        }
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         VideoPlayer(player: player)
@@ -91,6 +116,44 @@ private struct CodeAttachmentMediaPlayerCard: View {
                                     .font(BoardFont.sans(11.5))
                                     .foregroundStyle(ClaudePalette.placeholderInk)
                             }
+                            Spacer(minLength: 8)
+                            if let url = mediaFileURL {
+                                Button {
+                                    guard !isSavingVideo else { return }
+                                    ClaudeHaptics.impact()
+                                    saveVideo(url)
+                                } label: {
+                                    Group {
+                                        if isSavingVideo {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            ClaudeGlyph.download.sized(ClaudeGlyph.Size.inline)
+                                        }
+                                    }
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("保存视频到照片")
+
+                                Button {
+                                    ClaudeHaptics.impact()
+                                    showsShareSheet = true
+                                } label: {
+                                    ClaudeGlyph.share.sized(ClaudeGlyph.Size.inline)
+                                        .foregroundStyle(ClaudePalette.secondaryInk)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("分享或保存视频文件")
+                            }
+                        }
+                        if let toast = saveToast {
+                            Text(toast.message)
+                                .font(BoardFont.sans(11.5, weight: .medium))
+                                .foregroundStyle(toast.isError ? ClaudePalette.destructive : BoardTheme.accent)
                         }
                     }
                 }
@@ -124,6 +187,35 @@ private struct CodeAttachmentMediaPlayerCard: View {
         }
         .task(id: attachment.id ?? attachment.name) { await load() }
         .onDisappear { player?.pause() }
+        .sheet(isPresented: $showsShareSheet) {
+            if let mediaFileURL {
+                FileShareActivitySheet(url: mediaFileURL)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private func saveVideo(_ url: URL) {
+        isSavingVideo = true
+        Task {
+            do {
+                try await PhotoLibrarySaver.saveVideo(at: url)
+                ClaudeHaptics.success()
+                withAnimation(.snappy(duration: 0.2)) {
+                    saveToast = ("已保存到照片", false)
+                }
+            } catch {
+                ClaudeHaptics.error()
+                withAnimation(.snappy(duration: 0.2)) {
+                    saveToast = (error.localizedDescription, true)
+                }
+            }
+            isSavingVideo = false
+            try? await Task.sleep(for: .seconds(2.2))
+            withAnimation(.easeOut(duration: 0.2)) {
+                saveToast = nil
+            }
+        }
     }
 
     private func load() async {
@@ -159,6 +251,7 @@ private struct CodeAttachmentMediaPlayerCard: View {
                 errorText = "缓存媒体失败"
                 return
             }
+            mediaFileURL = url
             player = AVPlayer(url: url)
         } catch {
             errorText = error.localizedDescription
@@ -307,11 +400,129 @@ private struct CodeFileAttachmentChip: View {
 
 // MARK: - 工具查看/产出的图片缩略图条（P0-3）
 
+/// 共享缩略图缓存 + 并发去重 + ImageIO 后台降采样，避免每次展开重复拉取原图或在主线程解码大图。
+private actor CodeViewedImageCache {
+    static let shared = CodeViewedImageCache()
+
+    private let thumbCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 120
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+    private let fullCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 24
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    nonisolated static func cacheKey(for item: CodeToolOutputImage) -> String {
+        if let attId = item.attachmentId, !attId.isEmpty { return "att:\(attId)" }
+        if let path = item.path, !path.isEmpty { return "path:\(path)" }
+        return "id:\(item.id)"
+    }
+
+    func cachedThumb(for key: String) -> UIImage? {
+        thumbCache.object(forKey: key as NSString)
+    }
+
+    func cachedFull(for key: String) -> UIImage? {
+        fullCache.object(forKey: key as NSString)
+    }
+
+    func loadThumbnail(for item: CodeToolOutputImage) async -> UIImage? {
+        let key = Self.cacheKey(for: item)
+        if let hit = thumbCache.object(forKey: key as NSString) { return hit }
+        if let existing = inFlight[key] { return await existing.value }
+
+        let task = Task<UIImage?, Never> {
+            let rawData = await Self.fetchRawData(for: item)
+            guard let rawData, !rawData.isEmpty else { return nil }
+            let thumb = await Task.detached(priority: .userInitiated) {
+                Self.downsample(data: rawData, maxPixelSize: 240)
+            }.value
+            if let thumb {
+                let cost = Int(thumb.size.width * thumb.size.height * thumb.scale * thumb.scale * 4)
+                self.storeThumb(thumb, cost: cost, for: key)
+            }
+            return thumb
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    func loadFullImage(for item: CodeToolOutputImage) async -> UIImage? {
+        let key = Self.cacheKey(for: item)
+        if let hit = fullCache.object(forKey: key as NSString) { return hit }
+        guard let rawData = await Self.fetchRawData(for: item), !rawData.isEmpty else {
+            return thumbCache.object(forKey: key as NSString)
+        }
+        let img = await Task.detached(priority: .userInitiated) {
+            Self.downsample(data: rawData, maxPixelSize: 1600) ?? UIImage(data: rawData)
+        }.value
+        if let img {
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            fullCache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+        }
+        return img ?? thumbCache.object(forKey: key as NSString)
+    }
+
+    private func storeThumb(_ img: UIImage, cost: Int, for key: String) {
+        thumbCache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    private nonisolated static func fetchRawData(for item: CodeToolOutputImage) async -> Data? {
+        if let b64 = item.dataBase64,
+           let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+           !data.isEmpty {
+            return data
+        }
+        if let attId = item.attachmentId, !attId.isEmpty {
+            if let data = try? await T3CodeBackend.shared.attachmentData(
+                attachmentId: attId,
+                fileName: item.label ?? "image.png",
+                mimeType: item.mimeType ?? "image/png"
+            ), !data.isEmpty {
+                return data
+            }
+        }
+        if let path = item.path, !path.isEmpty {
+            if let payload = try? await MacFileClient.shared.read(path: path),
+               let data = payload.rawData, !data.isEmpty {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
 struct CodeViewedImagesStrip: View {
     let images: [CodeToolOutputImage]
     let title: String?
 
     @State private var loaded: [String: UIImage] = [:]
+    @State private var failed: Set<String> = []
     @State private var fullscreen: IdentifiablePreviewImage?
 
     var body: some View {
@@ -336,6 +547,18 @@ struct CodeViewedImagesStrip: View {
                                     image: img,
                                     title: item.label ?? "图片"
                                 )
+                                Task {
+                                    if let full = await CodeViewedImageCache.shared.loadFullImage(for: item),
+                                       fullscreen?.title == (item.label ?? "图片") {
+                                        fullscreen = IdentifiablePreviewImage(
+                                            image: full,
+                                            title: item.label ?? "图片"
+                                        )
+                                    }
+                                }
+                            } else if failed.contains(item.id) {
+                                failed.remove(item.id)
+                                Task { await loadImage(item) }
                             }
                         } label: {
                             ZStack {
@@ -345,6 +568,15 @@ struct CodeViewedImagesStrip: View {
                                     Image(uiImage: img)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
+                                } else if failed.contains(item.id) {
+                                    VStack(spacing: 3) {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(ClaudePalette.tertiaryInk)
+                                        Text("重试")
+                                            .font(BoardFont.sans(10))
+                                            .foregroundStyle(ClaudePalette.tertiaryInk)
+                                    }
                                 } else {
                                     ProgressView().controlSize(.mini)
                                 }
@@ -371,27 +603,11 @@ struct CodeViewedImagesStrip: View {
 
     private func loadImage(_ item: CodeToolOutputImage) async {
         guard loaded[item.id] == nil else { return }
-        if let b64 = item.dataBase64,
-           let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
-           let img = UIImage(data: data) {
-            loaded[item.id] = img
-            return
-        }
-        if let attId = item.attachmentId, !attId.isEmpty,
-           let data = try? await T3CodeBackend.shared.attachmentData(
-               attachmentId: attId,
-               fileName: item.label ?? "image.png",
-               mimeType: item.mimeType ?? "image/png"
-           ),
-           let img = UIImage(data: data) {
-            loaded[item.id] = img
-            return
-        }
-        if let path = item.path, !path.isEmpty,
-           let payload = try? await MacFileClient.shared.read(path: path),
-           let data = payload.rawData,
-           let img = UIImage(data: data) {
-            loaded[item.id] = img
+        if let thumb = await CodeViewedImageCache.shared.loadThumbnail(for: item) {
+            loaded[item.id] = thumb
+            failed.remove(item.id)
+        } else {
+            failed.insert(item.id)
         }
     }
 }

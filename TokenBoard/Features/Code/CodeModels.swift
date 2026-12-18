@@ -847,6 +847,9 @@ struct CodeTimelineItem: Codable, Identifiable, Hashable, Sendable {
     var scheduledTaskId: String? = nil
     var automationTitle: String? = nil
     var isAutomation: Bool? = nil
+    var isAgentMessage: Bool? = nil
+    var senderThreadId: String? = nil
+    var senderThreadTitle: String? = nil
     var ordinal: Int? = nil
     /// Stable v2 message identity: a raw message and its turn item represent the same input.
     var originMessageID: String? = nil
@@ -871,6 +874,7 @@ extension CodeTimelineItem {
     var isCommentaryItem: Bool { phase == "commentary" }
     var isFinalAnswerItem: Bool { phase == "final_answer" }
     var isAutomationMessage: Bool { isAutomation == true || scheduledTaskId != nil }
+    var isCrossThreadAgentMessage: Bool { !isAutomationMessage && (isAgentMessage == true || senderThreadId != nil) }
     var hasAttachments: Bool { !(attachments?.isEmpty ?? true) }
     var hasAlwaysVisibleCard: Bool {
         htmlRender != nil
@@ -883,7 +887,6 @@ extension CodeTimelineItem {
             || threadEvent != nil
             || itemKind == "sent_message"
             || itemKind == "preview_recording"
-            || !(viewedImages?.isEmpty ?? true)
     }
 
     private static let bodyWhitespace = CharacterSet.whitespacesAndNewlines

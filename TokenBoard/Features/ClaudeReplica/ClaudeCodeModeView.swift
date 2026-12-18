@@ -36,8 +36,7 @@ struct ClaudeCodeModeView: View {
     @State private var showsArchived = false
     @State private var showsScheduledTasks = false
     @State private var showsWorkflows = false
-    @State private var sessionToTag: CodeSessionSummary?
-    @State private var tagDraft = ""
+    @State private var sessionToCustomSnooze: CodeSessionSummary?
     @State private var projectFilter: String?
     @State private var showsEmptyProjects = false
     @State private var showsProjects = false
@@ -490,15 +489,9 @@ struct ClaudeCodeModeView: View {
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
-        .alert("添加标签", isPresented: Binding(
-            get: { sessionToTag != nil }, set: { if !$0 { sessionToTag = nil } }
-        ), presenting: sessionToTag) { session in
-            TextField("标签名称", text: $tagDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let clean = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { return }
-                performSessionAction { try await codeStore.setSessionTag(id: session.id, tag: clean, tagged: true) }
+        .sheet(item: $sessionToCustomSnooze) { target in
+            CodeSnoozeCustomSheet { targetDate in
+                snooze(target, until: targetDate)
             }
         }
         .sheet(isPresented: $showsProjects) {
@@ -1514,35 +1507,69 @@ struct ClaudeCodeModeView: View {
             Label(pinned ? "取消置顶" : "置顶", image: pinned ? "ClaudeIconPinSlash" : "ClaudeIconPin")
         }
         Menu {
-            Button("1 小时后") {
-                snooze(session, until: Date().addingTimeInterval(3600))
+            let now = Date()
+            let oneHour = CodeSnoozePreset.oneHour(from: now)
+            let threeHours = CodeSnoozePreset.threeHours(from: now)
+            let tomorrow = CodeSnoozePreset.tomorrowMorning(from: now)
+            let nextWeek = CodeSnoozePreset.nextMondayMorning(from: now)
+
+            Button {
+                snooze(session, until: oneHour)
+            } label: {
+                Text("1 小时后")
+                Text(CodeSnoozePreset.timeLabel(oneHour))
             }
-            Button("今晚 20:00") {
-                snooze(session, until: snoozeDate(dayOffset: 0, hour: 20))
+            Button {
+                snooze(session, until: threeHours)
+            } label: {
+                Text("3 小时后")
+                Text(CodeSnoozePreset.timeLabel(threeHours))
             }
-            Button("明天上午 9:00") {
-                snooze(session, until: snoozeDate(dayOffset: 1, hour: 9))
+            Button {
+                snooze(session, until: tomorrow)
+            } label: {
+                Text("明天")
+                Text(CodeSnoozePreset.timeLabel(tomorrow))
+            }
+            Button {
+                snooze(session, until: nextWeek)
+            } label: {
+                Text("下周")
+                Text(CodeSnoozePreset.weekdayTimeLabel(nextWeek))
+            }
+            Button {
+                performSessionAction {
+                    try await codeStore.organizeSession(
+                        id: session.id,
+                        action: "snooze",
+                        snoozedUntilISO: CodeSnoozePreset.indefiniteISO
+                    )
+                }
+            } label: {
+                Text("无限期")
+            }
+            Button {
+                sessionToCustomSnooze = session
+            } label: {
+                Text("自定义...")
             }
             if snoozed {
-                Button("取消提醒", role: .destructive) {
+                Divider()
+                Button {
                     performSessionAction {
                         try await codeStore.organizeSession(id: session.id, action: "unsnooze")
                     }
+                } label: {
+                    Label("取消推迟", image: "ClaudeIconNotifications")
                 }
             }
         } label: {
-            Label("稍后提醒", image: "ClaudeIconHistory")
+            Label("推迟至", image: "ClaudeIconHistory")
         }
         Button {
             performSessionAction { try await codeStore.organizeSession(id: session.id, action: "mark_unread") }
         } label: {
             Label("标为未读", image: "ClaudeIconNotifications")
-        }
-        Button {
-            tagDraft = ""
-            sessionToTag = session
-        } label: {
-            Label("添加标签", systemImage: "tag")
         }
         Button {
             performSessionAction {
@@ -1583,12 +1610,6 @@ struct ClaudeCodeModeView: View {
         performSessionAction {
             try await codeStore.organizeSession(id: session.id, action: "snooze", snoozedUntil: date)
         }
-    }
-
-    private func snoozeDate(dayOffset: Int, hour: Int) -> Date {
-        let calendar = Calendar.current
-        let base = calendar.date(byAdding: .day, value: dayOffset, to: Date()) ?? Date()
-        return calendar.date(bySettingHour: hour, minute: 0, second: 0, of: base) ?? base
     }
 
     private func performSessionAction(_ work: @escaping () async throws -> Void) {

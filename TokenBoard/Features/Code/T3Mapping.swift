@@ -327,6 +327,24 @@ enum T3Mapping {
         )
     }
 
+    /// 对齐 T3 `resolveUserMessagePresentation`：识别由其他会话 Agent 发送的跨对话提示词，默认折叠成单行胶囊。
+    private static func parseCrossThreadAgentMeta(
+        _ value: CodeJSONValue,
+        isAutomation: Bool
+    ) -> (isAgent: Bool, senderThreadId: String?, senderThreadTitle: String?) {
+        guard !isAutomation else { return (false, nil, nil) }
+        let createdBy = value.t3String("createdBy")
+        let creationSource = value.t3String("creationSource")
+        let linked = value.field("linkedSender")
+        let rawSenderThreadId = value.t3String("senderThreadId") ?? linked?.t3String("threadId")
+        let senderThreadId = rawSenderThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptySenderId = (senderThreadId?.isEmpty == false) ? senderThreadId : nil
+        let rawTitle = linked?.t3String("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let senderTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        let isAgent = (createdBy == "agent" && creationSource != "server") || nonEmptySenderId != nil
+        return (isAgent, nonEmptySenderId, senderTitle)
+    }
+
     static func messageEntry(_ message: CodeJSONValue, engine: String) -> TimelineEntry? {
         guard let id = message.t3String("id"), let role = message.t3String("role") else { return nil }
         guard role == "user" || role == "assistant" else { return nil }
@@ -345,6 +363,9 @@ enum T3Mapping {
         } else {
             engine
         }
+        let agentMeta = role == "user"
+            ? parseCrossThreadAgentMeta(message, isAutomation: parsed.isAutomation)
+            : (isAgent: false, senderThreadId: nil, senderThreadTitle: nil)
         let contextRecords = CodeContextRecord.extract(from: message.field("context"))
         return TimelineEntry(
             item: CodeTimelineItem(
@@ -363,6 +384,9 @@ enum T3Mapping {
                 scheduledTaskId: parsed.scheduledTaskId,
                 automationTitle: parsed.title,
                 isAutomation: parsed.isAutomation ? true : nil,
+                isAgentMessage: agentMeta.isAgent ? true : nil,
+                senderThreadId: agentMeta.senderThreadId,
+                senderThreadTitle: agentMeta.senderThreadTitle,
                 ordinal: message.t3Int("ordinal"),
                 originMessageID: role == "user" ? id : nil,
                 contextRecords: contextRecords.isEmpty ? nil : contextRecords
@@ -468,6 +492,9 @@ enum T3Mapping {
             scheduledTaskId: String? = nil,
             automationTitle: String? = nil,
             isAutomation: Bool? = nil,
+            isAgentMessage: Bool? = nil,
+            senderThreadId: String? = nil,
+            senderThreadTitle: String? = nil,
             isContentOmitted: Bool = false,
             viewedImages: [CodeToolOutputImage]? = nil,
             mcpApp: CodeMcpAppRender? = nil,
@@ -504,6 +531,9 @@ enum T3Mapping {
                     scheduledTaskId: scheduledTaskId,
                     automationTitle: automationTitle,
                     isAutomation: isAutomation,
+                    isAgentMessage: isAgentMessage,
+                    senderThreadId: senderThreadId,
+                    senderThreadTitle: senderThreadTitle,
                     ordinal: item.t3Int("ordinal"),
                     originMessageID: role == "user" ? item.t3String("messageId") : nil,
                     isContentOmitted: isContentOmitted,
@@ -574,6 +604,7 @@ enum T3Mapping {
                 scheduledTaskId: item.t3String("scheduledTaskId"),
                 createdBy: item.t3String("createdBy")
             )
+            let agentMeta = parseCrossThreadAgentMeta(item, isAutomation: parsed.isAutomation)
             return make(
                 role: "user",
                 text: parsed.text,
@@ -582,6 +613,9 @@ enum T3Mapping {
                 scheduledTaskId: parsed.scheduledTaskId,
                 automationTitle: parsed.title,
                 isAutomation: parsed.isAutomation ? true : nil,
+                isAgentMessage: agentMeta.isAgent ? true : nil,
+                senderThreadId: agentMeta.senderThreadId,
+                senderThreadTitle: agentMeta.senderThreadTitle,
                 contextRecords: contextRecords.isEmpty ? nil : contextRecords
             )
 
@@ -801,7 +835,12 @@ enum T3Mapping {
             } else {
                 arguments = nil
             }
-            let delegateEvent: CodeThreadEventInfo? = delegateThread.map {
+            // 只读跨会话查询（如 t3_thread_read / t3_thread_list）属于内部思考步骤，折叠进工作过程，不外露到主对话流。
+            let lowerName = name.lowercased()
+            let isPassiveThreadLookup = lowerName.contains("thread_read")
+                || lowerName.contains("thread_list")
+                || lowerName.contains("thread_search")
+            let delegateEvent: CodeThreadEventInfo? = isPassiveThreadLookup ? nil : delegateThread.map {
                 CodeThreadEventInfo(
                     eventKind: "subagent",
                     title: $0.title ?? title ?? name,

@@ -31,6 +31,7 @@ struct MacFilePreviewSheet: View {
     @State private var svgSource: String?
     @State private var pdfData: Data?
     @State private var mediaPlayer: AVPlayer?
+    @State private var mediaFileURL: URL?
     @State private var isAudioMedia = false
     @State private var rawBinaryData: Data?
     @State private var showsRawSource = false
@@ -39,6 +40,8 @@ struct MacFilePreviewSheet: View {
     @State private var errorText: String?
     @State private var isLoading = false
     @State private var showsQuoteError = false
+    @State private var isSavingToPhotos = false
+    @State private var saveToast: (message: String, isError: Bool)?
 
     init(path: String, quoteRoot: String? = nil, onQuote: ((CodeFileQuote) -> Bool)? = nil) {
         self.path = path
@@ -72,6 +75,10 @@ struct MacFilePreviewSheet: View {
         rawBinaryData != nil || svgSource != nil || content?.text != nil
     }
 
+    private var canSaveToPhotos: Bool {
+        image != nil || (mediaFileURL != nil && !isAudioMedia)
+    }
+
     private var isShowingFindableText: Bool {
         if listing != nil || errorText != nil || isLoading { return false }
         if svgSource != nil { return showsRawSource }
@@ -85,6 +92,14 @@ struct MacFilePreviewSheet: View {
             ClaudePalette.canvas.ignoresSafeArea()
             contentBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let toast = saveToast {
+                VStack {
+                    Spacer()
+                    MediaSaveToastView(message: toast.message, isError: toast.isError)
+                        .padding(.bottom, 34)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .appTitledHeader(
             title,
@@ -142,6 +157,45 @@ struct MacFilePreviewSheet: View {
                 AppHeaderCircleButton(glyph: .share, label: "系统预览与分享") {
                     openInQuickLook()
                 }
+            }
+            if canSaveToPhotos {
+                AppHeaderCircleButton(glyph: .download, label: "保存到照片") {
+                    guard !isSavingToPhotos else { return }
+                    saveCurrentMediaToPhotos()
+                }
+            }
+        }
+    }
+
+    private func saveCurrentMediaToPhotos() {
+        isSavingToPhotos = true
+        Task {
+            do {
+                if let rawBinaryData, image != nil {
+                    try await PhotoLibrarySaver.saveImageData(rawBinaryData)
+                } else if let image {
+                    try await PhotoLibrarySaver.saveImage(image)
+                } else if let mediaFileURL, !isAudioMedia {
+                    try await PhotoLibrarySaver.saveVideo(at: mediaFileURL)
+                }
+                ClaudeHaptics.success()
+                showSaveToast("已保存到照片", isError: false)
+            } catch {
+                ClaudeHaptics.error()
+                showSaveToast(error.localizedDescription, isError: true)
+            }
+            isSavingToPhotos = false
+        }
+    }
+
+    private func showSaveToast(_ message: String, isError: Bool) {
+        withAnimation(.snappy(duration: 0.22)) {
+            saveToast = (message, isError)
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2.0))
+            withAnimation(.easeOut(duration: 0.2)) {
+                if saveToast?.message == message { saveToast = nil }
             }
         }
     }
@@ -363,6 +417,7 @@ struct MacFilePreviewSheet: View {
             pdfData = nil
             mediaPlayer?.pause()
             mediaPlayer = nil
+            mediaFileURL = nil
             isAudioMedia = false
             rawBinaryData = nil
             showsRawSource = false
@@ -423,6 +478,7 @@ struct MacFilePreviewSheet: View {
                let fileURL = QuickLookPreviewCache.write(data: data, name: title, defaultExtension: ext.isEmpty ? "mp4" : ext) {
                 rawBinaryData = data
                 isAudioMedia = ["mp3", "wav", "m4a", "aac", "flac", "ogg"].contains(ext) || mime.hasPrefix("audio/")
+                mediaFileURL = fileURL
                 mediaPlayer = AVPlayer(url: fileURL)
             } else {
                 errorText = "音视频读取失败"

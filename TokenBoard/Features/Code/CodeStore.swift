@@ -135,6 +135,33 @@ final class CodeStore {
     func defaultEngine(project: String?) -> String? {
         modelCatalog.selection(for: project)?.t3String("instanceId")
     }
+
+    func defaultModel(for engine: String?, project: String?) -> CodeModelOption? {
+        guard let engine, !engine.isEmpty else { return nil }
+        if let choice = modelCatalog.selection(for: project),
+           choice.t3String("instanceId") == engine,
+           let slug = choice.t3String("model"),
+           let matched = modelCatalog.visible(engine).first(where: { $0.id == slug || $0.fullId == slug }) {
+            return matched
+        }
+        return modelCatalog.preferred(engine)
+    }
+
+    func defaultThinking(for engine: String?, project: String?) -> CodeThinkingLevel? {
+        guard let engine, !engine.isEmpty,
+              let choice = modelCatalog.selection(for: project),
+              choice.t3String("instanceId") == engine else {
+            return nil
+        }
+        let options = choice.t3Object("options")
+        for key in ["thinkingLevel", "reasoningEffort", "effort", "thinking"] {
+            if let raw = options[key]?.stringValue,
+               let level = CodeThinkingLevel.optionalFromServer(raw) {
+                return level
+            }
+        }
+        return nil
+    }
     func models(for engine: String?, retaining current: String? = nil) -> [CodeModelOption] {
         modelCatalog.visible(engine, retaining: current)
     }
@@ -164,6 +191,10 @@ final class CodeStore {
     var isDiffLoading = false
     var currentDiff: CodeDiffResponse?
     var diffError: String?
+    var activeVcsStatus: T3VcsStatus?
+    var isVcsStatusLoading = false
+    var isRunningGitAction = false
+    var gitActionProgress: String?
     var sessionError: String?
 
     private(set) var draftPreviews: [String: String] = [:]
@@ -1368,12 +1399,115 @@ final class CodeStore {
 
     func organizeSession(id: String, action: String, snoozedUntil: Date? = nil) async throws {
         let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         try await T3CodeBackend.shared.organizeThread(
             id: id,
             action: action,
             snoozedUntil: snoozedUntil.map { formatter.string(from: $0) }
         )
         await refreshAll()
+    }
+
+    func organizeSession(id: String, action: String, snoozedUntilISO: String) async throws {
+        try await T3CodeBackend.shared.organizeThread(
+            id: id,
+            action: action,
+            snoozedUntil: snoozedUntilISO
+        )
+        await refreshAll()
+    }
+
+    // MARK: - VCS / Git Controls (T3 Parity)
+
+    func refreshActiveVcsStatus(localOnly: Bool = false) async {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else {
+            activeVcsStatus = nil
+            return
+        }
+        isVcsStatusLoading = true
+        defer { isVcsStatusLoading = false }
+        do {
+            let status = try await T3CodeBackend.shared.fetchVcsStatus(cwd: cwd, localOnly: localOnly)
+            guard activeSession?.cwd == cwd else { return }
+            activeVcsStatus = status
+            if let branch = status.refName, !branch.isEmpty {
+                activeSession?.gitBranch = branch
+                if let sid = activeSession?.id, let idx = sessions.firstIndex(where: { $0.id == sid }) {
+                    sessions[idx].gitBranch = branch
+                }
+            }
+            workingTreeStats[cwd] = CodeTreeStats(added: status.insertions, removed: status.deletions)
+        } catch {
+            // Keep prior status on transient refresh error
+        }
+    }
+
+    func runGitAction(_ action: T3GitStackedAction, commitMessage: String? = nil) async throws -> T3GitActionOutcome {
+        guard let session = activeSession, !session.cwd.isEmpty else {
+            throw T3CodeError.invalidResponse
+        }
+        isRunningGitAction = true
+        gitActionProgress = "正在\(action.displayName)…"
+        defer {
+            isRunningGitAction = false
+            gitActionProgress = nil
+        }
+        let outcome = try await T3CodeBackend.shared.runGitStackedAction(
+            cwd: session.cwd,
+            action: action,
+            commitMessage: commitMessage,
+            expectedBranch: activeVcsStatus?.refName ?? session.gitBranch,
+            threadId: session.id,
+            projectId: session.projectId,
+            onProgress: { [weak self] label in
+                Task { @MainActor in
+                    self?.gitActionProgress = label
+                }
+            }
+        )
+        await refreshActiveVcsStatus(localOnly: false)
+        return outcome
+    }
+
+    func listGitRefs(query: String? = nil, refresh: Bool = false) async throws -> [T3VcsRef] {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else { return [] }
+        return try await T3CodeBackend.shared.listVcsRefs(cwd: cwd, query: query, refresh: refresh)
+    }
+
+    func switchGitRef(_ refName: String) async throws {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
+        try await T3CodeBackend.shared.switchVcsRef(cwd: cwd, refName: refName)
+        await refreshActiveVcsStatus(localOnly: false)
+    }
+
+    func createGitRef(_ refName: String) async throws {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
+        try await T3CodeBackend.shared.createVcsRef(cwd: cwd, refName: refName, switchRef: true)
+        await refreshActiveVcsStatus(localOnly: false)
+    }
+
+    func createGitWorktree(baseRef: String, newBranch: String?) async throws -> String {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
+        let path = try await T3CodeBackend.shared.createVcsWorktree(cwd: cwd, refName: baseRef, newRefName: newBranch)
+        await refreshActiveVcsStatus(localOnly: false)
+        return path
+    }
+
+    func pullGit() async throws {
+        guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
+        try await T3CodeBackend.shared.pullVcs(cwd: cwd)
+        await refreshActiveVcsStatus(localOnly: false)
+    }
+
+    func linkPullRequest(reference: String) async throws -> T3VcsPullRequest {
+        guard let session = activeSession, !session.cwd.isEmpty else { throw T3CodeError.invalidResponse }
+        let pr = try await T3CodeBackend.shared.resolveAndLinkPullRequest(
+            cwd: session.cwd,
+            threadId: session.id,
+            reference: reference
+        )
+        await refreshActiveVcsStatus(localOnly: false)
+        return pr
     }
 
     func organizeSessions(ids: [String], action: CodeBulkTriage) async throws -> CodeBulkTriageResult {
@@ -3466,6 +3600,11 @@ final class CodeStore {
                 : nil
             if let idx = timelineOffset(for: item.id) ?? duplicate {
                 let existing = timeline[idx]
+                if item.role == "user" {
+                    if item.isAgentMessage == nil { item.isAgentMessage = existing.isAgentMessage }
+                    if item.senderThreadId == nil { item.senderThreadId = existing.senderThreadId }
+                    if item.senderThreadTitle == nil { item.senderThreadTitle = existing.senderThreadTitle }
+                }
                 guard existing != item else { return }
                 let previousOrdinal = existing.ordinal
                 if let ord = ordinal, ord != previousOrdinal {

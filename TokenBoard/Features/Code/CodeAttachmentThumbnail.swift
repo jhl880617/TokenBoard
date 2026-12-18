@@ -284,6 +284,8 @@ struct FullscreenImageViewer: View {
     @State private var dismissProgress: CGFloat = 0
     @State private var showsShareSheet = false
     @State private var quickLookURL: URL?
+    @State private var isSavingPhoto = false
+    @State private var saveToast: (message: String, isError: Bool)?
 
     private var backdropOpacity: Double {
         max(0, 1.0 - Double(dismissProgress) * 1.15)
@@ -313,6 +315,28 @@ struct FullscreenImageViewer: View {
             if showsChrome && dismissProgress < 0.03 {
                 VStack {
                     HStack(spacing: 10) {
+                        Button {
+                            guard !isSavingPhoto else { return }
+                            ClaudeHaptics.impact()
+                            saveToPhotos()
+                        } label: {
+                            Group {
+                                if isSavingPhoto {
+                                    ProgressView()
+                                        .tint(.white)
+                                        .controlSize(.small)
+                                } else {
+                                    ClaudeGlyph.download.sized(ClaudeGlyph.Size.control)
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial.opacity(0.85), in: Circle())
+                            .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("保存到照片")
+
                         Button {
                             ClaudeHaptics.impact()
                             showsShareSheet = true
@@ -369,6 +393,15 @@ struct FullscreenImageViewer: View {
                 }
                 .transition(.opacity)
             }
+
+            if let toast = saveToast {
+                VStack {
+                    Spacer()
+                    MediaSaveToastView(message: toast.message, isError: toast.isError)
+                        .padding(.bottom, 42)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .presentationBackground(.clear)
         .statusBarHidden(!showsChrome)
@@ -379,6 +412,33 @@ struct FullscreenImageViewer: View {
         .sheet(isPresented: $showsShareSheet) {
             ImageShareActivitySheet(image: image)
                 .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func saveToPhotos() {
+        isSavingPhoto = true
+        Task {
+            do {
+                try await PhotoLibrarySaver.saveImage(image)
+                ClaudeHaptics.success()
+                showToast("已保存到照片", isError: false)
+            } catch {
+                ClaudeHaptics.error()
+                showToast(error.localizedDescription, isError: true)
+            }
+            isSavingPhoto = false
+        }
+    }
+
+    private func showToast(_ message: String, isError: Bool) {
+        withAnimation(.snappy(duration: 0.22)) {
+            saveToast = (message, isError)
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2.0))
+            withAnimation(.easeOut(duration: 0.2)) {
+                if saveToast?.message == message { saveToast = nil }
+            }
         }
     }
 }
