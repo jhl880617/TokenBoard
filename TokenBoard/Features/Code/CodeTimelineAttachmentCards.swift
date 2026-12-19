@@ -559,17 +559,15 @@ struct CodeViewedImagesStrip: View {
                         Button {
                             if let img = loaded[item.id] {
                                 ClaudeHaptics.selection()
-                                fullscreen = IdentifiablePreviewImage(
+                                let preview = IdentifiablePreviewImage(
                                     image: img,
                                     title: item.label ?? "图片"
                                 )
+                                fullscreen = preview
                                 Task {
                                     if let full = await CodeViewedImageCache.shared.loadFullImage(for: item),
-                                       fullscreen?.title == (item.label ?? "图片") {
-                                        fullscreen = IdentifiablePreviewImage(
-                                            image: full,
-                                            title: item.label ?? "图片"
-                                        )
+                                       fullscreen === preview {
+                                        preview.image = full
                                     }
                                 }
                             } else if failed.contains(item.id) {
@@ -611,7 +609,7 @@ struct CodeViewedImagesStrip: View {
             }
         }
         .fullScreenCover(item: $fullscreen) { target in
-            FullscreenImageViewer(image: target.image, title: target.title) {
+            UpgradableImagePreview(preview: target) {
                 fullscreen = nil
             }
         }

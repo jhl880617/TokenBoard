@@ -1077,7 +1077,6 @@ private struct ClaudeInlineMediaCard: View {
     @State private var isLoadingLocalMedia = false
     @State private var failedMessage: String?
     @State private var fullscreenImage: IdentifiablePreviewImage?
-    @State private var isUpgradingHD = false
     @State private var player: AVPlayer?
     @State private var reloadToken = 0
 
@@ -1115,7 +1114,6 @@ private struct ClaudeInlineMediaCard: View {
                 Button {
                     ClaudeHaptics.selection()
                     fullscreenImage = IdentifiablePreviewImage(image: image, title: displayCaption)
-                    Task { await upgradeFullscreenImageIfNeeded() }
                 } label: {
                     Image(uiImage: image)
                         .resizable()
@@ -1233,14 +1231,10 @@ private struct ClaudeInlineMediaCard: View {
         .task(id: "\(source)|\(reloadToken)") { await loadMedia(forceReload: reloadToken > 0) }
         .onDisappear { player?.pause() }
         .fullScreenCover(item: $fullscreenImage) { target in
-            FullscreenImageViewer(
-                image: target.image,
-                title: target.title,
-                isUpgradingHD: isUpgradingHD
-            ) {
-                isUpgradingHD = false
+            UpgradableImagePreview(preview: target) {
                 fullscreenImage = nil
             }
+            .task { await upgradeFullscreenImageIfNeeded(target) }
         }
     }
 
@@ -1347,7 +1341,7 @@ private struct ClaudeInlineMediaCard: View {
     }
 
     /// 用户点开全屏看大图时，按需加载并缓存高清原图（先显示压缩预览，避免黑屏等待）。
-    private func upgradeFullscreenImageIfNeeded() async {
+    private func upgradeFullscreenImageIfNeeded(_ preview: IdentifiablePreviewImage) async {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
@@ -1355,14 +1349,12 @@ private struct ClaudeInlineMediaCard: View {
            let fullImg = await Task.detached(priority: .userInitiated, operation: {
                MediaDiskCache.downsample(data: cachedFull, maxPixelSize: 2048) ?? UIImage(data: cachedFull)
            }).value {
-            if fullscreenImage != nil {
-                fullscreenImage = IdentifiablePreviewImage(image: fullImg, title: displayCaption)
-            }
+            if !Task.isCancelled { preview.image = fullImg }
             return
         }
         guard let url = URL(string: trimmed) else { return }
-        isUpgradingHD = true
-        defer { isUpgradingHD = false }
+        preview.isUpgradingHD = true
+        defer { preview.isUpgradingHD = false }
         var fetchedData: Data?
         if let ctx = ClaudePathLinker.contextLink(from: url), ctx.kind == "image" {
             fetchedData = try? await T3CodeBackend.shared.attachmentData(
@@ -1380,9 +1372,7 @@ private struct ClaudeInlineMediaCard: View {
             MediaDiskCache.compressedImageData(from: data, maxPixelSize: 2048, jpegQuality: 0.86)
         }).value {
             ClaudeInlineMediaImageCache.shared.saveFullImageData(compressed.data, forKey: cacheKey)
-            if fullscreenImage != nil {
-                fullscreenImage = IdentifiablePreviewImage(image: compressed.image, title: displayCaption)
-            }
+            if !Task.isCancelled { preview.image = compressed.image }
         }
     }
 

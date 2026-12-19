@@ -57,10 +57,32 @@ enum QuickLookPreviewCache {
     }
 }
 
-struct IdentifiablePreviewImage: Identifiable {
+// 一次打开只创建一个预览，高清图就绪后原位更新，避免全屏窗口重新弹出。
+@Observable
+final class IdentifiablePreviewImage: Identifiable {
     let id = UUID()
-    let image: UIImage
+    var image: UIImage
     let title: String?
+    var isUpgradingHD = false
+
+    init(image: UIImage, title: String?) {
+        self.image = image
+        self.title = title
+    }
+}
+
+struct UpgradableImagePreview: View {
+    let preview: IdentifiablePreviewImage
+    let onDismiss: () -> Void
+
+    var body: some View {
+        FullscreenImageViewer(
+            image: preview.image,
+            title: preview.title,
+            isUpgradingHD: preview.isUpgradingHD,
+            onDismiss: onDismiss
+        )
+    }
 }
 
 /// 基于 UIKit 原生 UIScrollView 的标准图片画布：
@@ -125,8 +147,7 @@ struct NativeZoomableImageView: UIViewRepresentable {
         context.coordinator.onSwipeDismiss = onSwipeDismiss
         if uiView.imageView.image !== image {
             uiView.imageView.image = image
-            uiView.scrollView.setZoomScale(1.0, animated: false)
-            uiView.setNeedsLayout()
+            // 同一张图升级清晰度时保留当前缩放和滚动位置。
         }
     }
 
