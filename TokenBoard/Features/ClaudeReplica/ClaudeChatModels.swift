@@ -119,6 +119,15 @@ enum ClaudeDockTab: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var dockLinearAssetName: String {
+        switch self {
+        case .chat: "SolarDockChatLinear"
+        case .projects: "SolarDockProjectsLinear"
+        case .usage: "SolarDockUsageLinear"
+        case .code: "SolarDockCodeLinear"
+        }
+    }
+
     var rootMode: ClaudeReplicaMode {
         switch self {
         case .chat: .chat

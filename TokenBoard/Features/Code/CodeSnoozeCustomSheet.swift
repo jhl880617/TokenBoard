@@ -147,10 +147,10 @@ struct CodeSnoozeCustomSheet: View {
 
             Spacer(minLength: 8)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .presentationDetents([.height(360)])
         .presentationCornerRadius(32)
         .presentationDragIndicator(.visible)
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
     }
 }

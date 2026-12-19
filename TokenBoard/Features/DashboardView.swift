@@ -218,7 +218,7 @@ struct DashboardView: View {
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsSourcesSheet) {
             BalanceSourcesSheet(dashboardStore: store)

@@ -29,6 +29,8 @@ struct ClaudeCodeModeView: View {
     @State private var batchTask: Task<Void, Never>?
     @State private var batchID: UUID?
     @State private var batchMessage: String?
+    @State private var actionToast: String?
+    @State private var actionToastTask: Task<Void, Never>?
     private let searchSource = "code-search"
     @State private var createdSessionID: String?
     @State private var expandedShelves: Set<String> = []
@@ -348,7 +350,7 @@ struct ClaudeCodeModeView: View {
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsPairing) {
             T3PairingSheet { codeStore.notifyConfigurationChanged() }
@@ -356,7 +358,7 @@ struct ClaudeCodeModeView: View {
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .alert("操作未完成", isPresented: Binding(
             get: { managementError != nil }, set: { if !$0 { managementError = nil } }
@@ -423,18 +425,23 @@ struct ClaudeCodeModeView: View {
             header
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if selectingSessions {
-                sessionSelectionBar
-            } else {
-                HStack {
-                    Spacer()
-                    ClaudeNewButton(title: "新建会话") {
-                        ClaudeHaptics.impact()
-                        showsNewSession = true
-                    }
+            VStack(spacing: 8) {
+                if let actionToast {
+                    actionToastView(actionToast)
                 }
-                .padding(.horizontal, 23)
-                .padding(.vertical, 8)
+                if selectingSessions {
+                    sessionSelectionBar
+                } else {
+                    HStack {
+                        Spacer()
+                        ClaudeNewButton(title: "新建会话") {
+                            ClaudeHaptics.impact()
+                            showsNewSession = true
+                        }
+                    }
+                    .padding(.horizontal, 23)
+                    .padding(.vertical, 8)
+                }
             }
         }
         .onChange(of: projectFilter) { _, _ in selectedSessions.removeAll() }
@@ -476,21 +483,21 @@ struct ClaudeCodeModeView: View {
                 .presentationDetents([.large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsScheduledTasks) {
             CodeScheduledTasksSheet(store: codeStore)
                 .presentationDetents([.large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsWorkflows) {
             CodeWorkflowsSheet(store: codeStore)
                 .presentationDetents([.large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(item: $sessionToCustomSnooze) { target in
             CodeSnoozeCustomSheet { targetDate in
@@ -502,7 +509,7 @@ struct ClaudeCodeModeView: View {
                 .presentationDetents([.large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsNewSession, onDismiss: {
             guard let id = createdSessionID else { return }
@@ -517,7 +524,7 @@ struct ClaudeCodeModeView: View {
             .presentationDetents([.large])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
     }
 
@@ -1184,7 +1191,7 @@ struct ClaudeCodeModeView: View {
                     ClaudeDivider(leading: 14, trailing: 14)
                     VStack(spacing: 0) {
                         ForEach(Array(group.sessions.enumerated()), id: \.element.id) { index, session in
-                            sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.surface)
+                            sessionRow(session, projectsByID: projectsByID, surfaceColor: ClaudePalette.softCard)
                             if index + 1 < group.sessions.count {
                                 ClaudeDivider(leading: 42, trailing: 12)
                             }
@@ -1211,8 +1218,8 @@ struct ClaudeCodeModeView: View {
             )
             .clipped()
         }
+        .background(ClaudePalette.softCard, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .claudeCard()
         .padding(.horizontal, 20)
         .padding(.top, 2)
         .padding(.bottom, 12)
@@ -1461,6 +1468,7 @@ struct ClaudeCodeModeView: View {
             engineDriver: session.engineDriver,
             listStatus: effectiveListStatus(session),
             unread: session.unread == true,
+            isRegeneratingTitle: codeStore.regeneratingTitleSessionIDs.contains(session.id),
             errorText: rowSubtitleError(session),
             draftPreview: codeStore.draftPreview(for: session.id),
             project: project,
@@ -1553,34 +1561,20 @@ struct ClaudeCodeModeView: View {
         let pinned = session.pinnedAt != nil
         let snoozed = session.snoozedUntil != nil
         let settled = session.settled == true
-        Button {
-            onOpenSession(session.id)
-        } label: {
-            Label("打开会话", image: "ClaudeIconChats")
-        }
-        Button {
-            UIPasteboard.general.string = sessionTitle(session)
-        } label: {
-            Label("复制标题", image: "ClaudeIconCopy")
-        }
-        Button {
-            renameTitle = sessionTitle(session)
-            sessionToRename = session
-        } label: {
-            Label("重命名", image: "ClaudeIconRename")
-        }
-        Divider()
+
         Button {
             performSessionAction {
-                try await codeStore.organizeSession(id: session.id, action: pinned ? "unpin" : "pin")
+                try await codeStore.organizeSession(id: session.id, action: settled ? "unsettle" : "settle")
             }
         } label: {
-            Label(pinned ? "取消置顶" : "置顶", image: pinned ? "ClaudeIconPinSlash" : "ClaudeIconPin")
+            Label(settled ? "取消搞定" : "搞定", systemImage: settled ? "arrow.uturn.backward" : "checkmark")
         }
+
         Menu {
             let now = Date()
             let oneHour = CodeSnoozePreset.oneHour(from: now)
             let threeHours = CodeSnoozePreset.threeHours(from: now)
+            let tonight = CodeSnoozePreset.tonight(from: now)
             let tomorrow = CodeSnoozePreset.tomorrowMorning(from: now)
             let nextWeek = CodeSnoozePreset.nextMondayMorning(from: now)
 
@@ -1595,6 +1589,14 @@ struct ClaudeCodeModeView: View {
             } label: {
                 Text("3 小时后")
                 Text(CodeSnoozePreset.timeLabel(threeHours))
+            }
+            if let tonight {
+                Button {
+                    snooze(session, until: tonight)
+                } label: {
+                    Text("今天晚上")
+                    Text(CodeSnoozePreset.timeLabel(tonight))
+                }
             }
             Button {
                 snooze(session, until: tomorrow)
@@ -1631,35 +1633,85 @@ struct ClaudeCodeModeView: View {
                         try await codeStore.organizeSession(id: session.id, action: "unsnooze")
                     }
                 } label: {
-                    Label("取消推迟", image: "ClaudeIconNotifications")
+                    Label("取消稍后处理", systemImage: "bell.slash")
                 }
             }
         } label: {
-            Label("推迟至", image: "ClaudeIconHistory")
+            Label("稍后处理", systemImage: "clock")
         }
-        Button {
-            performSessionAction { try await codeStore.organizeSession(id: session.id, action: "mark_unread") }
-        } label: {
-            Label("标为未读", image: "ClaudeIconNotifications")
-        }
+
         Button {
             performSessionAction {
-                try await codeStore.organizeSession(id: session.id, action: settled ? "unsettle" : "settle")
+                try await codeStore.organizeSession(id: session.id, action: pinned ? "unpin" : "pin")
             }
         } label: {
-            Label(settled ? "取消搞定" : "搞定", image: settled ? "ClaudeIconCircle" : "ClaudeIconSelectedCircle")
+            Label(pinned ? "取消置顶" : "置顶", systemImage: pinned ? "pin.slash" : "pin")
         }
-        Divider()
+
         Button {
-            performSessionAction { try await codeStore.manageSession(id: session.id, action: archived ? "restore" : "archive") }
+            ClaudeHaptics.selection()
+            selectingSessions = true
+            selectedSessions = [session.id]
         } label: {
-            Label(archived ? "取消归档" : "归档", image: "ClaudeIconArchive")
+            Label("选择", systemImage: "checkmark.circle")
         }
-        .disabled(busy && !archived)
+
+        Button {
+            renameTitle = sessionTitle(session)
+            sessionToRename = session
+        } label: {
+            Label("重命名", systemImage: "square.and.pencil")
+        }
+
+        Menu {
+            Button {
+                performSessionAction {
+                    try await codeStore.organizeSession(id: session.id, action: "mark_unread")
+                }
+            } label: {
+                Label("标为未读", systemImage: "envelope.badge")
+            }
+            let isRegenerating = codeStore.regeneratingTitleSessionIDs.contains(session.id)
+            Button {
+                showActionToast("正在生成标题…", duration: 2.0)
+                performSessionAction(successToast: "标题已更新") {
+                    try await codeStore.regenerateSessionTitle(id: session.id)
+                }
+            } label: {
+                Label(isRegenerating ? "正在生成标题…" : "重新生成标题", systemImage: "arrow.clockwise")
+            }
+            .disabled(isRegenerating)
+            Button {
+                UIPasteboard.general.string = sessionTitle(session)
+                ClaudeHaptics.selection()
+                showActionToast("已复制标题")
+            } label: {
+                Label("复制标题", systemImage: "doc.on.doc")
+            }
+            Button {
+                UIPasteboard.general.string = session.id
+                ClaudeHaptics.selection()
+                showActionToast("已复制会话 ID")
+            } label: {
+                Label("复制会话 ID", systemImage: "doc.on.doc")
+            }
+            Divider()
+            Button {
+                performSessionAction {
+                    try await codeStore.manageSession(id: session.id, action: archived ? "restore" : "archive")
+                }
+            } label: {
+                Label(archived ? "取消归档" : "归档", systemImage: "archivebox")
+            }
+            .disabled(busy && !archived)
+        } label: {
+            Label("更多", systemImage: "ellipsis.circle")
+        }
+
         Button(role: .destructive) {
             sessionToTrash = session
         } label: {
-            Label("删除", image: "ClaudeIconTrash")
+            Label("删除", systemImage: "trash")
         }
         .disabled(busy)
     }
@@ -1683,10 +1735,50 @@ struct ClaudeCodeModeView: View {
         }
     }
 
-    private func performSessionAction(_ work: @escaping () async throws -> Void) {
+    private func performSessionAction(
+        successToast: String? = nil,
+        _ work: @escaping () async throws -> Void
+    ) {
         Task {
-            do { try await work() }
-            catch { managementError = error.localizedDescription }
+            do {
+                try await work()
+                if let successToast {
+                    ClaudeHaptics.selection()
+                    showActionToast(successToast)
+                }
+            } catch {
+                managementError = error.localizedDescription
+            }
+        }
+    }
+
+    private func actionToastView(_ message: String) -> some View {
+        Text(message)
+            .font(BoardFont.sans(13, weight: .medium))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(ClaudePalette.heroDark, in: Capsule(style: .continuous))
+            .shadow(color: Color.black.opacity(0.12), radius: 10, y: 4)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .allowsHitTesting(false)
+    }
+
+    private func showActionToast(_ message: String, duration: TimeInterval = 1.6) {
+        actionToastTask?.cancel()
+        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85)) {
+            actionToast = message
+        }
+        actionToastTask = Task {
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    if actionToast == message {
+                        actionToast = nil
+                    }
+                }
+            }
         }
     }
 
@@ -1799,6 +1891,7 @@ private struct CodeSessionRowLabel: View, Equatable {
     let engineDriver: String?
     let listStatus: String
     let unread: Bool
+    let isRegeneratingTitle: Bool
     let errorText: String?
     let draftPreview: String?
     let project: CodeProject?
@@ -1833,7 +1926,12 @@ private struct CodeSessionRowLabel: View, Equatable {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    if unread {
+                    if isRegeneratingTitle {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(ClaudePalette.secondaryInk)
+                            .accessibilityLabel("正在生成标题")
+                    } else if unread {
                         Circle()
                             .fill(BoardTheme.accent)
                             .frame(width: 7, height: 7)
@@ -1841,7 +1939,7 @@ private struct CodeSessionRowLabel: View, Equatable {
                     }
                     Text(BoardFont.mixedSans(title, size: 16, weight: .medium))
                         .font(BoardFont.sans(16, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
+                        .foregroundStyle(isRegeneratingTitle ? ClaudePalette.secondaryInk : ClaudePalette.ink)
                         .lineLimit(1)
                     if !hasTrailingBadge {
                         Spacer(minLength: 0)

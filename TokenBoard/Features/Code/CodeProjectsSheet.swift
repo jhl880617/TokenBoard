@@ -47,7 +47,7 @@ struct CodeProjectsSheet: View {
                 }
                 .padding(.vertical, 16)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("项目", leadingLabel: "关闭项目") {
                 AppHeaderCircleButton(glyph: .plus, label: "新建项目") {
                     showsCreate = true
@@ -56,7 +56,7 @@ struct CodeProjectsSheet: View {
                 .opacity(isConnected ? 1 : 0.35)
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .task {
             guard isConnected else { return }
             await store.refreshAll(silent: true)
@@ -67,7 +67,7 @@ struct CodeProjectsSheet: View {
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(36)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
         .alert("重命名项目", isPresented: Binding(
             get: { renameTarget != nil },
@@ -388,7 +388,7 @@ private struct CodeAddProjectSheet: View {
                 .padding(.top, 14)
                 .padding(.bottom, 28)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle("新增项目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -405,7 +405,7 @@ private struct CodeAddProjectSheet: View {
                 .sharedBackgroundVisibility(.hidden)
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .task {
             if currentPath.isEmpty {
                 await loadDirectory("~/")

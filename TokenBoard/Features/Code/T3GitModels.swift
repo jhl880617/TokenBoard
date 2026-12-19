@@ -150,6 +150,14 @@ enum CodeSnoozePreset {
         now.addingTimeInterval(3 * 3600)
     }
 
+    static func tonight(from now: Date = .now, calendar: Calendar = .current) -> Date? {
+        guard let evening = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: now),
+              evening > now else {
+            return nil
+        }
+        return evening
+    }
+
     static func tomorrowMorning(from now: Date = .now, calendar: Calendar = .current) -> Date {
         let nextDay = calendar.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
         return calendar.date(bySettingHour: 9, minute: 0, second: 0, of: nextDay) ?? nextDay

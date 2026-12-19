@@ -1015,16 +1015,50 @@ private final class ClaudeInlineMediaImageCache: @unchecked Sendable {
     static let shared = ClaudeInlineMediaImageCache()
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 48
-        c.totalCostLimit = 64 * 1024 * 1024
+        c.countLimit = 120
+        c.totalCostLimit = 160 * 1024 * 1024
         return c
     }()
 
     func image(forKey key: String) -> UIImage? {
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let data = MediaDiskCache.shared.loadData(forKey: "inline-preview:\(key)")
+            ?? MediaDiskCache.shared.loadData(forKey: "inline:\(key)"),
+           let decoded = UIImage(data: data) {
+            storeMemory(decoded, forKey: key)
+            return decoded
+        }
+        return nil
+    }
+
+    func memoryImage(forKey key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
     }
 
     func store(_ image: UIImage, forKey key: String) {
+        storeMemory(image, forKey: key)
+    }
+
+    /// 仅落盘压缩预览图（最长边 1080px），点开全屏时再按需加载原图。
+    func storeCompressedPreview(rawData: Data, forKey key: String) async -> UIImage? {
+        let result = await Task.detached(priority: .userInitiated) {
+            MediaDiskCache.compressedImageData(from: rawData, maxPixelSize: 1080, jpegQuality: 0.78)
+        }.value
+        guard let result else { return nil }
+        storeMemory(result.image, forKey: key)
+        MediaDiskCache.shared.saveData(result.data, forKey: "inline-preview:\(key)")
+        return result.image
+    }
+
+    func fullImageData(forKey key: String) -> Data? {
+        MediaDiskCache.shared.loadData(forKey: "inline-full:\(key)")
+    }
+
+    func saveFullImageData(_ data: Data, forKey key: String) {
+        MediaDiskCache.shared.saveData(data, forKey: "inline-full:\(key)")
+    }
+
+    private func storeMemory(_ image: UIImage, forKey key: String) {
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
     }
@@ -1038,14 +1072,28 @@ private struct ClaudeInlineMediaCard: View {
     @State private var image: UIImage?
     @State private var mediaFileURL: URL?
     @State private var isAudioOnly = false
-    @State private var isLoading = true
+    @State private var isLoading: Bool
+    @State private var pendingLocalMediaPath: String?
+    @State private var isLoadingLocalMedia = false
     @State private var failedMessage: String?
     @State private var fullscreenImage: IdentifiablePreviewImage?
+    @State private var isUpgradingHD = false
     @State private var player: AVPlayer?
     @State private var reloadToken = 0
 
     private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm"]
     private static let audioExtensions: Set<String> = ["mp3", "wav", "m4a", "aac", "flac", "ogg"]
+
+    init(alt: String, source: String, fileRoot: String?) {
+        self.alt = alt
+        self.source = source
+        self.fileRoot = fileRoot
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
+        let memHit = ClaudeInlineMediaImageCache.shared.memoryImage(forKey: cacheKey)
+        _image = State(initialValue: memHit)
+        _isLoading = State(initialValue: memHit == nil)
+    }
 
     private var displayCaption: String {
         let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1067,6 +1115,7 @@ private struct ClaudeInlineMediaCard: View {
                 Button {
                     ClaudeHaptics.selection()
                     fullscreenImage = IdentifiablePreviewImage(image: image, title: displayCaption)
+                    Task { await upgradeFullscreenImageIfNeeded() }
                 } label: {
                     Image(uiImage: image)
                         .resizable()
@@ -1091,6 +1140,47 @@ private struct ClaudeInlineMediaCard: View {
                                 .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
                         )
                 }
+            } else if let pendingPath = pendingLocalMediaPath {
+                Button {
+                    guard !isLoadingLocalMedia else { return }
+                    ClaudeHaptics.selection()
+                    Task { await loadPendingLocalMedia(path: pendingPath) }
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(ClaudePalette.ink.opacity(0.08))
+                                .frame(width: 38, height: 38)
+                            if isLoadingLocalMedia {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: isAudioOnly ? "waveform" : "play.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(ClaudePalette.ink)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(displayCaption)
+                                .font(BoardFont.sans(14, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(isLoadingLocalMedia ? "正在下载…" : (isAudioOnly ? "点按加载并播放音频" : "点按加载并播放视频"))
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
             } else if isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -1143,23 +1233,34 @@ private struct ClaudeInlineMediaCard: View {
         .task(id: "\(source)|\(reloadToken)") { await loadMedia(forceReload: reloadToken > 0) }
         .onDisappear { player?.pause() }
         .fullScreenCover(item: $fullscreenImage) { target in
-            FullscreenImageViewer(image: target.image, title: target.title) {
+            FullscreenImageViewer(
+                image: target.image,
+                title: target.title,
+                isUpgradingHD: isUpgradingHD
+            ) {
+                isUpgradingHD = false
                 fullscreenImage = nil
             }
         }
     }
 
     private func loadMedia(forceReload: Bool = false) async {
-        isLoading = true
         failedMessage = nil
         player = nil
         mediaFileURL = nil
+        pendingLocalMediaPath = nil
         isAudioOnly = false
-        defer { isLoading = false }
 
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
+        if !forceReload, image != nil {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        defer { isLoading = false }
+
         if !forceReload, let cached = ClaudeInlineMediaImageCache.shared.image(forKey: cacheKey) {
             image = cached
             return
@@ -1188,8 +1289,7 @@ private struct ClaudeInlineMediaCard: View {
                 attachmentId: ctx.id,
                 fileName: displayCaption,
                 mimeType: "image/png"
-            ), let img = UIImage(data: data) {
-                ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
+            ), let img = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
                 image = img
                 return
             }
@@ -1200,26 +1300,18 @@ private struct ClaudeInlineMediaCard: View {
         // 3. 本地 Mac 路径（tbpath: / file: / 相对路径）
         if let localPath = ClaudePathLinker.path(from: url, root: fileRoot) {
             let ext = (localPath as NSString).pathExtension.lowercased()
+            if Self.videoExtensions.contains(ext) || Self.audioExtensions.contains(ext) {
+                isAudioOnly = Self.audioExtensions.contains(ext)
+                pendingLocalMediaPath = localPath
+                return
+            }
             do {
                 let payload = try await MacFileClient.shared.read(path: localPath)
                 guard let data = payload.rawData else {
                     failedMessage = "文件暂无可预览内容"
                     return
                 }
-                if Self.videoExtensions.contains(ext) || Self.audioExtensions.contains(ext) {
-                    if let cachedURL = QuickLookPreviewCache.write(
-                        data: data,
-                        name: (localPath as NSString).lastPathComponent,
-                        defaultExtension: ext
-                    ) {
-                        mediaFileURL = cachedURL
-                        isAudioOnly = Self.audioExtensions.contains(ext)
-                        player = AVPlayer(url: cachedURL)
-                        return
-                    }
-                }
-                if let decoded = UIImage(data: data) {
-                    ClaudeInlineMediaImageCache.shared.store(decoded, forKey: cacheKey)
+                if let decoded = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
                     image = decoded
                     return
                 }
@@ -1240,8 +1332,7 @@ private struct ClaudeInlineMediaCard: View {
             }
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
-                if let img = UIImage(data: data) {
-                    ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
+                if let img = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
                     image = img
                     return
                 }
@@ -1253,6 +1344,77 @@ private struct ClaudeInlineMediaCard: View {
         }
 
         failedMessage = "暂不支持该媒体协议"
+    }
+
+    /// 用户点开全屏看大图时，按需加载并缓存高清原图（先显示压缩预览，避免黑屏等待）。
+    private func upgradeFullscreenImageIfNeeded() async {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
+        if let cachedFull = ClaudeInlineMediaImageCache.shared.fullImageData(forKey: cacheKey),
+           let fullImg = await Task.detached(priority: .userInitiated, operation: {
+               MediaDiskCache.downsample(data: cachedFull, maxPixelSize: 2048) ?? UIImage(data: cachedFull)
+           }).value {
+            if fullscreenImage != nil {
+                fullscreenImage = IdentifiablePreviewImage(image: fullImg, title: displayCaption)
+            }
+            return
+        }
+        guard let url = URL(string: trimmed) else { return }
+        isUpgradingHD = true
+        defer { isUpgradingHD = false }
+        var fetchedData: Data?
+        if let ctx = ClaudePathLinker.contextLink(from: url), ctx.kind == "image" {
+            fetchedData = try? await T3CodeBackend.shared.attachmentData(
+                attachmentId: ctx.id,
+                fileName: displayCaption,
+                mimeType: "image/png"
+            )
+        } else if let localPath = ClaudePathLinker.path(from: url, root: fileRoot) {
+            fetchedData = try? await MacFileClient.shared.read(path: localPath).rawData
+        } else if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            fetchedData = try? await URLSession.shared.data(from: url).0
+        }
+        guard let data = fetchedData, !data.isEmpty else { return }
+        if let compressed = await Task.detached(priority: .userInitiated, operation: {
+            MediaDiskCache.compressedImageData(from: data, maxPixelSize: 2048, jpegQuality: 0.86)
+        }).value {
+            ClaudeInlineMediaImageCache.shared.saveFullImageData(compressed.data, forKey: cacheKey)
+            if fullscreenImage != nil {
+                fullscreenImage = IdentifiablePreviewImage(image: compressed.image, title: displayCaption)
+            }
+        }
+    }
+
+    private func loadPendingLocalMedia(path localPath: String) async {
+        isLoadingLocalMedia = true
+        defer { isLoadingLocalMedia = false }
+        let ext = (localPath as NSString).pathExtension.lowercased()
+        do {
+            let payload = try await MacFileClient.shared.read(path: localPath)
+            guard let data = payload.rawData else {
+                pendingLocalMediaPath = nil
+                failedMessage = "文件暂无可预览内容"
+                return
+            }
+            if let cachedURL = QuickLookPreviewCache.write(
+                data: data,
+                name: (localPath as NSString).lastPathComponent,
+                defaultExtension: ext.isEmpty ? (isAudioOnly ? "m4a" : "mp4") : ext
+            ) {
+                mediaFileURL = cachedURL
+                pendingLocalMediaPath = nil
+                let avPlayer = AVPlayer(url: cachedURL)
+                player = avPlayer
+                avPlayer.play()
+                return
+            }
+            pendingLocalMediaPath = nil
+            failedMessage = "无法播放本地媒体"
+        } catch {
+            pendingLocalMediaPath = nil
+            failedMessage = error.localizedDescription
+        }
     }
 }
 

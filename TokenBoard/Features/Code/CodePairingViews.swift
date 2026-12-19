@@ -79,7 +79,7 @@ struct CodeLinkPairingSheet: View {
                 Spacer(minLength: 0)
             }
             .padding(20)
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("链接配对", leadingLabel: "取消配对") { EmptyView() }
         }
     }

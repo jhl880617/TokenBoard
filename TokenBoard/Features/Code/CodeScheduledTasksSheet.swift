@@ -31,7 +31,7 @@ struct CodeScheduledTasksSheet: View {
                     .padding(.vertical, 14)
                 }
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .overlay {
                 if !isConnected {
                     ClaudeEmptyStateView(
@@ -56,7 +56,7 @@ struct CodeScheduledTasksSheet: View {
                     .disabled(!isConnected)
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .task(id: store.configurationVersion) {
             guard isConnected else { return }
             await store.observeScheduledTasks()

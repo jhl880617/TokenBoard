@@ -406,14 +406,14 @@ private actor CodeViewedImageCache {
 
     private let thumbCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 120
-        c.totalCostLimit = 32 * 1024 * 1024
+        c.countLimit = 240
+        c.totalCostLimit = 64 * 1024 * 1024
         return c
     }()
     private let fullCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 24
-        c.totalCostLimit = 48 * 1024 * 1024
+        c.countLimit = 60
+        c.totalCostLimit = 128 * 1024 * 1024
         return c
     }()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
@@ -425,29 +425,44 @@ private actor CodeViewedImageCache {
     }
 
     func cachedThumb(for key: String) -> UIImage? {
-        thumbCache.object(forKey: key as NSString)
+        if let hit = thumbCache.object(forKey: key as NSString) { return hit }
+        if let data = MediaDiskCache.shared.loadData(forKey: "code-thumb:\(key)"),
+           let decoded = UIImage(data: data) {
+            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+            thumbCache.setObject(decoded, forKey: key as NSString, cost: max(1, cost))
+            return decoded
+        }
+        return nil
     }
 
     func cachedFull(for key: String) -> UIImage? {
-        fullCache.object(forKey: key as NSString)
+        if let hit = fullCache.object(forKey: key as NSString) { return hit }
+        if let data = MediaDiskCache.shared.loadData(forKey: "code-full:\(key)")
+            ?? MediaDiskCache.shared.loadData(forKey: "code-raw:\(key)"),
+           let decoded = MediaDiskCache.downsample(data: data, maxPixelSize: 1600) ?? UIImage(data: data) {
+            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+            fullCache.setObject(decoded, forKey: key as NSString, cost: max(1, cost))
+            return decoded
+        }
+        return nil
     }
 
     func loadThumbnail(for item: CodeToolOutputImage) async -> UIImage? {
         let key = Self.cacheKey(for: item)
-        if let hit = thumbCache.object(forKey: key as NSString) { return hit }
+        if let hit = cachedThumb(for: key) { return hit }
         if let existing = inFlight[key] { return await existing.value }
 
         let task = Task<UIImage?, Never> {
-            let rawData = await Self.fetchRawData(for: item)
-            guard let rawData, !rawData.isEmpty else { return nil }
-            let thumb = await Task.detached(priority: .userInitiated) {
-                Self.downsample(data: rawData, maxPixelSize: 240)
+            guard let rawData = await Self.fetchRawData(for: item), !rawData.isEmpty else { return nil }
+            let compressed = await Task.detached(priority: .userInitiated) {
+                MediaDiskCache.compressedImageData(from: rawData, maxPixelSize: 320, jpegQuality: 0.76)
             }.value
-            if let thumb {
-                let cost = Int(thumb.size.width * thumb.size.height * thumb.scale * thumb.scale * 4)
-                self.storeThumb(thumb, cost: cost, for: key)
+            if let compressed {
+                let cost = Int(compressed.image.size.width * compressed.image.size.height * compressed.image.scale * compressed.image.scale * 4)
+                self.storeThumb(compressed.image, cost: cost, for: key)
+                MediaDiskCache.shared.saveData(compressed.data, forKey: "code-thumb:\(key)")
             }
-            return thumb
+            return compressed?.image
         }
         inFlight[key] = task
         let result = await task.value
@@ -457,18 +472,19 @@ private actor CodeViewedImageCache {
 
     func loadFullImage(for item: CodeToolOutputImage) async -> UIImage? {
         let key = Self.cacheKey(for: item)
-        if let hit = fullCache.object(forKey: key as NSString) { return hit }
+        if let hit = cachedFull(for: key) { return hit }
         guard let rawData = await Self.fetchRawData(for: item), !rawData.isEmpty else {
-            return thumbCache.object(forKey: key as NSString)
+            return cachedThumb(for: key)
         }
-        let img = await Task.detached(priority: .userInitiated) {
-            Self.downsample(data: rawData, maxPixelSize: 1600) ?? UIImage(data: rawData)
+        let compressed = await Task.detached(priority: .userInitiated) {
+            MediaDiskCache.compressedImageData(from: rawData, maxPixelSize: 1600, jpegQuality: 0.85)
         }.value
-        if let img {
-            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-            fullCache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+        if let compressed {
+            let cost = Int(compressed.image.size.width * compressed.image.size.height * compressed.image.scale * compressed.image.scale * 4)
+            fullCache.setObject(compressed.image, forKey: key as NSString, cost: max(1, cost))
+            MediaDiskCache.shared.saveData(compressed.data, forKey: "code-full:\(key)")
         }
-        return img ?? thumbCache.object(forKey: key as NSString)
+        return compressed?.image ?? cachedThumb(for: key)
     }
 
     private func storeThumb(_ img: UIImage, cost: Int, for key: String) {

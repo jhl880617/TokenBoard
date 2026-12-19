@@ -62,7 +62,7 @@ struct TokenBoardApp: App {
         return AppAppearance(rawValue: appearance)?.colorScheme
     }
 
-    init() { SharedStorage.migratePreferences(); BoardFont.register() }
+    init() { SharedStorage.migratePreferences(); BoardFont.register(); MediaDiskCache.shared.schedulePeriodicCleanup() }
 
     var body: some Scene {
         WindowGroup {

@@ -129,7 +129,7 @@ struct CodeNewSessionSheet: View {
                 .padding(.top, 8)
                 .padding(.bottom, 32)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("新建编程会话") {
                 AppHeaderSaveButton(
                     label: "创建会话",
@@ -140,7 +140,7 @@ struct CodeNewSessionSheet: View {
                 }
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .interactiveDismissDisabled(creating)
         .onChange(of: store.defaultEngine(project: selectedProjectID)) { _, _ in
             if followsDefault { selectDefaultEngine() }
@@ -377,7 +377,7 @@ struct CodeModelSelectionSheet: View {
                 .padding(.top, 8)
                 .padding(.bottom, 32)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("模型与思考", leadingLabel: "取消选择模型") {
                 AppHeaderSaveButton(label: "确认模型", canSave: canConfirm) {
                     confirmSelection()
@@ -403,7 +403,7 @@ struct CodeModelSelectionSheet: View {
         .presentationDetents([.medium, .large])
         .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
     }
 }
 

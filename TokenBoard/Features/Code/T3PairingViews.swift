@@ -93,7 +93,7 @@ struct T3PairingSheet: View {
                 Spacer(minLength: 0)
             }
             .padding(20)
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("连接 T3", leadingLabel: "取消配对") { EmptyView() }
             .fullScreenCover(isPresented: $showsScanner) {
                 GenericQRScannerSheet(
@@ -279,7 +279,7 @@ struct T3RouteEditorSheet: View {
                 Spacer(minLength: 0)
             }
             .padding(20)
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle(original == nil ? "添加线路" : "编辑线路")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -475,7 +475,7 @@ struct T3ConnectionCard: View {
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(item: $draft) { item in
             T3RouteEditorSheet(original: item.original) {
@@ -485,7 +485,7 @@ struct T3ConnectionCard: View {
             .presentationDetents([.medium])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
         .fullScreenCover(isPresented: $showsScanner) {
             GenericQRScannerSheet(

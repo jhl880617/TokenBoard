@@ -160,7 +160,7 @@ struct CodeGitControlsSheet: View {
                 .padding(.top, 14)
                 .padding(.bottom, 28)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationDestination(isPresented: $showsBranches) {
                 CodeGitBranchesView(store: store)
             }
@@ -203,7 +203,7 @@ struct CodeGitControlsSheet: View {
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(32)
         .presentationDragIndicator(.visible)
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
     }
 
     private var headerRow: some View {
@@ -452,7 +452,7 @@ struct CodeGitBranchesView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .navigationTitle("分支与工作树")
         .navigationBarTitleDisplayMode(.inline)
         .task {

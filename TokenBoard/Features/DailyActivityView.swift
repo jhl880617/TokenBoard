@@ -356,7 +356,7 @@ struct MonthlyUsageView: View {
             .presentationDetents([.large])
             .presentationCornerRadius(36)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
     }
 

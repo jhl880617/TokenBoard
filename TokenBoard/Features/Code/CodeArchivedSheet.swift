@@ -22,7 +22,7 @@ struct CodeArchivedSheet: View {
                     .padding(.vertical, 12)
                 }
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .overlay {
                 if !isConnected {
                     ClaudeEmptyStateView(
@@ -44,7 +44,7 @@ struct CodeArchivedSheet: View {
             }
             .appTitledHeader("已归档", leadingLabel: "关闭已归档") { EmptyView() }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .task {
             guard isConnected else { return }
             await store.loadArchivedSessions()

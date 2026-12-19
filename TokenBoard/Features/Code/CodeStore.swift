@@ -193,6 +193,7 @@ final class CodeStore {
     var diffError: String?
     var activeVcsStatus: T3VcsStatus?
     var isVcsStatusLoading = false
+    var regeneratingTitleSessionIDs: Set<String> = []
     var isRunningGitAction = false
     var gitActionProgress: String?
     var sessionError: String?
@@ -1414,6 +1415,13 @@ final class CodeStore {
             action: action,
             snoozedUntil: snoozedUntilISO
         )
+        await refreshAll()
+    }
+
+    func regenerateSessionTitle(id: String) async throws {
+        regeneratingTitleSessionIDs.insert(id)
+        defer { regeneratingTitleSessionIDs.remove(id) }
+        try await T3CodeBackend.shared.regenerateTitle(sessionId: id)
         await refreshAll()
     }
 
@@ -2723,6 +2731,8 @@ final class CodeStore {
         #if DEBUG
         if isDebugDemoMode { return }
         #endif
+        regeneratingTitleSessionIDs.insert(sid)
+        defer { regeneratingTitleSessionIDs.remove(sid) }
         do {
             try await T3CodeBackend.shared.regenerateTitle(sessionId: sid)
         } catch {

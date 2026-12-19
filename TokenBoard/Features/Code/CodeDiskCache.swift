@@ -34,6 +34,21 @@ actor CodeDiskCache {
     static let trimTargetBytes: Int64 = 160 * 1024 * 1024
     static let maxTimelineItemsPerSession = 600
 
+    static var baseCacheDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("TokenBoardCodeCache", isDirectory: true)
+    }
+
+    static func totalCacheSizeBytes() -> Int64 {
+        MediaDiskCache.directorySizeBytes(at: baseCacheDirectory)
+    }
+
+    static func clearAllCaches() {
+        let manager = FileManager.default
+        try? manager.removeItem(at: baseCacheDirectory)
+        try? manager.createDirectory(at: baseCacheDirectory, withIntermediateDirectories: true)
+    }
+
     private var rootDirectory: URL {
         let base = storageRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("TokenBoardCodeCache", isDirectory: true).appendingPathComponent(scope, isDirectory: true)

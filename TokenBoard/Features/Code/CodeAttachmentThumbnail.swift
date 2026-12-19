@@ -43,6 +43,18 @@ enum QuickLookPreviewCache {
         guard let data else { return nil }
         return write(data: data, name: baseName, defaultExtension: finalExt)
     }
+
+    static func currentSizeBytes() -> Int64 {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenBoardQuickLook", isDirectory: true)
+        return MediaDiskCache.directorySizeBytes(at: url)
+    }
+
+    static func clearAll() {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenBoardQuickLook", isDirectory: true)
+        try? FileManager.default.removeItem(at: url)
+    }
 }
 
 struct IdentifiablePreviewImage: Identifiable {
@@ -278,6 +290,7 @@ typealias ZoomableImageCanvas = NativeZoomableImageView
 struct FullscreenImageViewer: View {
     let image: UIImage
     let title: String?
+    var isUpgradingHD: Bool = false
     let onDismiss: () -> Void
 
     @State private var showsChrome = true
@@ -401,6 +414,23 @@ struct FullscreenImageViewer: View {
                         .padding(.bottom, 42)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if isUpgradingHD && showsChrome && dismissProgress < 0.03 {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                        Text("正在加载高清原图…")
+                            .font(BoardFont.sans(12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial.opacity(0.85), in: Capsule(style: .continuous))
+                    .padding(.bottom, 34)
+                }
+                .transition(.opacity)
             }
         }
         .presentationBackground(.clear)

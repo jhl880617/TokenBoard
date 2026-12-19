@@ -210,7 +210,7 @@ struct MonthlyDetailSheet: View {
                     .navigationTitle("月度明细")
                 }
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

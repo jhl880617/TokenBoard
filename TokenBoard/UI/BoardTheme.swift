@@ -243,9 +243,10 @@ enum BoardPreference {
 enum BoardTheme {
     static let accent = Color(.displayP3, red: 185 / 255.0, green: 103 / 255.0, blue: 71 / 255.0)
     static let green = Color(red: 0.39, green: 0.51, blue: 0.43)
-    static let background = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1B / 255.0, alpha: 1) : UIColor(red: 0xF9 / 255.0, green: 0xF9 / 255.0, blue: 0xF7 / 255.0, alpha: 1) })
+    // 全 App 共享的分组页底色、卡片底色与分隔线（小组件 target 也引用此文件，因此色值定义在此处）
+    static let background = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0, alpha: 1) : UIColor(red: 0xF6 / 255.0, green: 0xF6 / 255.0, blue: 0xF6 / 255.0, alpha: 1) })
     static let card = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x28 / 255.0, green: 0x28 / 255.0, blue: 0x26 / 255.0, alpha: 1) : .white })
-    static let line = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x41 / 255.0, green: 0x41 / 255.0, blue: 0x3C / 255.0, alpha: 1) : UIColor(red: 0xE7 / 255.0, green: 0xE6 / 255.0, blue: 0xE2 / 255.0, alpha: 1) })
+    static let line = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x41 / 255.0, green: 0x41 / 255.0, blue: 0x3C / 255.0, alpha: 1) : UIColor(red: 0xE7 / 255.0, green: 0xE7 / 255.0, blue: 0xE7 / 255.0, alpha: 1) })
     static func number(_ size: CGFloat) -> Font { BoardFont.font(size) }
     static func quotaColor(remaining: Double) -> Color {
         switch QuotaLevel.forRemaining(remaining) {
@@ -293,7 +294,6 @@ struct CardSurface: ViewModifier {
         content
             .padding(padded ? 20 : 0)
             .background(BoardTheme.card, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .shadow(color: .black.opacity(0.02), radius: 4, y: 1)
     }
 }
 

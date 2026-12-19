@@ -12,8 +12,7 @@ struct ClaudeReplicaRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var dragProgress: CGFloat?
-    @State private var isAnimatingSidebar = false
+    @State private var sidebarMotion = ClaudeSidebarMotion()
     @State private var isClosingSidebarForNavigation = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @State private var handledStartupFocus = false
@@ -38,6 +37,7 @@ struct ClaudeReplicaRootView: View {
     @AppStorage("tokenboard.onboarding.inProgress") private var onboardingInProgress = false
 
     @State private var dockMenuTab: ClaudeDockTab?
+    @State private var dockSelectionTriggers: [ClaudeDockTab: Int] = [:]
     @State private var dockBarVisualHeight: CGFloat = 0
     @State private var codeSessionReturnStack: [String] = []
     @Namespace private var dockSelectionNamespace
@@ -85,10 +85,10 @@ struct ClaudeReplicaRootView: View {
         }
         .onChange(of: isTrackingDrag) { _, isTracking in
             // 触摸被系统中断时回到已确认的开合位置；延后一拍避免抢在 DragGesture.onEnded 前把侧栏弹回。
-            guard store.isSidebarOpen, !isTracking, dragProgress != nil else { return }
+            guard store.isSidebarOpen, !isTracking, sidebarMotion.dragProgress != nil else { return }
             Task { @MainActor in
                 await Task.yield()
-                if store.isSidebarOpen, !isTrackingDrag, dragProgress != nil {
+                if store.isSidebarOpen, !isTrackingDrag, sidebarMotion.dragProgress != nil {
                     setSidebar(open: store.isSidebarOpen)
                 }
             }
@@ -299,7 +299,7 @@ struct ClaudeReplicaRootView: View {
         if let idx = args.firstIndex(of: "--claude-drag-progress"),
            idx + 1 < args.count,
            let value = Double(args[idx + 1]) {
-            dragProgress = min(1, max(0, value))
+            sidebarMotion.dragProgress = min(1, max(0, value))
         }
         if args.contains("--claude-project-editor") {
             store.projectEditor = ClaudeProjectEditorRequest(project: nil)
@@ -577,15 +577,23 @@ struct ClaudeReplicaRootView: View {
                     ZStack {
                         if isSelected {
                             Capsule(style: .continuous)
-                                .fill(ClaudePalette.composerPlusFill)
-                                .frame(width: 76, height: 44)
+                                .fill(Color(uiColor: UIColor { traits in
+                                    traits.userInterfaceStyle == .dark
+                                        ? UIColor(red: 0x35 / 255.0, green: 0x35 / 255.0, blue: 0x31 / 255.0, alpha: 1)
+                                        : UIColor(red: 242 / 255.0, green: 242 / 255.0, blue: 242 / 255.0, alpha: 1)
+                                }))
+                                .frame(width: 67.5, height: 43.5)
                                 .matchedGeometryEffect(id: "dock.selection", in: dockSelectionNamespace)
                         }
-                        dockIcon(for: tab, selected: isSelected)
-                            .scaleEffect(isSelected ? 1.0 : 0.93)
+                        ClaudeDockIconView(
+                            tab: tab,
+                            selected: isSelected,
+                            trigger: dockSelectionTriggers[tab, default: 0],
+                            reduceMotion: reduceMotion
+                        )
                     }
-                    .frame(width: 80, height: 46)
-                    .contentShape(Capsule(style: .continuous))
+                    .frame(width: 84, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .simultaneousGesture(
@@ -597,31 +605,18 @@ struct ClaudeReplicaRootView: View {
                         }
                     }
                 )
-                .frame(maxWidth: .infinity)
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
         .padding(.top, 4)
+        .padding(.bottom, 0)
+        .offset(y: 3.5)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
         }
-        .padding(.bottom, -6)
         .background(ClaudePalette.canvas.ignoresSafeArea(edges: .bottom))
-    }
-
-    @ViewBuilder
-    private func dockIcon(for tab: ClaudeDockTab, selected: Bool) -> some View {
-        let color = selected ? ClaudePalette.ink : ClaudePalette.mutedInk.opacity(0.68)
-        let iconSize: CGFloat = tab == .code ? 22 : 21
-        Image(tab.dockAssetName)
-            .renderingMode(.template)
-            .resizable()
-            .scaledToFit()
-            .frame(width: iconSize, height: iconSize)
-            .frame(width: 26, height: 26)
-            .foregroundStyle(color)
     }
 
     private func selectDockTab(_ tab: ClaudeDockTab) {
@@ -631,6 +626,7 @@ struct ClaudeReplicaRootView: View {
             }
         }
         ClaudeHaptics.impact()
+        dockSelectionTriggers[tab, default: 0] += 1
         isComposerFocused = false
         isProjectSearching = false
         isCodeSearching = false
@@ -651,8 +647,11 @@ struct ClaudeReplicaRootView: View {
         let tabs = visibleDockTabs
         let tabCount = max(1, tabs.count)
         let tabIndex = tabs.firstIndex(of: tab) ?? 0
-        let availableWidth = max(1, viewportWidth - 32)
-        let tabCenterX = 16 + availableWidth * (CGFloat(tabIndex) + 0.5) / CGFloat(tabCount)
+        let itemWidth: CGFloat = 84
+        let itemSpacing: CGFloat = 0
+        let totalDockWidth = CGFloat(tabCount) * itemWidth + CGFloat(max(0, tabCount - 1)) * itemSpacing
+        let dockLeading = max(0, (viewportWidth - totalDockWidth) / 2)
+        let tabCenterX = dockLeading + CGFloat(tabIndex) * (itemWidth + itemSpacing) + itemWidth / 2
         let leadingPadding = min(max(16, tabCenterX - 42), max(16, viewportWidth - menuWidth - 16))
 
         ZStack(alignment: .bottomLeading) {
@@ -842,19 +841,40 @@ struct ClaudeReplicaRootView: View {
         }
         var instant = Transaction()
         instant.disablesAnimations = true
+        let startProgress = sidebarMotion.progress(isOpen: store.isSidebarOpen)
+        let targetProgress: CGFloat = open ? 1 : 0
+        let shouldAnimate = !reduceMotion && (store.isSidebarOpen != open || sidebarMotion.dragProgress != nil)
+        sidebarMotion.generation &+= 1
+        let animationGeneration = sidebarMotion.generation
         withTransaction(instant) {
             action()
+            if shouldAnimate {
+                // 先锁定视觉进度到当前值，再无动画切换业务状态（避免键盘安全区/搜索收起/列表状态跟着弹簧一起跳）。
+                sidebarMotion.dragProgress = startProgress
+                sidebarMotion.isAnimating = true
+            } else {
+                sidebarMotion.dragProgress = nil
+                sidebarMotion.isAnimating = false
+            }
+            store.isSidebarOpen = open
         }
-        let animation: Animation? = reduceMotion ? nil : .interpolatingSpring(
+        guard shouldAnimate else {
+            completion()
+            return
+        }
+        let animation = Animation.interpolatingSpring(
             duration: 0.22, bounce: 0, initialVelocity: initialVelocity
         )
-        let shouldAnimate = animation != nil && (store.isSidebarOpen != open || dragProgress != nil)
-        if shouldAnimate { isAnimatingSidebar = true }
         withAnimation(animation, completionCriteria: .removed) {
-            store.isSidebarOpen = open
-            dragProgress = nil
+            sidebarMotion.dragProgress = targetProgress
         } completion: {
-            isAnimatingSidebar = false
+            guard sidebarMotion.generation == animationGeneration else { return }
+            var finish = Transaction()
+            finish.disablesAnimations = true
+            withTransaction(finish) {
+                sidebarMotion.dragProgress = nil
+                sidebarMotion.isAnimating = false
+            }
             completion()
         }
     }
@@ -863,11 +883,6 @@ struct ClaudeReplicaRootView: View {
         GeometryReader { geo in
             let viewportWidth = geo.size.width
             let sidebarWidth = viewportWidth * 0.762
-            let progress = dragProgress ?? (store.isSidebarOpen ? 1 : 0)
-            let sidebarOffset = sidebarWidth * progress
-            let sidebarShade = 0.33 * (1 - max(0, (progress - 0.52) / 0.48))
-            let paneWash = 0.60 * max(0, (progress - 0.45) / 0.55)
-            let paneShape = RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
             let chatFromRecent = store.mode == .chat && store.returnPage == .recent
             let usesSharedConversationControls = chatFromRecent &&
                 (store.activeSessionId != nil || !store.messages.isEmpty)
@@ -879,27 +894,29 @@ struct ClaudeReplicaRootView: View {
                     ClaudePalette.sidebar.ignoresSafeArea()
                     ClaudeSidebarView(store: store, onNavigate: closeSidebarAndNavigate)
                     .frame(width: sidebarWidth)
-                    Color.black.opacity(sidebarShade)
+                    Color.black
                         .ignoresSafeArea()
+                        .modifier(ClaudeSidebarShadeLayer(
+                            motion: sidebarMotion,
+                            isOpen: store.isSidebarOpen
+                        ))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                .modifier(ClaudeSidebarReveal(offset: sidebarOffset))
+                .modifier(ClaudeSidebarReveal(
+                    motion: sidebarMotion,
+                    isOpen: store.isSidebarOpen,
+                    sidebarWidth: sidebarWidth
+                ))
                 .allowsHitTesting(store.isSidebarOpen)
                 .accessibilityHidden(!store.isSidebarOpen)
 
                 pageLayers(
-                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets, progress: progress,
+                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets,
                     chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
                 )
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
-                    .modifier(ClaudePaneCornerMask(
-                        active: isAnimatingSidebar || progress > 0.001,
-                        shadowOpacity: Double(0.05 * progress),
-                        topInset: geo.safeAreaInsets.top,
-                        bottomInset: geo.safeAreaInsets.bottom
-                    ))
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
                             dockQuickMenuOverlay(for: menuTab, viewportWidth: viewportWidth)
@@ -919,13 +936,6 @@ struct ClaudeReplicaRootView: View {
                         }
                     }
                     .accessibilityHidden(store.isSidebarOpen)
-                    .overlay {
-                        paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
-                            .padding(.top, -geo.safeAreaInsets.top)
-                            .padding(.bottom, -geo.safeAreaInsets.bottom)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
                     .contentShape(Rectangle())
                     .gesture(pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth))
                     .background {
@@ -948,14 +958,19 @@ struct ClaudeReplicaRootView: View {
                     }
                     .allowsHitTesting(!isClosingSidebarForNavigation)
                     .modifier(ClaudeReturnHitTesting(motion: returnMotion))
-                    .geometryGroup()
-                    .offset(x: sidebarOffset)
+                    .modifier(ClaudeSidebarPaneTransform(
+                        motion: sidebarMotion,
+                        isOpen: store.isSidebarOpen,
+                        sidebarWidth: sidebarWidth,
+                        topInset: geo.safeAreaInsets.top,
+                        bottomInset: geo.safeAreaInsets.bottom
+                    ))
             }
             .coordinateSpace(name: viewportSpace)
         }
     }
 
-    private func pageLayers(viewportWidth: CGFloat, insets: EdgeInsets, progress: CGFloat,
+    private func pageLayers(viewportWidth: CGFloat, insets: EdgeInsets,
                             chatFromRecent: Bool, usesSharedConversationControls: Bool) -> some View {
         let stack = pageStack
         return ZStack {
@@ -1009,7 +1024,8 @@ struct ClaudeReplicaRootView: View {
                     .modifier(ClaudeReturnTransform(
                         motion: returnMotion,
                         width: viewportWidth,
-                        sidebarProgress: progress,
+                        sidebarMotion: sidebarMotion,
+                        isSidebarOpen: store.isSidebarOpen,
                         isFront: front,
                         isBehindFront: behindFront,
                         isPushing: isPushing,
@@ -1038,9 +1054,16 @@ struct ClaudeReplicaRootView: View {
                     settleReturn(to: completed ? destination : nil, width: viewportWidth, projectedOffset: projected)
                 }
             } else {
-                dragProgress = min(1, max(0, translation / sidebarWidth))
+                let distance = max(1, sidebarWidth)
+                let currentProgress = min(1, max(0, translation / distance))
+                sidebarMotion.dragProgress = currentProgress
                 if phase != .changed {
-                    setSidebar(open: phase == .ended && projected >= sidebarWidth * 0.32)
+                    let shouldOpen = phase == .ended && projected >= sidebarWidth * 0.32
+                    let targetProgress: CGFloat = shouldOpen ? 1 : 0
+                    let remaining = (targetProgress - currentProgress) * distance
+                    let velocityX = (projected - translation) / 0.15
+                    let velocity = abs(remaining) > 1 ? velocityX / remaining : 0
+                    setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
                 }
             }
         }
@@ -1103,18 +1126,74 @@ struct ClaudeReplicaRootView: View {
                 let x = value.translation.width
                 let isHorizontal = abs(x) > abs(value.translation.height)
                 let isMovingTowardDrawer = startsOpen ? x < 0 : x > 0
-                guard dragProgress != nil || (isHorizontal && isMovingTowardDrawer) else { return }
-                dragProgress = min(1, max(0, startProgress + x / distance))
+                guard sidebarMotion.dragProgress != nil || (isHorizontal && isMovingTowardDrawer) else { return }
+                sidebarMotion.dragProgress = min(1, max(0, startProgress + x / distance))
             }
             .onEnded { value in
-                guard let dragProgress else { return }
+                guard let currentProgress = sidebarMotion.dragProgress else { return }
                 let projectedProgress = startProgress + value.predictedEndTranslation.width / distance
                 let shouldOpen = projectedProgress >= threshold
                 let targetProgress: CGFloat = shouldOpen ? 1 : 0
-                let remaining = (targetProgress - dragProgress) * distance
+                let remaining = (targetProgress - currentProgress) * distance
                 let velocity = abs(remaining) > 1 ? value.velocity.width / remaining : 0
                 setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
             }
+    }
+}
+
+// 只在侧栏与转场修饰器内读取进度，避免手势每一帧触发根视图、列表与会话内容重建。
+@Observable
+private final class ClaudeSidebarMotion {
+    var dragProgress: CGFloat?
+    var isAnimating: Bool = false
+    @ObservationIgnored var generation: Int = 0
+
+    func progress(isOpen: Bool) -> CGFloat {
+        dragProgress ?? (isOpen ? 1 : 0)
+    }
+}
+
+private struct ClaudeSidebarShadeLayer: ViewModifier {
+    let motion: ClaudeSidebarMotion
+    let isOpen: Bool
+
+    func body(content: Content) -> some View {
+        let progress = motion.progress(isOpen: isOpen)
+        // 从 0→1 线性轻柔退去，避免旧版在 0~0.52 长时间压着 0.33 纯黑遮罩、快速呼出时出现“先黑后白”闪烁。
+        let shade = 0.08 * max(0, 1 - progress)
+        content.opacity(Double(shade))
+    }
+}
+
+private struct ClaudeSidebarPaneTransform: ViewModifier {
+    let motion: ClaudeSidebarMotion
+    let isOpen: Bool
+    let sidebarWidth: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    func body(content: Content) -> some View {
+        let progress = motion.progress(isOpen: isOpen)
+        let sidebarOffset = sidebarWidth * progress
+        let paneWash = 0.60 * max(0, (progress - 0.45) / 0.55)
+        let paneShape = RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
+
+        content
+            .modifier(ClaudePaneCornerMask(
+                active: motion.isAnimating || progress > 0.001,
+                shadowOpacity: Double(0.12 * progress),
+                topInset: topInset,
+                bottomInset: bottomInset
+            ))
+            .overlay {
+                paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
+                    .padding(.top, -topInset)
+                    .padding(.bottom, -bottomInset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .geometryGroup()
+            .offset(x: sidebarOffset)
     }
 }
 
@@ -1161,7 +1240,8 @@ private struct ClaudeRootReturnBackdrop: ViewModifier {
 private struct ClaudeReturnTransform: ViewModifier {
     let motion: ClaudeReturnMotion
     let width: CGFloat
-    let sidebarProgress: CGFloat
+    let sidebarMotion: ClaudeSidebarMotion
+    let isSidebarOpen: Bool
     let isFront: Bool
     let isBehindFront: Bool
     var isPushing: Bool = false
@@ -1171,12 +1251,13 @@ private struct ClaudeReturnTransform: ViewModifier {
 
     func body(content: Content) -> some View {
         let progress = motion.progress(in: width)
+        let sidebarProgress = isFront ? sidebarMotion.progress(isOpen: isSidebarOpen) : 0
         let isSettling = motion.isSettling
         let active = isFront && (isPushing || isSettling || motion.offset > 0.5 || sidebarProgress > 0.001)
         let shadowStrength: CGFloat = isFront
             ? (isPushing || isSettling ? 1 : (motion.offset > 0.5 ? min(1, motion.offset / 22) : 0))
             : 0
-        let shadowOpacity = isFront ? Double(active ? max(0.05 * sidebarProgress, 0.22 * shadowStrength) : 0) : 0
+        let shadowOpacity = isFront ? Double(active ? max(0.12 * sidebarProgress, 0.22 * shadowStrength) : 0) : 0
         let offsetX: CGFloat = if isFront {
             motion.offset
         } else if isBehindFront && parallax {
@@ -1353,15 +1434,13 @@ private struct ClaudeRecentConversationAccessory: View, Animatable {
     }
 }
 
-private struct ClaudeSidebarReveal: AnimatableModifier {
-    var offset: CGFloat
-
-    var animatableData: CGFloat {
-        get { offset }
-        set { offset = newValue }
-    }
+private struct ClaudeSidebarReveal: ViewModifier {
+    let motion: ClaudeSidebarMotion
+    let isOpen: Bool
+    let sidebarWidth: CGFloat
 
     func body(content: Content) -> some View {
+        let offset = sidebarWidth * motion.progress(isOpen: isOpen)
         content.opacity(Double(min(1, max(0, offset / ClaudePalette.sidebarFadeDistance))))
     }
 }
@@ -1549,5 +1628,101 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     }
 }
+
+private struct ClaudeDockIconKeyframe {
+    var scale: CGFloat = 1
+    var yOffset: CGFloat = 0
+    var rotationDegrees: Double = 0
+}
+
+private struct ClaudeDockIconView: View {
+    let tab: ClaudeDockTab
+    let selected: Bool
+    let trigger: Int
+    let reduceMotion: Bool
+
+    var body: some View {
+        let iconSize: CGFloat = tab == .code ? 23 : 22
+        let baseIcon = ZStack {
+            Image(tab.dockLinearAssetName)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .foregroundStyle(ClaudePalette.mutedInk.opacity(0.68))
+                .opacity(selected ? 0 : 1)
+                .scaleEffect(selected ? 0.82 : 1)
+
+            Image(tab.dockAssetName)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .foregroundStyle(ClaudePalette.heroDark)
+                .opacity(selected ? 1 : 0)
+                .scaleEffect(selected ? 1 : 0.82)
+        }
+        .frame(width: 24, height: 24)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.78), value: selected)
+
+        if reduceMotion {
+            baseIcon
+        } else {
+            baseIcon.keyframeAnimator(
+                initialValue: ClaudeDockIconKeyframe(),
+                trigger: trigger
+            ) { content, value in
+                content
+                    .scaleEffect(value.scale)
+                    .offset(y: value.yOffset)
+                    .rotationEffect(.degrees(value.rotationDegrees))
+            } keyframes: { _ in
+                let minScale: CGFloat = switch tab {
+                case .chat: 0.84
+                case .projects: 0.86
+                case .code: 0.80
+                case .usage: 0.86
+                }
+                let peakScale: CGFloat = switch tab {
+                case .chat: 1.13
+                case .projects: 1.09
+                case .code: 1.14
+                case .usage: 1.10
+                }
+                let dropY: CGFloat = switch tab {
+                case .chat: 0
+                case .projects: 2.5
+                case .code: 0
+                case .usage: 3.0
+                }
+                let liftY: CGFloat = switch tab {
+                case .chat: 0
+                case .projects: -2.5
+                case .code: 0
+                case .usage: -2.0
+                }
+                let tiltA: Double = tab == .chat ? -7 : 0
+                let tiltB: Double = tab == .chat ? 3.5 : 0
+
+                KeyframeTrack(\.scale) {
+                    SpringKeyframe(minScale, duration: 0.08, spring: .snappy)
+                    SpringKeyframe(peakScale, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(1.0, duration: 0.22, spring: .smooth)
+                }
+                KeyframeTrack(\.yOffset) {
+                    SpringKeyframe(dropY, duration: 0.08, spring: .snappy)
+                    SpringKeyframe(liftY, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
+                }
+                KeyframeTrack(\.rotationDegrees) {
+                    SpringKeyframe(tiltA, duration: 0.10, spring: .snappy)
+                    SpringKeyframe(tiltB, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
+                }
+            }
+        }
+    }
+}
+
 
 

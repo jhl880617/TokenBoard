@@ -288,7 +288,7 @@ struct ModelPricingView: View {
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(36)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
     }
 
@@ -817,7 +817,7 @@ private struct ModelPriceEditorSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .foregroundStyle(ClaudePalette.ink)
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle(draft.isNew ? "设置模型价格" : "编辑自定义价格")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -834,7 +834,7 @@ private struct ModelPriceEditorSheet: View {
                 .sharedBackgroundVisibility(.hidden)
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .onAppear {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--claude-pricing-picker-demo") {
@@ -849,7 +849,7 @@ private struct ModelPriceEditorSheet: View {
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(36)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
     }
 
@@ -1041,7 +1041,7 @@ private struct ModelLibraryPickerSheet: View {
                     }
                 }
             }
-            .background(ClaudePalette.canvas)
+            .background(ClaudePalette.groupedBackground)
             .navigationTitle("从价格库选择")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1052,6 +1052,6 @@ private struct ModelLibraryPickerSheet: View {
                 }
             }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
     }
 }

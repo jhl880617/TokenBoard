@@ -54,7 +54,7 @@ struct BalanceSourcesSheet: View {
                             .padding(.top, 12)
                             .padding(.bottom, 32)
                     }
-                    .background(ClaudePalette.canvas.ignoresSafeArea())
+                    .background(ClaudePalette.groupedBackground.ignoresSafeArea())
                     .appTitledHeader("余额与订阅来源") {
                         AppHeaderCircleButton(glyph: .plus, label: "新增来源") { showsEditor = true }
                     }
@@ -80,7 +80,7 @@ struct BalanceSourcesSheet: View {
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
-            .presentationBackground(ClaudePalette.canvas)
+            .presentationBackground(ClaudePalette.groupedBackground)
         }
         .confirmationDialog(
             "删除来源？",
@@ -636,7 +636,7 @@ private struct BalanceSourceEditorSheet: View {
                 .padding(.bottom, 28)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .appTitledHeader("添加余额与订阅", leadingLabel: "取消") {
                 AppHeaderSaveButton(label: "保存来源", canSave: canSave, saving: isSaving) {
                     Task { await save() }

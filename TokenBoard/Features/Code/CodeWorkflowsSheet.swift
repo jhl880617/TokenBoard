@@ -73,7 +73,7 @@ struct CodeWorkflowsSheet: View {
                     .padding(.bottom, 28)
                 }
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .overlay {
                 if !isConnected {
                     ClaudeEmptyStateView(
@@ -345,7 +345,7 @@ struct CodeWorkflowsSheet: View {
                 }
                 .padding(16)
             }
-            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle("工作流详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

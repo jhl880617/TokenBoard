@@ -6,13 +6,15 @@ import UIKit
 enum ClaudePalette {
     static let paneCornerRadius: CGFloat = 56
     static let sidebarFadeDistance: CGFloat = 16
-    static let canvas = adaptive(0xF9F9F7, 0x1C1C1B)
+    static let canvas = adaptive(0xFFFFFF, 0x1C1C1B)
+    static let groupedBackground = BoardTheme.background
+    static let softCard = adaptive(0xF6F6F6, 0x262624)
     static let sidebar = adaptive(0xF3F3F0, 0x181817)
     static let searchBackground = adaptive(0xF6F6F4, 0x212120)
     static let searchField = adaptive(0xFAFAFA, 0x2D2D2B)
     static let searchFieldBorder = adaptive(0xE7E7E7, 0x41413D)
-    static let surface = adaptive(0xFFFFFF, 0x282826)
-    static let border = adaptive(0xE6E4DF, 0x45453F)
+    static let surface = BoardTheme.card
+    static let border = adaptive(0xEAEAE8, 0x45453F)
     static let ink = adaptive(0x191918, 0xF2F1ED)
     static let secondaryInk = adaptive(0x6E6D68, 0xA9A8A1)
     static let tertiaryInk = adaptive(0x8E8C86, 0x7A7872)
@@ -31,15 +33,15 @@ enum ClaudePalette {
     // 图标墨色只留一个：以前 composeInk/moreInk 各是一个近黑色，并排放着就看得出一深一浅。
     static let composeInk = iconInk
     static let moreInk = iconInk
-    static let discDark = Color(red: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x22 / 255.0)         // #242422
-    static let heroDark = adaptive(0x1D1D1B, 0xF2F1ED)
-    static let composerBorder = adaptive(0xE3E1DA, 0x45433D)
-    static let composerPlusFill = adaptive(0xF0EFEC, 0x353531)
+    static let discDark = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0)         // #141413
+    static let heroDark = adaptive(0x141413, 0xF2F1ED)
+    static let composerBorder = adaptive(0xE5E5E3, 0x45433D)
+    static let composerPlusFill = adaptive(0xF3F3F1, 0x353531)
     static let disabledSendFill = adaptive(0xDFBEB0, 0x67493D)
     static let disabledSendArrow = Color(.sRGB, red: 236 / 255, green: 216 / 255, blue: 208 / 255)
     static let disabledSaveFill = adaptive(0x989896, 0x6E6E6C)
     static let disabledSaveCheck = adaptive(0x4B4B49, 0x262625)
-    static let separator = adaptive(0xE7E6E2, 0x41413C)
+    static let separator = BoardTheme.line
 
     static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in
@@ -1099,7 +1101,14 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         switch leading {
         case .menu(let action):
             ClaudeCircleIconButton(accessibilityLabel: "打开侧栏", action: action) {
-                ClaudeGlyph.menu.sized(17).foregroundStyle(ClaudePalette.iconInk)
+                VStack(alignment: .leading, spacing: 5) {
+                    Capsule(style: .continuous)
+                        .frame(width: 16, height: 1.6)
+                    Capsule(style: .continuous)
+                        .frame(width: 10, height: 1.6)
+                }
+                .foregroundStyle(ClaudePalette.iconInk)
+                .accessibilityHidden(true)
             }
         case .back(let action):
             ClaudeCircleIconButton(accessibilityLabel: "返回", action: action) {

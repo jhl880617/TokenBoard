@@ -9,6 +9,7 @@ enum ClaudeSettingsRoute: Hashable {
     case connectors
     case chatChannel
     case dockTabs
+    case storage
 }
 
 /// Chat 设置页面（个人资料、账单/TokenBoard、通知、隐私、在线检测与外观）。
@@ -62,10 +63,12 @@ struct ClaudeSettingsSheet: View {
                         ClaudeChatChannelPage(store: store, dashboardStore: dashboardStore)
                     case .dockTabs:
                         ClaudeDockTabsPage()
+                    case .storage:
+                        ClaudeStoragePage()
                     }
                 }
         }
-        .presentationBackground(ClaudePalette.canvas)
+        .presentationBackground(ClaudePalette.groupedBackground)
         .onAppear {
             if let initialRoute, navPath.isEmpty { navPath = [initialRoute] }
         }
@@ -141,7 +144,7 @@ struct ClaudeSettingsSheet: View {
             .padding(.top, 10)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .appTitledHeader("设置", leadingLabel: "关闭设置") {
             AppHeaderCircleButton(glyph: .info, label: "关于") { showAboutAlert = true }
         }
@@ -263,6 +266,13 @@ struct ClaudeSettingsSheet: View {
                 navPath.append(.dockTabs)
             } label: {
                 rowContent(icon: ClaudeGlyph.grid.image, title: "底部标签栏") { chevron }
+            }
+            .buttonStyle(.plain)
+            rowDivider
+            Button {
+                navPath.append(.storage)
+            } label: {
+                rowContent(icon: Image(systemName: "internaldrive"), title: "存储") { chevron }
             }
             .buttonStyle(.plain)
             rowDivider
@@ -455,7 +465,7 @@ struct ClaudeNotificationsPage: View {
             .padding(.top, 16)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("通知", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
@@ -514,7 +524,7 @@ struct ClaudePrivacyPage: View {
             .padding(.top, 16)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("隐私", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .confirmationDialog(
@@ -750,7 +760,7 @@ struct ClaudeFeaturesPage: View {
             .padding(.top, 14)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("功能", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
@@ -834,7 +844,7 @@ private struct ClaudeDockTabsPage: View {
             }
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("底部标签栏", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
@@ -987,7 +997,7 @@ struct ClaudeConnectorsPage: View {
             .padding(.top, 8)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("连接", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
@@ -1007,7 +1017,7 @@ struct ClaudeConnectorsPage: View {
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .presentationBackground(ClaudePalette.groupedBackground)
         }
     }
 
@@ -1372,7 +1382,7 @@ struct ClaudeChatChannelPage: View {
             .padding(.top, 8)
             .padding(.bottom, 36)
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
         .appTitledHeader("Chat 通道", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
     }
@@ -1745,5 +1755,212 @@ private struct ClaudeSettingsChevron: View {
     var body: some View {
         ClaudeGlyph.chevron.sized(ClaudeGlyph.Size.inline)
             .foregroundStyle(Color(red: 137 / 255.0, green: 135 / 255.0, blue: 130 / 255.0))
+    }
+}
+
+/// 本地缓存存储管理页面（参考 ChatGPT 存储页的简洁卡片结构，无云端配额）。
+private struct ClaudeStoragePage: View {
+    private enum ClearTarget: Identifiable {
+        case media
+        case code
+        case quickLook
+        case all
+        var id: Self { self }
+
+        var title: String {
+            switch self {
+            case .media: "清理图片与媒体缓存？"
+            case .code: "清理会话与列表缓存？"
+            case .quickLook: "清理临时预览缓存？"
+            case .all: "清理全部本地缓存？"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .media: "已缓存的预览图与高清原图会被移除，下次查看时将重新从 Mac 或网络加载。"
+            case .code: "离线会话列表和时间线快照会被移除，不会影响 Mac 上的真实对话数据。"
+            case .quickLook: "仅移除快速查看和音视频播放生成的临时文件。"
+            case .all: "将清空所有本地图片、会话快照和临时预览文件，不会删除 Mac 上的任何数据。"
+            }
+        }
+    }
+
+    @State private var mediaBytes: Int64 = 0
+    @State private var codeBytes: Int64 = 0
+    @State private var quickLookBytes: Int64 = 0
+    @State private var isCalculating = true
+    @State private var isClearing = false
+    @State private var pendingClear: ClearTarget?
+    @Environment(\.dismiss) private var dismiss
+
+    private let totalCapBytes: Int64 = MediaDiskCache.maxDiskBytes + CodeDiskCache.maxDiskBytes
+    private var totalBytes: Int64 { mediaBytes + codeBytes + quickLookBytes }
+    private var usageRatio: Double {
+        guard totalCapBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(totalBytes) / Double(totalCapBytes)))
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                // 顶部容量摘要与进度条
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(isCalculating ? "正在计算…" : "已用 \(MediaDiskCache.formattedSize(totalBytes))，上限 \(MediaDiskCache.formattedSize(totalCapBytes))")
+                            .font(BoardFont.sans(15.5, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Spacer(minLength: 0)
+                    }
+
+                    GeometryReader { proxy in
+                        let width = max(0, proxy.size.width)
+                        let fillWidth = totalBytes > 0 ? max(10, width * usageRatio) : 0
+                        ZStack(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(Color(uiColor: UIColor { traits in
+                                    traits.userInterfaceStyle == .dark
+                                        ? UIColor(white: 1, alpha: 0.12)
+                                        : UIColor(white: 0, alpha: 0.06)
+                                }))
+                            if fillWidth > 0 {
+                                Capsule(style: .continuous)
+                                    .fill(ClaudePalette.ink)
+                                    .frame(width: fillWidth)
+                            }
+                        }
+                    }
+                    .frame(height: 10)
+                    .animation(.smooth(duration: 0.28), value: usageRatio)
+                }
+                .padding(.horizontal, 6)
+
+                // 分组白卡（参考 ChatGPT 存储页样式）
+                VStack(spacing: 0) {
+                    storageRow(title: "图片与媒体", bytes: mediaBytes) {
+                        pendingClear = .media
+                    }
+                    ClaudeDivider(leading: 20, trailing: 20)
+                    storageRow(title: "会话与列表", bytes: codeBytes) {
+                        pendingClear = .code
+                    }
+                    ClaudeDivider(leading: 20, trailing: 20)
+                    storageRow(title: "临时预览", bytes: quickLookBytes) {
+                        pendingClear = .quickLook
+                    }
+                }
+                .claudeCard()
+
+                Button {
+                    ClaudeHaptics.impact()
+                    pendingClear = .all
+                } label: {
+                    HStack(spacing: 8) {
+                        if isClearing {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("清理全部缓存")
+                            .font(BoardFont.sans(15.5, weight: .medium))
+                            .foregroundStyle(totalBytes > 0 ? Color.red : ClaudePalette.mutedInk)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isClearing || totalBytes == 0)
+                .claudeCard()
+
+                Text("TokenBoard 仅保存本机缓存（无云端配额）。图片预览会自动压缩缓存，点击大图时按需加载高清原图；超出 1 GB 或 30 天未访问的缓存会在后台自动清理。")
+                    .font(BoardFont.sans(12))
+                    .foregroundStyle(ClaudePalette.mutedInk)
+                    .padding(.horizontal, 6)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 36)
+        }
+        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
+        .appTitledHeader("存储", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .task { await refreshSizes() }
+        .alert(
+            pendingClear?.title ?? "",
+            isPresented: Binding(
+                get: { pendingClear != nil },
+                set: { if !$0 { pendingClear = nil } }
+            )
+        ) {
+            Button("取消", role: .cancel) { pendingClear = nil }
+            Button("清理", role: .destructive) {
+                guard let target = pendingClear else { return }
+                pendingClear = nil
+                Task { await performClear(target) }
+            }
+        } message: {
+            Text(pendingClear?.message ?? "")
+        }
+    }
+
+    private func storageRow(title: String, bytes: Int64, action: @escaping () -> Void) -> some View {
+        Button {
+            ClaudeHaptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Text(title)
+                    .font(BoardFont.sans(16))
+                    .foregroundStyle(ClaudePalette.ink)
+                Spacer(minLength: 8)
+                Text(isCalculating ? "…" : MediaDiskCache.formattedSize(bytes))
+                    .font(BoardFont.sans(15.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .monospacedDigit()
+                ClaudeSettingsChevron()
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isClearing || bytes == 0)
+    }
+
+    private func refreshSizes() async {
+        isCalculating = true
+        let result = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64) in
+            let m = MediaDiskCache.shared.currentSizeBytes()
+            let c = CodeDiskCache.totalCacheSizeBytes()
+            let q = QuickLookPreviewCache.currentSizeBytes()
+            return (m, c, q)
+        }.value
+        mediaBytes = result.0
+        codeBytes = result.1
+        quickLookBytes = result.2
+        isCalculating = false
+    }
+
+    private func performClear(_ target: ClearTarget) async {
+        isClearing = true
+        defer { isClearing = false }
+        switch target {
+        case .media:
+            await MediaDiskCache.shared.clearAll()
+        case .code:
+            await Task.detached(priority: .utility) {
+                CodeDiskCache.clearAllCaches()
+            }.value
+        case .quickLook:
+            await Task.detached(priority: .utility) {
+                QuickLookPreviewCache.clearAll()
+            }.value
+        case .all:
+            await MediaDiskCache.shared.clearAll()
+            await Task.detached(priority: .utility) {
+                CodeDiskCache.clearAllCaches()
+                QuickLookPreviewCache.clearAll()
+            }.value
+        }
+        ClaudeHaptics.impact()
+        await refreshSizes()
     }
 }
