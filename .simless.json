@@ -1,0 +1,11 @@
+{
+  "appTarget" : "TokenBoard",
+  "device" : "iphone",
+  "kitDir" : "TokenBoard\/Simless",
+  "project" : "TokenBoard.xcodeproj",
+  "scheme" : "TokenBoard",
+  "sourceDirs" : [
+    "TokenBoard"
+  ],
+  "testTarget" : ""
+}

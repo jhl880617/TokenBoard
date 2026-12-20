@@ -1,6 +1,89 @@
 import Foundation
 import CryptoKit
 
+struct T3UsagePricingInfo: Codable, Sendable, Equatable {
+    let status: String?
+    let source: String?
+    let fetchedAt: String?
+    let knownModels: Int?
+}
+
+struct T3UnpricedModel: Codable, Sendable, Identifiable, Equatable {
+    let model: String
+    let provider: String?
+    let tokenCount: Int
+    let requestCount: Int
+
+    var id: String { model }
+}
+
+struct T3UsagePriceOverride: Codable, Sendable, Equatable {
+    var input: Double
+    var output: Double
+    var cacheRead: Double?
+    var cacheWrite: Double?
+
+    init(input: Double, output: Double, cacheRead: Double? = nil, cacheWrite: Double? = nil) {
+        self.input = input
+        self.output = output
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+    }
+
+    init?(_ json: CodeJSONValue) {
+        guard let input = json.field("inputCostPerMillionTokens")?.numberValue,
+              let output = json.field("outputCostPerMillionTokens")?.numberValue,
+              input.isFinite, output.isFinite, input >= 0, output >= 0 else { return nil }
+        let cacheRead = json.field("cacheReadCostPerMillionTokens")?.numberValue
+        let cacheWrite = json.field("cacheWriteCostPerMillionTokens")?.numberValue
+        if let cacheRead, !(cacheRead.isFinite && cacheRead >= 0) { return nil }
+        if let cacheWrite, !(cacheWrite.isFinite && cacheWrite >= 0) { return nil }
+        self.init(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
+    }
+
+    var jsonValue: CodeJSONValue {
+        var fields: [String: CodeJSONValue] = [
+            "inputCostPerMillionTokens": .double(input),
+            "outputCostPerMillionTokens": .double(output)
+        ]
+        if let cacheRead { fields["cacheReadCostPerMillionTokens"] = .double(cacheRead) }
+        if let cacheWrite { fields["cacheWriteCostPerMillionTokens"] = .double(cacheWrite) }
+        return .object(fields)
+    }
+}
+
+struct T3UsagePricingSettings: Sendable, Equatable {
+    var overrides: [String: T3UsagePriceOverride]
+    var aliases: [String: String]
+    var canEdit: Bool
+
+    init(overrides: [String: T3UsagePriceOverride] = [:], aliases: [String: String] = [:], canEdit: Bool) {
+        self.overrides = overrides
+        self.aliases = aliases
+        self.canEdit = canEdit
+    }
+
+    init(config: CodeJSONValue?, canEdit: Bool) {
+        let settings = config.flatMap(T3Mapping.settings)
+        var parsedOverrides: [String: T3UsagePriceOverride] = [:]
+        for (model, value) in settings?.t3Object("usagePriceOverrides") ?? [:] {
+            guard let override = T3UsagePriceOverride(value) else { continue }
+            parsedOverrides[model] = override
+        }
+        var parsedAliases: [String: String] = [:]
+        for (model, value) in settings?.t3Object("usageModelAliases") ?? [:] {
+            if let target = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                parsedAliases[model] = target
+            }
+        }
+        self.init(overrides: parsedOverrides, aliases: parsedAliases, canEdit: canEdit)
+    }
+
+    var customModels: [String] {
+        Array(Set(overrides.keys).union(aliases.keys)).sorted()
+    }
+}
+
 /// An index is built once for each shell/config revision and reused by both shell reads.
 struct T3ShellPresentation {
     let status: CodeHostStatus

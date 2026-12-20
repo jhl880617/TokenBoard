@@ -20,6 +20,11 @@ struct CodeSessionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsDiff = false
     @State private var showsGitControls = false
+    @State private var showsQuickCommitPushAlert = false
+    @State private var quickCommitMessageDraft = ""
+    @State private var gitToastMessage: String?
+    @State private var gitToastTask: Task<Void, Never>?
+    @State private var gitErrorMessage: String?
     @State private var showsCustomSnooze = false
     @State private var showsNewSession = false
     @State private var createdSessionID: String?
@@ -327,6 +332,34 @@ struct CodeSessionView: View {
                     .padding(.top, topInset + 54)
                     .padding(.horizontal, 16)
                     .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .top) {
+            if let statusText = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
+                let isBusy = store.isRunningGitAction
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        ClaudeGlyph.selectedCircle
+                            .sized(ClaudeGlyph.Size.inline)
+                            .foregroundStyle(ClaudePalette.statusGreen)
+                    }
+                    Text(statusText)
+                        .font(BoardFont.sans(13, weight: .medium))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(ClaudePalette.surface, in: Capsule())
+                .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                .padding(.top, topInset + (showsSearchBar ? 108 : 54))
+                .padding(.horizontal, 20)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .allowsHitTesting(false)
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
@@ -714,6 +747,26 @@ struct CodeSessionView: View {
                 showsDiff = true
             }
         }
+        .alert("提交并推送", isPresented: $showsQuickCommitPushAlert) {
+            TextField("提交说明（留空由 T3 自动生成）", text: $quickCommitMessageDraft)
+            Button("取消", role: .cancel) {}
+            Button("提交并推送") {
+                runQuickCommitPush(commitMessage: quickCommitMessageDraft)
+            }
+        } message: {
+            Text("将当前工作区全部改动提交并推送。填写说明可跳过自动生成；切后台/锁屏期间仅尽力保活约 30 秒。")
+        }
+        .alert(
+            "提交并推送失败",
+            isPresented: Binding(
+                get: { gitErrorMessage != nil },
+                set: { if !$0 { gitErrorMessage = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { gitErrorMessage = nil }
+        } message: {
+            Text(gitErrorMessage ?? "")
+        }
         .task(id: session?.cwd) {
             guard let cwd = session?.cwd, !cwd.isEmpty else { return }
             await store.refreshActiveVcsStatus(localOnly: true)
@@ -1059,7 +1112,8 @@ struct CodeSessionView: View {
 
                     Button {
                         ClaudeHaptics.impact()
-                        Task { _ = try? await store.runGitAction(.commitPush) }
+                        quickCommitMessageDraft = ""
+                        showsQuickCommitPushAlert = true
                     } label: {
                         Label("提交并推送", image: "ClaudeIconSend")
                     }
@@ -1190,6 +1244,26 @@ struct CodeSessionView: View {
             Task { await pinToBottom(proxy, animated: true) }
         } label: {
             ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
+        }
+    }
+
+    private func runQuickCommitPush(commitMessage: String) {
+        gitToastTask?.cancel()
+        gitToastMessage = nil
+        gitErrorMessage = nil
+        Task {
+            do {
+                let outcome = try await store.runGitAction(.commitPush, commitMessage: commitMessage)
+                gitToastMessage = outcome.summary
+                gitToastTask = Task {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    gitToastMessage = nil
+                }
+            } catch is CancellationError {
+            } catch {
+                gitErrorMessage = error.localizedDescription
+            }
         }
     }
 

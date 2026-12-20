@@ -137,7 +137,7 @@ class BalanceSourcesChecks(unittest.TestCase):
             conf = Path(directory)
             (conf / "liangxin.json").write_text(json.dumps({"url": "https://sub.example.com/api?token=abcdef123456"}), encoding="utf-8")
             store = BalanceSourceStore(conf)
-            pub = store.list_public(workbuddy_status_path=conf / "missing-wb.json")
+            pub = store.list_public()
             self.assertEqual(len(pub["sources"]), 1)
             self.assertEqual(pub["sources"][0]["id"], "liangxin")
             self.assertNotIn("abcdef123456", json.dumps(pub))

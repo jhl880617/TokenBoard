@@ -631,7 +631,7 @@ class ReconnectChecks(unittest.TestCase):
             subprocess.run(["swiftc", "-D", "DEBUG", "-D", "TOKENBOARD_SNAPSHOT_CHECKS",
                             root / "TokenBoard/Core/DashboardSnapshot.swift",
                             *(code / (name + ".swift") for name in
-                              ("CodeModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
+                              ("CodeModels", "T3GitModels", "T3Mapping", "T3Client", "T3CodeBackend", "T3MessageSubmission", "T3ThreadDelta", "T3WorkspaceFile", "T3RuntimeReply", "T3ScheduledTaskEdit", "T3ShellWire")),
                             root / "Tests/T3ReconnectChecks.swift", "-o", binary], check=True)
             for mode in ("race", "raceLate", "parallel", "protocol", "legacyUnicode", "hydrateRace", "asyncAnswers", "controls", "approvalRows", "queue", "shellDeltas", "bulk", "warmShellReplay", "warmShellUnchanged", "warmShellFallback",
                          "warmShellNoReceipt", "warmShellRejected", "warmShellCredential", "warmShellOld",

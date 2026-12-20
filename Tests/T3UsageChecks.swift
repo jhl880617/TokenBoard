@@ -105,7 +105,8 @@ private actor PartialProbe: SnapshotRepository {
                                "cacheCreationTokens": .int(counts[2]), "outputTokens": .int(counts[3]),
                                "reasoningTokens": .int(counts[4])]),
             "costSource": .string(cost == nil ? "unpriced" : "modelPriced"), "costUsd": .double(cost ?? 0),
-            "records": .int(partial ? 2 : 1), "unpricedRecords": .int(partial || cost == nil ? 1 : 0)
+            "records": .int(partial ? 2 : 1), "unpricedRecords": .int(partial || cost == nil ? 1 : 0),
+            "unpricedTokens": .int(partial || cost == nil ? counts[0] + counts[1] + counts[2] + counts[3] : 0)
         ])
     }
 
@@ -123,7 +124,13 @@ private actor PartialProbe: SnapshotRepository {
          {"status":"ok","fingerprint":{"provider":"claude","resolvedHomePath":"/sample/c/projects"}},
          {"status":"missing","fingerprint":{"provider":"grok","resolvedHomePath":"/sample/d"}}]
         """#)
-        return .object(["contractVersion": .int(6), "buckets": .array(buckets), "sources": sources])
+        let pricing = CodeJSONValue.object([
+            "status": .string("fresh"),
+            "source": .string("https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"),
+            "fetchedAt": .string("2026-12-20T14:36:27.994Z"),
+            "knownModels": .int(6671)
+        ])
+        return .object(["contractVersion": .int(6), "buckets": .array(buckets), "sources": sources, "pricing": pricing])
     }
 
     static func ledgerChecks() throws {
@@ -163,6 +170,9 @@ private actor PartialProbe: SnapshotRepository {
         precondition(day.models.compactMap(\.cacheWriteTokens).reduce(0,+) == 15)
         precondition(day.models.compactMap(\.reasoningTokens).reduce(0,+) == 13)
         precondition(day.estimatedCost == 0.625 && day.hasUnpricedModels && day.previousTokenCount == 5)
+        precondition(ledger.pricing?.status == "fresh" && ledger.pricing?.knownModels == 6671)
+        precondition(ledger.unpricedModels?.map(\.model) == ["model-a", "model-c"])
+        precondition(ledger.unpricedModels?.first?.tokenCount == 100 && ledger.unpricedModels?.first?.requestCount == 1)
         precondition(hour.tokenCount == 165 && hour.bucketTotals.count == 24 && hour.bucketTotals.reduce(0,+) == 165)
         precondition(hour.bucketTotals[0] == 5 && hour.bucketTotals[13] == 100 && hour.bucketTotals[22] == 50 && hour.bucketTotals[23] == 10)
         precondition(abs(hour.estimatedCost! - 0.635) < 0.000001)
@@ -201,12 +211,12 @@ private actor PartialProbe: SnapshotRepository {
         let remote = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [], balances: [],
             usage: [UsageSummary(period: .today, models: local)], dailyActivity: reference, monthlyActivity: reference)
         let result = ledger.merge(remote, accounts: [])
-        precondition(result.usageSummary(for: .today)?.tokenCount == 185)
-        precondition(result.usageOutsideT3(for: .today)?.tokenCount == 25)
+        precondition(result.usageSummary(for: .today)?.tokenCount == 169)
+        precondition(result.usageOutsideT3(for: .today)?.tokenCount == 9)
         precondition(result.t3Summary(for: .hours)?.tokenCount == 165)
-        precondition(result.dailyActivity?.days.last?.tokenCount == 185)
-        precondition(result.monthlyActivity?.days.last?.tokenCount == 185)
-        precondition(ledger.merge(result, accounts: []).usageSummary(for: .today)?.tokenCount == 185)
+        precondition(result.dailyActivity?.days.last?.tokenCount == 169)
+        precondition(result.monthlyActivity?.days.last?.tokenCount == 169)
+        precondition(ledger.merge(result, accounts: []).usageSummary(for: .today)?.tokenCount == 169)
     }
 
     static func dstChecks() throws {
@@ -262,7 +272,7 @@ private actor PartialProbe: SnapshotRepository {
         _ = await (normal.value, first, second)
         let calls = await backend.requests
         let quota = await backend.quotaCalls
-        precondition(calls.count == 6 && calls.filter { $0.t3Bool("awaitRefresh") == true }.count == 3 && quota == 1)
+        precondition(calls.count == 4 && calls.filter { $0.t3Bool("awaitRefresh") == true }.count == 2 && quota == 1)
         precondition(store.merge(with: nil)?.accounts.count == 1)
         await backend.setup(config, fail: true)
         await store.refresh(force: true, zone: zone)
@@ -279,7 +289,7 @@ private actor PartialProbe: SnapshotRepository {
         await store.refresh(zone: zone)
         try await Task.sleep(for: .milliseconds(70))
         let follow = await backend.requests
-        precondition(follow.count == 6 && follow.suffix(3).allSatisfy { $0.t3Bool("awaitRefresh") == true })
+        precondition(follow.count == 4 && follow.suffix(2).allSatisfy { $0.t3Bool("awaitRefresh") == true })
         precondition(store.merge(with: nil)?.usageSummary(for: .today)?.tokenCount == 2)
         let dashboardProbe = PartialProbe()
         let dashboard = DashboardStore(repository: dashboardProbe)

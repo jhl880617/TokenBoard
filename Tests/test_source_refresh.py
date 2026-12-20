@@ -130,9 +130,7 @@ class RefreshChecks(unittest.TestCase):
         fetch = Mock(side_effect=[good, {"id": "a", "remainingAmount": None}, {**good, "remainingAmount": 9}])
         other = Mock(return_value={"id": "b", "remainingAmount": 1})
         store = server.SnapshotSource(None, config_dir=self.source.config_dir)
-        with patch("native_server.native_account_sources", return_value={}), \
-                patch.object(store.source_store, "local_proxy_enabled", return_value=False), \
-                patch.object(store.source_store, "fetchers", return_value={"a": fetch, "b": other}) as jobs:
+        with patch.object(store.source_store, "fetchers", return_value={"a": fetch, "b": other}) as jobs:
             first = store.read()
             self.assertEqual(first["matchKeys"], [good["matchKey"]])
             self.assertNotIn("matchKey", first["balances"][0])

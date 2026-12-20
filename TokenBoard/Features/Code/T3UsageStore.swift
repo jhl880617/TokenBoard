@@ -193,6 +193,7 @@ private struct UsageRow: Sendable {
     let reasoning: Int
     let records: Int
     let unpriced: Int
+    let unpricedTokens: Int
     let cost: Double?
     var key: String { "t3:" + provider.id + ":" + model }
     var tokens: Int { input + output }
@@ -219,6 +220,11 @@ private struct UsageRow: Sendable {
         records = max(0, bucket.t3Int("records") ?? 0)
         let missing = bucket.t3String("costSource") == "unpriced"
         unpriced = missing ? max(1, records) : max(0, bucket.t3Int("unpricedRecords") ?? 0)
+        if let tokens = bucket.t3Int("unpricedTokens") {
+            unpricedTokens = max(0, tokens)
+        } else {
+            unpricedTokens = missing ? input + output : 0
+        }
         let usd = bucket.field("costUsd")?.numberValue
         cost = !missing && (records == 0 || unpriced < records) && usd?.isFinite == true ? usd : nil
     }
@@ -234,6 +240,8 @@ struct T3UsageLedger: Codable, Sendable {
     let drivers: Set<String>
     let origins: Set<String>
     let incomplete: Bool
+    let pricing: T3UsagePricingInfo?
+    let unpricedModels: [T3UnpricedModel]?
 
     init(plan: T3UsagePlan, config: CodeJSONValue, day: CodeJSONValue,
          today: [CodeJSONValue]?, rolling: CodeJSONValue? = nil) {
@@ -243,6 +251,19 @@ struct T3UsageLedger: Codable, Sendable {
         let firstDay = plan.day(plan.firstDay), lastDay = plan.day(plan.now)
         let days = day.t3Array("buckets").compactMap { UsageRow($0, sources: &sources) }
             .filter { $0.day >= firstDay && $0.day <= lastDay }
+        if let raw = day.field("pricing") {
+            pricing = T3UsagePricingInfo(status: raw.t3String("status"), source: raw.t3String("source"),
+                                         fetchedAt: raw.t3String("fetchedAt"), knownModels: raw.t3Int("knownModels"))
+        } else {
+            pricing = nil
+        }
+        let unpricedGroups = Dictionary(grouping: days.filter { $0.unpriced > 0 || $0.unpricedTokens > 0 }, by: \.model)
+        unpricedModels = unpricedGroups.map { model, items in
+            let providers = Array(Set(items.map(\.provider.name))).sorted()
+            return T3UnpricedModel(model: model, provider: providers.isEmpty ? nil : providers.joined(separator: " / "),
+                                   tokenCount: items.reduce(0) { $0 + $1.unpricedTokens },
+                                   requestCount: items.reduce(0) { $0 + $1.unpriced })
+        }.sorted { $0.tokenCount == $1.tokenCount ? $0.model < $1.model : $0.tokenCount > $1.tokenCount }
         drivers = sources.drivers
         origins = sources.origins
         let responses = [day] + (today ?? []) + [rolling].compactMap { $0 }
@@ -355,30 +376,19 @@ struct T3UsageLedger: Codable, Sendable {
         }
     }
 
-    private func overlaps(id: String, provider: String, origin: String?) -> Bool {
-        if id.hasPrefix("t3:") { return true }
-        if let origin {
-            let driver = String(origin.prefix { $0 != ":" })
-            if origin.contains(":"), origins.contains(where: { $0.hasPrefix(driver + ":") }) {
-                return origins.contains(origin)
-            }
-            return drivers.contains(driver)
-        }
-        // 老版 tbcode 没有采集源指纹，按规范驱动名兼容。独立 Chat 与余额来源不会按模型名误删。
-        return drivers.contains(UsageIdentity.driver(provider))
+    private static let directChatProviderID = "chat-direct"
+
+    private func keepsLocalModel(id: String, provider: String) -> Bool {
+        !id.hasPrefix("t3:") && provider == Self.directChatProviderID
     }
 
     func merge(_ base: DashboardSnapshot?, accounts: [ProviderAccount]) -> DashboardSnapshot {
         let usage = periods.map { t3 in
             guard let local = base?.usage.first(where: { $0.period == t3.period }) else { return t3 }
-            let extra = local.models.filter { !overlaps(id: $0.id, provider: $0.providerID, origin: $0.usageOrigin) }
+            let extra = local.models.filter { keepsLocalModel(id: $0.id, provider: $0.providerID) }
             var previous = t3.previousByProvider ?? [:]
-            let included = Set(extra.map(\.providerID))
-            let dropped = Set(local.models.map(\.providerID)).subtracting(included)
-            for (key, value) in local.previousByProvider ?? [:] where !dropped.contains(key) {
-                if included.contains(key) || !drivers.contains(UsageIdentity.driver(key)) {
-                    previous[key, default: 0] += value
-                }
+            for (key, value) in local.previousByProvider ?? [:] where key == Self.directChatProviderID {
+                previous[key, default: 0] += value
             }
             var result = t3
             result.models += extra
@@ -389,10 +399,7 @@ struct T3UsageLedger: Codable, Sendable {
         func independent(_ activity: DailyActivity?) -> DailyActivity? {
             guard let activity else { return nil }
             let days = activity.days.compactMap { day -> ActivityDay? in
-                let models = day.models.filter {
-                    day.date < daily.startDate || day.date > daily.endDate ||
-                        !overlaps(id: $0.id, provider: $0.providerID, origin: $0.usageOrigin)
-                }
+                let models = day.models.filter { keepsLocalModel(id: $0.id, provider: $0.providerID) }
                 return models.isEmpty ? nil : ActivityDay(date: day.date, models: models)
             }
             return DailyActivity(startDate: activity.startDate, endDate: activity.endDate, days: days)
@@ -421,6 +428,8 @@ final class T3UsageStore {
     private let directory: URL
     private var activeHost: String
     private var ledger: T3UsageLedger?
+    var pricingInfo: T3UsagePricingInfo? { ledger?.pricing }
+    var unpricedModels: [T3UnpricedModel] { ledger?.unpricedModels ?? [] }
     private var providerAccounts: [ProviderAccount] = []
     private var lastRefresh: Date?
     private var failed = false

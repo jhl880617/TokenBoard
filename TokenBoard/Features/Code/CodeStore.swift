@@ -1,6 +1,32 @@
 import Foundation
 import Observation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+
+/// 为提交/推送等流式 RPC 申请后台保活窗口，降低锁屏或切后台时被系统立刻挂起断开的概率。
+private final class GitBackgroundTaskToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+        lock.withLock { id = taskID }
+    }
+
+    func end() {
+        let taskID = lock.withLock { () -> UIBackgroundTaskIdentifier in
+            let current = id
+            id = .invalid
+            return current
+        }
+        guard taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+}
+#endif
 
 @Observable
 @MainActor
@@ -1456,7 +1482,13 @@ final class CodeStore {
         }
         isRunningGitAction = true
         gitActionProgress = "正在\(action.displayName)…"
+        #if canImport(UIKit)
+        let bgTask = GitBackgroundTaskToken(name: "tokenboard.git.\(action.rawValue)")
+        #endif
         defer {
+            #if canImport(UIKit)
+            bgTask.end()
+            #endif
             isRunningGitAction = false
             gitActionProgress = nil
         }

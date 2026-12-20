@@ -325,6 +325,49 @@ actor T3CodeBackend {
         return config
     }
 
+    func usagePricingSettings() async throws -> T3UsagePricingSettings {
+        let config = try await usageConfiguration()
+        return T3UsagePricingSettings(config: config, canEdit: T3Settings.scopes.contains("settings:write"))
+    }
+
+    /// 只提交本次改动的模型价格/映射；值为 nil 时向 T3 发送 null 删除对应条目。
+    func updateUsagePricing(
+        priceChanges: [String: T3UsagePriceOverride?],
+        aliasChanges: [String: String?]
+    ) async throws -> T3UsagePricingSettings {
+        guard !priceChanges.isEmpty || !aliasChanges.isEmpty else {
+            return try await usagePricingSettings()
+        }
+        try await ensureConnected()
+        await waitForInitialConfig()
+        guard let currentClient = client, config != nil else { throw T3CodeError.disconnected }
+        var patch: [String: CodeJSONValue] = [:]
+        if !priceChanges.isEmpty {
+            var values: [String: CodeJSONValue] = [:]
+            for (model, override) in priceChanges { values[model] = override?.jsonValue ?? .null }
+            patch["usagePriceOverrides"] = .object(values)
+        }
+        if !aliasChanges.isEmpty {
+            var values: [String: CodeJSONValue] = [:]
+            for (model, target) in aliasChanges { values[model] = target.map(CodeJSONValue.string) ?? .null }
+            patch["usageModelAliases"] = .object(values)
+        }
+        let response = try await call("server.updateSettings", payload: .object(["patch": .object(patch)]))
+        guard client === currentClient, var current = config?.objectValue else { throw T3CodeError.disconnected }
+        let updatedSettings = response.field("settings") ?? response
+        var fields = config.flatMap(T3Mapping.settings)?.objectValue ?? [:]
+        if let overrides = updatedSettings.field("usagePriceOverrides") {
+            fields["usagePriceOverrides"] = overrides
+        }
+        if let aliases = updatedSettings.field("usageModelAliases") {
+            fields["usageModelAliases"] = aliases
+        }
+        current["settings"] = .object(fields)
+        config = .object(current)
+        notifyShellObservers()
+        return T3UsagePricingSettings(config: .object(current), canEdit: T3Settings.scopes.contains("settings:write"))
+    }
+
     private func removeUsageAccountsObserver(token: UUID) {
         usageAccountsConsumers.removeValue(forKey: token)
     }

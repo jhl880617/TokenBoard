@@ -22,11 +22,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-if __package__:
-    from .quota_collectors import collect_workbuddy_status, iso_timestamp
-else:
-    from quota_collectors import collect_workbuddy_status, iso_timestamp
-
 HOME = Path.home()
 DEFAULT_CONF = Path(os.environ.get("TOKENBOARD_CONFIG_DIR", HOME / ".config/tokenboard"))
 
@@ -89,6 +84,23 @@ CNY_HOST_HINTS = (
     "volces.com",
     "hunyuan.cloud.tencent.com",
 )
+
+
+def iso_timestamp(value) -> str | None:
+    try:
+        if isinstance(value, str):
+            when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if when.tzinfo is None:
+                return None
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            when = datetime.fromtimestamp(value, timezone.utc)
+        else:
+            return None
+        if not 2002 <= when.year <= 2100:
+            return None
+        return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _normalized_port(parsed) -> int | None:
@@ -790,12 +802,14 @@ class BalanceSourceStore:
         with self._lock:
             return self._load_unlocked()
 
-    def _public_payload(self, doc: dict, *, workbuddy_status_path: Path | None = None) -> dict:
+    def _public_payload(self, doc: dict) -> dict:
         items = []
         for s in doc["sources"]:
             if not isinstance(s, dict):
                 continue
             kind = str(s.get("kind") or "")
+            if kind not in ("api_balance", "vpn_subscription"):
+                continue
             pub = {
                 "id": str(s.get("id") or ""),
                 "kind": kind,
@@ -818,24 +832,16 @@ class BalanceSourceStore:
                     "hasSecret": bool(s.get("url")),
                     "maskedSecret": _mask_url(s.get("url", "")),
                 })
-            elif kind == "local_proxy":
-                pub.update({"statusPath": s.get("statusPath") or ""})
             items.append(pub)
+        return {"sources": items}
 
-        wb_balance, _ = collect_workbuddy_status(status_path=workbuddy_status_path)
-        return {
-            "sources": items,
-            "detectedLocalProxy": wb_balance,
-        }
-
-    def list_public(self, *, workbuddy_status_path: Path | None = None) -> dict:
-        doc = self.load()
-        return self._public_payload(doc, workbuddy_status_path=workbuddy_status_path)
+    def list_public(self) -> dict:
+        return self._public_payload(self.load())
 
     def upsert(self, payload: dict) -> dict:
         kind = str(payload.get("kind") or "").strip()
-        if kind not in ("api_balance", "vpn_subscription", "local_proxy"):
-            raise ValueError("来源类型仅支持 api_balance、vpn_subscription 或 local_proxy")
+        if kind not in ("api_balance", "vpn_subscription"):
+            raise ValueError("来源类型仅支持 api_balance 或 vpn_subscription")
         name = str(payload.get("name") or "").strip()
         if not name or len(name) > 64:
             raise ValueError("请填写 1-64 字的来源名称")
@@ -848,7 +854,7 @@ class BalanceSourceStore:
             existing = dict(sources[existing_idx]) if existing_idx is not None else {}
 
             if not src_id:
-                prefix = "vpn" if kind == "vpn_subscription" else "api" if kind == "api_balance" else "proxy"
+                prefix = "vpn" if kind == "vpn_subscription" else "api"
                 src_id = f"{prefix}-{secrets.token_hex(4)}"
 
             entry: dict = {
@@ -883,8 +889,6 @@ class BalanceSourceStore:
                 if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
                     raise ValueError("请填写有效的 https:// 订阅链接")
                 entry["url"] = clean_url
-            elif kind == "local_proxy":
-                entry["statusPath"] = str(payload.get("statusPath") or existing.get("statusPath") or "").strip()
 
             if existing_idx is not None:
                 sources[existing_idx] = entry
@@ -901,13 +905,6 @@ class BalanceSourceStore:
             doc["sources"] = sources
             self._write(doc)
         return self._public_payload(doc)
-
-    def local_proxy_enabled(self) -> bool:
-        doc = self.load()
-        for item in doc.get("sources") or []:
-            if item.get("kind") == "local_proxy":
-                return bool(item.get("enabled", True))
-        return True
 
     def fetchers(self, *, opener=None):
         """一个配置对应一个采集任务，便于分别缓存、超时和重试。"""

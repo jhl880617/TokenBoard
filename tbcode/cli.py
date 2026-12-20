@@ -23,7 +23,6 @@ from balance_sources import BalanceSourceStore, probe_source  # noqa: E402
 from daemon_config import DaemonConfigStore, detect_lan_hostname, detect_lan_ipv4, detect_tailscale_info  # noqa: E402
 import native_server  # noqa: E402
 import pair_qr  # noqa: E402
-from remote_prices import RemotePriceCatalog  # noqa: E402
 import t3_pairing  # noqa: E402
 
 HOME = Path.home()
@@ -273,43 +272,6 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_usage(args: argparse.Namespace) -> int:
-    conf = _conf_dir()
-    source = native_server.build_default_source(conf)
-    snap = source.read()
-    if args.json:
-        print(json.dumps(snap, ensure_ascii=False, indent=2))
-        return 0
-    print(_color("1", "TokenBoard 本机用量概览"))
-    accounts = snap.get("accounts") or []
-    if accounts:
-        print(_color("36", "\n[订阅额度]"))
-        for acc in accounts:
-            wins = ", ".join(
-                f"{w.get('title')}: {round((1 - w['remaining']) * 100)}% 已用"
-                for w in (acc.get("windows") or [])
-                if isinstance(w.get("remaining"), (int, float)) and 0 <= w["remaining"] <= 1
-            )
-            print(f"  {acc.get('name')} ({acc.get('plan') or '订阅'}): {wins or '无窗口数据'}")
-    balances = snap.get("balances") or []
-    if balances:
-        print(_color("36", "\n[积分与余额]"))
-        for bal in balances:
-            sym = bal.get("currencySymbol") or ""
-            print(f"  {bal.get('name')}: {sym}{bal.get('value')} {bal.get('unit')} ({bal.get('caption')})")
-    target_period = {"today": "今日", "week": "本周", "month": "本月"}.get(args.period, "今日")
-    for block in snap.get("usage") or []:
-        if block.get("period") != target_period:
-            continue
-        models = block.get("models") or []
-        total_tok = sum(int(m.get("tokenCount") or 0) for m in models)
-        print(_color("36", f"\n[{target_period}用量] 总计 {total_tok:,} Tokens"))
-        for m in models[:15]:
-            cost = f"${m['estimatedCostUSD']:.4f}" if m.get("estimatedCostUSD") is not None else "价格待填写"
-            print(f"  {m.get('source', m.get('providerID')):<12} {m.get('name'):<30} {m.get('tokenCount'):>10,}  {cost}")
-    return 0
-
-
 def _cmd_sources(args: argparse.Namespace) -> int:
     conf = _conf_dir()
     store = BalanceSourceStore(conf)
@@ -319,9 +281,6 @@ def _cmd_sources(args: argparse.Namespace) -> int:
         print(_color("1", "已配置余额与订阅来源"))
         for item in data.get("sources") or []:
             print(f"  [{item.get('id')}] {item.get('kind'):<16} {item.get('name')}  ({item.get('maskedSecret') or '本地'})")
-        if data.get("detectedLocalProxy"):
-            lp = data["detectedLocalProxy"]
-            print(_color("32", f"  [自动探测本地反代] {lp.get('name')}: {lp.get('value')} {lp.get('unit')}"))
         return 0
     if act == "probe":
         if args.vpn_url:
@@ -362,19 +321,6 @@ def _cmd_sources(args: argparse.Namespace) -> int:
         updated = store.delete(args.source_id)
         print(json.dumps(updated, ensure_ascii=False, indent=2))
         return 0
-    return 1
-
-
-def _cmd_prices(args: argparse.Namespace) -> int:
-    conf = _conf_dir()
-    if args.prices_action == "sync":
-        cat = RemotePriceCatalog(conf)
-        res = cat.sync(force=True)
-        if res.get("providers"):
-            print(_color("32", f"官方价格同步完成：来源 {res.get('source')}，共 {res.get('modelCount')} 个模型，时间 {res.get('syncedAt')}"))
-            return 0
-        print(_color("33", "远端拉取失败，当前保留内置官方价格表与本地缓存。"))
-        return 1
     return 1
 
 
@@ -492,7 +438,7 @@ def _cmd_service(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tbcode", description="TokenBoard 零 GUI 本地守护命令行（用量与 Chat）")
+    p = argparse.ArgumentParser(prog="tbcode", description="TokenBoard 零 GUI 本地守护命令行（余额与 Chat）")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -522,12 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     pair.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     pair.set_defaults(func=_cmd_pair)
 
-    usage_p = sub.add_parser("usage", help="直接读取本机 CLI 用量与额度摘要")
-    usage_p.add_argument("--period", choices=["today", "week", "month"], default="today", help="汇总周期")
-    usage_p.add_argument("--json", action="store_true", help="以 JSON 格式输出完整快照")
-    usage_p.set_defaults(func=_cmd_usage)
-
-    src_p = sub.add_parser("sources", help="管理 API 余额、机场订阅与本地反代来源")
+    src_p = sub.add_parser("sources", help="管理 API 余额与机场订阅来源")
     src_sub = src_p.add_subparsers(dest="sources_action", required=True)
     src_list = src_sub.add_parser("list", help="列出已配置的余额来源")
     src_list.set_defaults(func=_cmd_sources)
@@ -558,11 +499,6 @@ def build_parser() -> argparse.ArgumentParser:
     src_rm = src_sub.add_parser("remove", help="删除指定 ID 来源")
     src_rm.add_argument("source_id")
     src_rm.set_defaults(func=_cmd_sources)
-
-    prc_p = sub.add_parser("prices", help="模型价格管理")
-    prc_sub = prc_p.add_subparsers(dest="prices_action", required=True)
-    prc_sync = prc_sub.add_parser("sync", help="立即从远端拉取最新官方模型价格表")
-    prc_sync.set_defaults(func=_cmd_prices)
 
     svc_p = sub.add_parser("service", help="生成后台服务配置")
     svc_sub = svc_p.add_subparsers(dest="service_action", required=True)

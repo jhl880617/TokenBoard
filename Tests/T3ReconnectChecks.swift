@@ -20,6 +20,7 @@ enum T3Settings {
     static let baseURLText = ""
     static let candidateURLs = CommandLine.arguments.dropFirst(2).map { "http://127.0.0.1:" + $0 }
     static let routes = candidateURLs.map { T3Route(url: $0, origin: .discovered) }
+    static var scopes: [String] = []
     static var lastGoodURL: String?
     static var fixtureToken = "test"
     static func token() throws -> String { fixtureToken }
