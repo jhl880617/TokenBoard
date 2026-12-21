@@ -47,10 +47,81 @@ private struct ChatFixture: View {
     }
 }
 
+private struct GitOverlayFixture: View {
+    @State private var store = CodeStore()
+
+    init() {
+        let s = CodeStore()
+        s.isRunningGitAction = true
+        s.gitActionProgress = "正在提交并推送…"
+        _store = State(initialValue: s)
+    }
+
+    var body: some View {
+        let topInset: CGFloat = 62
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(0..<10, id: \.self) { idx in
+                    HStack {
+                        Text("条目 \(idx + 1)")
+                            .font(BoardFont.sans(15, weight: .medium))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Spacer()
+                        Text("TokenBoard · main")
+                            .font(BoardFont.mono(13))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    .padding(14)
+                    .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, topInset + 56)
+            .padding(.bottom, 100)
+        }
+        .padding(.top, -topInset)
+        .overlay {
+            if store.isRunningGitAction {
+                CodeActionScrim()
+            }
+        }
+        .overlay(alignment: .top) {
+            ClaudeTopHeaderBackdrop(topInset: topInset)
+        }
+        .overlay(alignment: .top) {
+            ClaudeFloatingHeaderBar(
+                leading: .back {},
+                alignsTitleLeading: true,
+                center: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("发布 | 继续推送本地代码并安装…")
+                            .font(BoardFont.sans(15.5, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                        Text("TokenBoard · main")
+                            .font(BoardFont.mono(10.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                },
+                trailing: { EmptyView() }
+            )
+        }
+        .overlay(alignment: .top) {
+            if let text = store.gitActionProgress {
+                CodeActionStatusPill(statusText: text, isBusy: true)
+                    .padding(.top, 54)
+                    .padding(.horizontal, 20)
+            }
+        }
+        .background(ClaudePalette.canvas.ignoresSafeArea())
+    }
+}
+
 @MainActor
 func simlessFixtures(_ r: SimlessRegistry) {
     r.add("用量首页") { DashboardFixture() }
     r.add("设置") { SettingsFixture() }
     r.add("聊天") { ChatFixture() }
+    r.add("推送遮罩") { GitOverlayFixture() }
 }
 #endif

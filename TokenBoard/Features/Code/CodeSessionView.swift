@@ -319,7 +319,13 @@ struct CodeSessionView: View {
             jumpToSearchMatch(at: searchMatchIndex, matches: matches, proxy: proxy)
         }
         .padding(.top, -topInset)
-        // 顺序很重要：先上移，再挂背景，否则背景会被一起推出屏幕。
+        // 顺序很重要：先上移，再挂遮罩和背景，这样遮罩铺满对话区且无硬切边，顶部栏保持清晰可返回。
+        .overlay {
+            if store.isRunningGitAction {
+                CodeActionScrim()
+                    .animation(.easeInOut(duration: 0.2), value: store.isRunningGitAction)
+            }
+        }
         .overlay(alignment: .top) {
             ClaudeTopHeaderBackdrop(topInset: topInset)
         }
@@ -337,13 +343,9 @@ struct CodeSessionView: View {
         .overlay(alignment: .top) {
             if let statusText = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
                 let isBusy = store.isRunningGitAction
-                CodeActionLoadingOverlay(
-                    statusText: statusText,
-                    topPadding: topInset + (showsSearchBar ? 108 : 60),
-                    scrimTopPadding: topInset + (showsSearchBar ? 100 : 52),
-                    showsScrim: isBusy,
-                    isBusy: isBusy
-                )
+                CodeActionStatusPill(statusText: statusText, isBusy: isBusy)
+                    .padding(.top, showsSearchBar ? 108 : 54)
+                    .padding(.horizontal, 20)
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
