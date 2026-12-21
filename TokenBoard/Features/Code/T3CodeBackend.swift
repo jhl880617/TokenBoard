@@ -97,6 +97,27 @@ struct T3ThreadSearchMatch: Sendable, Identifiable, Equatable {
 struct CodePromptSuggestion: Sendable, Equatable {
     let runId: String
     let text: String
+
+    /// 过滤模型在「无明确后续」指令下返回的空占位文案（如 `(无)`、`无`、`none`、`n/a` 等）。
+    static func normalizedText(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let unwrapped = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "()（）[]【】\"'“”‘’`"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.,!！?？;；:：…-—~"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let placeholders: Set<String> = [
+            "", "无", "暂无", "没有", "无建议", "暂无建议", "无需回复", "无需跟进",
+            "none", "nothing", "n/a", "na", "null", "nil", "no follow-up", "no followup",
+        ]
+        guard !placeholders.contains(unwrapped) else { return nil }
+        guard unwrapped.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 /// T3 推送的运行中命令实时输出片段。
@@ -2948,8 +2969,8 @@ actor T3CodeBackend {
                         let target = value.field("suggestion") ?? value
                         if case .null = target {
                             continuation.yield(nil)
-                        } else if let text = target.t3String("text")?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  !text.isEmpty {
+                        } else if let rawText = target.t3String("text"),
+                                  let text = CodePromptSuggestion.normalizedText(rawText) {
                             let runId = target.t3String("runId") ?? target.t3String("id") ?? text
                             continuation.yield(CodePromptSuggestion(runId: runId, text: text))
                         } else {

@@ -1053,12 +1053,24 @@ enum T3Mapping {
             let summary = item.t3String("summary") ?? item.t3String("message") ?? ""
             let detail = item.t3String("detail")
             guard !summary.isEmpty || !(detail ?? "").isEmpty else { return nil }
+            let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedDetail = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let outcome = item.t3String("outcome")
+            let sourceKind = item.t3String("source")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                ?? item.field("source")?.t3String("kind")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // 过滤 T3 内部后台任务续跑唤醒标记（无详情、仅 "Background activity updated"），避免在对话流里占点不开的卡片。
+            if trimmedDetail.isEmpty,
+               trimmedSummary.caseInsensitiveCompare("Background activity updated") == .orderedSame,
+               (outcome == nil || outcome?.lowercased() == "updated"),
+               (sourceKind == nil || sourceKind == "background_task") {
+                return nil
+            }
             let event = CodeThreadEventInfo(
                 eventKind: "notification",
                 title: title ?? item.t3String("source") ?? "通知",
                 summary: summary,
                 detail: detail,
-                outcome: item.t3String("outcome")
+                outcome: outcome
             )
             return make(role: "assistant", itemKind: "notification", threadEvent: event)
 

@@ -1476,14 +1476,15 @@ final class CodeStore {
         }
     }
 
-    func runGitAction(_ action: T3GitStackedAction, commitMessage: String? = nil) async throws -> T3GitActionOutcome {
-        guard let session = activeSession, !session.cwd.isEmpty else {
-            throw T3CodeError.invalidResponse
-        }
+    private func withGitActionProgress<T>(
+        _ initialLabel: String,
+        actionName: String,
+        _ work: () async throws -> T
+    ) async throws -> T {
         isRunningGitAction = true
-        gitActionProgress = "正在\(action.displayName)…"
+        gitActionProgress = initialLabel
         #if canImport(UIKit)
-        let bgTask = GitBackgroundTaskToken(name: "tokenboard.git.\(action.rawValue)")
+        let bgTask = GitBackgroundTaskToken(name: "tokenboard.git.\(actionName)")
         #endif
         defer {
             #if canImport(UIKit)
@@ -1492,21 +1493,30 @@ final class CodeStore {
             isRunningGitAction = false
             gitActionProgress = nil
         }
-        let outcome = try await T3CodeBackend.shared.runGitStackedAction(
-            cwd: session.cwd,
-            action: action,
-            commitMessage: commitMessage,
-            expectedBranch: activeVcsStatus?.refName ?? session.gitBranch,
-            threadId: session.id,
-            projectId: session.projectId,
-            onProgress: { [weak self] label in
-                Task { @MainActor in
-                    self?.gitActionProgress = label
+        return try await work()
+    }
+
+    func runGitAction(_ action: T3GitStackedAction, commitMessage: String? = nil) async throws -> T3GitActionOutcome {
+        guard let session = activeSession, !session.cwd.isEmpty else {
+            throw T3CodeError.invalidResponse
+        }
+        return try await withGitActionProgress("正在\(action.displayName)…", actionName: action.rawValue) {
+            let outcome = try await T3CodeBackend.shared.runGitStackedAction(
+                cwd: session.cwd,
+                action: action,
+                commitMessage: commitMessage,
+                expectedBranch: activeVcsStatus?.refName ?? session.gitBranch,
+                threadId: session.id,
+                projectId: session.projectId,
+                onProgress: { [weak self] label in
+                    Task { @MainActor in
+                        self?.gitActionProgress = label
+                    }
                 }
-            }
-        )
-        await refreshActiveVcsStatus(localOnly: false)
-        return outcome
+            )
+            await refreshActiveVcsStatus(localOnly: false)
+            return outcome
+        }
     }
 
     func listGitRefs(query: String? = nil, refresh: Bool = false) async throws -> [T3VcsRef] {
@@ -1516,38 +1526,48 @@ final class CodeStore {
 
     func switchGitRef(_ refName: String) async throws {
         guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
-        try await T3CodeBackend.shared.switchVcsRef(cwd: cwd, refName: refName)
-        await refreshActiveVcsStatus(localOnly: false)
+        try await withGitActionProgress("正在切换到 \(refName)…", actionName: "switch_ref") {
+            try await T3CodeBackend.shared.switchVcsRef(cwd: cwd, refName: refName)
+            await refreshActiveVcsStatus(localOnly: false)
+        }
     }
 
     func createGitRef(_ refName: String) async throws {
         guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
-        try await T3CodeBackend.shared.createVcsRef(cwd: cwd, refName: refName, switchRef: true)
-        await refreshActiveVcsStatus(localOnly: false)
+        try await withGitActionProgress("正在创建分支 \(refName)…", actionName: "create_ref") {
+            try await T3CodeBackend.shared.createVcsRef(cwd: cwd, refName: refName, switchRef: true)
+            await refreshActiveVcsStatus(localOnly: false)
+        }
     }
 
     func createGitWorktree(baseRef: String, newBranch: String?) async throws -> String {
         guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
-        let path = try await T3CodeBackend.shared.createVcsWorktree(cwd: cwd, refName: baseRef, newRefName: newBranch)
-        await refreshActiveVcsStatus(localOnly: false)
-        return path
+        return try await withGitActionProgress("正在创建工作树…", actionName: "create_worktree") {
+            let path = try await T3CodeBackend.shared.createVcsWorktree(cwd: cwd, refName: baseRef, newRefName: newBranch)
+            await refreshActiveVcsStatus(localOnly: false)
+            return path
+        }
     }
 
     func pullGit() async throws {
         guard let cwd = activeSession?.cwd, !cwd.isEmpty else { throw T3CodeError.invalidResponse }
-        try await T3CodeBackend.shared.pullVcs(cwd: cwd)
-        await refreshActiveVcsStatus(localOnly: false)
+        try await withGitActionProgress("正在拉取远程更新…", actionName: "pull") {
+            try await T3CodeBackend.shared.pullVcs(cwd: cwd)
+            await refreshActiveVcsStatus(localOnly: false)
+        }
     }
 
     func linkPullRequest(reference: String) async throws -> T3VcsPullRequest {
         guard let session = activeSession, !session.cwd.isEmpty else { throw T3CodeError.invalidResponse }
-        let pr = try await T3CodeBackend.shared.resolveAndLinkPullRequest(
-            cwd: session.cwd,
-            threadId: session.id,
-            reference: reference
-        )
-        await refreshActiveVcsStatus(localOnly: false)
-        return pr
+        return try await withGitActionProgress("正在关联 PR…", actionName: "link_pr") {
+            let pr = try await T3CodeBackend.shared.resolveAndLinkPullRequest(
+                cwd: session.cwd,
+                threadId: session.id,
+                reference: reference
+            )
+            await refreshActiveVcsStatus(localOnly: false)
+            return pr
+        }
     }
 
     func organizeSessions(ids: [String], action: CodeBulkTriage) async throws -> CodeBulkTriageResult {
@@ -2934,6 +2954,7 @@ final class CodeStore {
     var visiblePromptSuggestion: CodePromptSuggestion? {
         guard let sug = activePromptSuggestion else { return nil }
         if dismissedPromptSuggestionRunID == sug.runId { return nil }
+        guard CodePromptSuggestion.normalizedText(sug.text) != nil else { return nil }
         return sug
     }
 

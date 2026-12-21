@@ -235,6 +235,12 @@ struct T3ModelPreferencesChecks {
         // P0-8 & P0-9: notification / thread_created / fork / handoff
         let notif = try map(#"{"id":"n-1","type":"notification","title":"构建完成","summary":"全部通过","outcome":"success"}"#)
         precondition(notif.threadEvent?.eventKind == "notification" && notif.threadEvent?.summary == "全部通过")
+        let bgNoise = try decode(#"{"id":"n-bg","type":"notification","source":{"kind":"background_task"},"summary":"Background activity updated","outcome":"updated"}"#)
+        precondition(T3Mapping.timelineEntry(bgNoise, model: "gpt-5", engine: "codex", plans: [:]) == nil)
+        let bgNoiseStringSource = try decode(#"{"id":"n-bg-2","type":"notification","source":"background_task","summary":"Background activity updated","outcome":"updated"}"#)
+        precondition(T3Mapping.timelineEntry(bgNoiseStringSource, model: "gpt-5", engine: "codex", plans: [:]) == nil)
+        let bgWithDetail = try map(#"{"id":"n-bg-detail","type":"notification","source":"background_task","summary":"Background activity updated","detail":"日志详情","outcome":"updated"}"#)
+        precondition(bgWithDetail.threadEvent?.eventKind == "notification" && bgWithDetail.threadEvent?.detail == "日志详情")
         let created = try map(#"{"id":"tc-1","type":"thread_created","title":"子任务","targetThreadId":"thr-99","targetModel":"gpt-5"}"#)
         precondition(created.threadEvent?.eventKind == "thread_created" && created.threadEvent?.targetThreadId == "thr-99")
         let forked = try map(#"{"id":"fk-1","type":"fork","targetThreadId":"thr-100"}"#)

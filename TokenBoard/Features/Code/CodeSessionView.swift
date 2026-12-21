@@ -337,29 +337,13 @@ struct CodeSessionView: View {
         .overlay(alignment: .top) {
             if let statusText = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
                 let isBusy = store.isRunningGitAction
-                HStack(spacing: 8) {
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        ClaudeGlyph.selectedCircle
-                            .sized(ClaudeGlyph.Size.inline)
-                            .foregroundStyle(ClaudePalette.statusGreen)
-                    }
-                    Text(statusText)
-                        .font(BoardFont.sans(13, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .lineLimit(2)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(ClaudePalette.surface, in: Capsule())
-                .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
-                .padding(.top, topInset + (showsSearchBar ? 108 : 54))
-                .padding(.horizontal, 20)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .allowsHitTesting(false)
+                CodeActionLoadingOverlay(
+                    statusText: statusText,
+                    topPadding: topInset + (showsSearchBar ? 108 : 60),
+                    scrimTopPadding: topInset + (showsSearchBar ? 100 : 52),
+                    showsScrim: isBusy,
+                    isBusy: isBusy
+                )
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())

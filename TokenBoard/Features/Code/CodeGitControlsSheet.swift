@@ -1,5 +1,54 @@
 import SwiftUI
 
+/// 统一的异步操作进行中覆盖层：上方固定状态条（带 loading 动画）+ 下方半透明遮罩。
+struct CodeActionLoadingOverlay: View {
+    let statusText: String
+    var topPadding: CGFloat = 12
+    var scrimTopPadding: CGFloat = 0
+    var showsScrim: Bool = true
+    var isBusy: Bool = true
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if showsScrim && isBusy {
+                (colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.24))
+                    .padding(.top, scrimTopPadding)
+                    .ignoresSafeArea(edges: scrimTopPadding > 0 ? .bottom : .all)
+                    .contentShape(Rectangle())
+                    .transition(.opacity)
+            }
+
+            HStack(spacing: 8) {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    ClaudeGlyph.selectedCircle
+                        .sized(ClaudeGlyph.Size.inline)
+                        .foregroundStyle(ClaudePalette.statusGreen)
+                }
+                Text(statusText)
+                    .font(BoardFont.sans(13, weight: .medium))
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(ClaudePalette.surface, in: Capsule())
+            .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)
+            .padding(.top, topPadding)
+            .padding(.horizontal, 20)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .allowsHitTesting(false)
+        }
+        .allowsHitTesting(showsScrim && isBusy)
+        .animation(.easeInOut(duration: 0.2), value: isBusy)
+    }
+}
+
 /// 对齐 T3「Git 控件 → 更多」弹窗：提交、推送、创建 PR、查看更改、分支与工作树、关联 PR。
 struct CodeGitControlsSheet: View {
     @Bindable var store: CodeStore
@@ -35,24 +84,6 @@ struct CodeGitControlsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headerRow
-
-                    if let progress = store.gitActionProgress, store.isRunningGitAction {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(progress)
-                                .font(BoardFont.sans(13.5, weight: .medium))
-                                .foregroundStyle(ClaudePalette.ink)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(ClaudePalette.border, lineWidth: 0.75)
-                        )
-                    }
 
                     if let feedbackMessage, !feedbackMessage.isEmpty {
                         HStack(spacing: 8) {
@@ -161,6 +192,11 @@ struct CodeGitControlsSheet: View {
                 .padding(.bottom, 28)
             }
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
+            .overlay(alignment: .top) {
+                if let progress = store.gitActionProgress, store.isRunningGitAction {
+                    CodeActionLoadingOverlay(statusText: progress, topPadding: 14)
+                }
+            }
             .navigationDestination(isPresented: $showsBranches) {
                 CodeGitBranchesView(store: store)
             }
@@ -352,15 +388,6 @@ struct CodeGitBranchesView: View {
                     }
                 }
 
-                if let busyMessage {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(busyMessage)
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                    }
-                }
-
                 if let errorMessage {
                     Text(errorMessage)
                         .font(BoardFont.sans(13))
@@ -453,6 +480,11 @@ struct CodeGitBranchesView: View {
             .padding(.bottom, 28)
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
+        .overlay(alignment: .top) {
+            if let busyText = busyMessage ?? (store.isRunningGitAction ? store.gitActionProgress : nil) {
+                CodeActionLoadingOverlay(statusText: busyText, topPadding: 14)
+            }
+        }
         .navigationTitle("分支与工作树")
         .navigationBarTitleDisplayMode(.inline)
         .task {
