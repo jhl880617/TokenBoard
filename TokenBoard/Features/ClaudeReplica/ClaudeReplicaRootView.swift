@@ -600,7 +600,7 @@ struct ClaudeReplicaRootView: View {
                     LongPressGesture(minimumDuration: 0.35).onEnded { _ in
                         guard tab == .chat || tab == .projects else { return }
                         ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                        withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                             dockMenuTab = tab
                         }
                     }
@@ -621,7 +621,7 @@ struct ClaudeReplicaRootView: View {
 
     private func selectDockTab(_ tab: ClaudeDockTab) {
         if dockMenuTab != nil {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                 dockMenuTab = nil
             }
         }
@@ -633,7 +633,7 @@ struct ClaudeReplicaRootView: View {
         codeSessionReturnStack.removeAll()
         store.returnPage = nil
         if store.mode != tab.rootMode {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.standard) {
                 store.mode = tab.rootMode
             }
         } else if tab == .chat && (store.activeSessionId != nil || !store.messages.isEmpty) && !store.isStreaming {
@@ -655,10 +655,10 @@ struct ClaudeReplicaRootView: View {
         let leadingPadding = min(max(16, tabCenterX - 42), max(16, viewportWidth - menuWidth - 16))
 
         ZStack(alignment: .bottomLeading) {
-            Color.black.opacity(0.08)
+            ClaudePalette.canvas.opacity(0.62)
                 .ignoresSafeArea()
                 .onTapGesture {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                         dockMenuTab = nil
                     }
                 }

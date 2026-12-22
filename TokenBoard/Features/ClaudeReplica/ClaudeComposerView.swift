@@ -30,7 +30,10 @@ struct ClaudeComposerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let controlSize: CGFloat = 36
-    private let controlInset: CGFloat = 8
+    private let hitTargetSize: CGFloat = 44
+    private let controlInset: CGFloat = 4
+    private let visualInset: CGFloat = 8
+    private let composerCornerRadius: CGFloat = 27
 
     private var hasText: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -69,26 +72,32 @@ struct ClaudeComposerView: View {
             }
             inputField
         }
-            .padding(.leading, isExpanded ? 12 : controlInset + controlSize + 12)
-            .padding(.trailing, isExpanded ? 12 : controlInset + controlSize + 8)
-            .padding(.top, isExpanded ? 13 : 0)
-            .padding(.bottom, isExpanded ? controlSize + controlInset + 15 : 0)
-            .frame(minHeight: isExpanded ? 96 : controlSize + 2 * controlInset)
+            .padding(.leading, isExpanded ? 16 : visualInset + controlSize + 10)
+            .padding(.trailing, isExpanded ? 16 : visualInset + controlSize + 10)
+            .padding(.top, isExpanded ? 14 : 0)
+            .padding(.bottom, isExpanded ? hitTargetSize + controlInset + 10 : 0)
+            .frame(minHeight: isExpanded ? 100 : hitTargetSize + 2 * controlInset)
             .background {
-                Color.clear
-                    .contentShape(.rect(cornerRadius: 26))
+                RoundedRectangle(cornerRadius: composerCornerRadius, style: .continuous)
+                    .fill(ClaudePalette.canvas.opacity(0.92))
+                    .contentShape(.rect(cornerRadius: composerCornerRadius))
                     .onTapGesture { isFocused = true }
                     .accessibilityHidden(true)
             }
             .overlay(alignment: .bottom) {
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     plusButton
                     modelPill
                         .opacity(isExpanded ? 1 : 0)
+                        .scaleEffect(isExpanded ? 1 : 0.92, anchor: .leading)
                         .allowsHitTesting(isExpanded)
                         .accessibilityHidden(!isExpanded)
                     Spacer(minLength: 0)
-                    ClaudeContextUsageLabel(tokens: contextTokens, window: contextWindow)
+                    if isExpanded {
+                        ClaudeContextUsageLabel(tokens: contextTokens, window: contextWindow)
+                            .padding(.trailing, 4)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    }
                     if let voiceAccessory {
                         voiceAccessory
                     }
@@ -96,11 +105,16 @@ struct ClaudeComposerView: View {
                 }
                 .padding(controlInset)
             }
-            .glassEffect(.regular, in: .rect(cornerRadius: 26))
-            .padding(.horizontal, isExpanded ? 8 : 16)
+            .glassEffect(.regular, in: .rect(cornerRadius: composerCornerRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: composerCornerRadius, style: .continuous)
+                    .strokeBorder(ClaudePalette.composerBorder.opacity(0.75), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, isExpanded ? 10 : 16)
             .padding(.top, 4)
             .padding(.bottom, isExpanded ? 8 : 6)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: isExpanded)
+            .animation(reduceMotion ? nil : ClaudeMotion.standard, value: isExpanded)
     }
 
     // MARK: - Input
@@ -120,6 +134,7 @@ struct ClaudeComposerView: View {
         .lineLimit(1...6)
         .focused($isFocused)
         .disabled(inputDisabled)
+        .accessibilityLabel(isExpanded ? "与助手对话" : "发消息")
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("claude-chat"))
@@ -149,7 +164,7 @@ struct ClaudeComposerView: View {
             .background(Capsule(style: .continuous).fill(ClaudePalette.composerPlusFill))
             .contentShape(Capsule(style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ClaudePressButtonStyle(scale: 0.96))
         .accessibilityLabel(thinkingLabel.isEmpty ? modelLabel : "\(modelLabel)，思考强度\(thinkingLabel)")
         .accessibilityHint(thinkingLabel.isEmpty ? "切换模型" : "切换模型与思考强度")
     }
@@ -167,6 +182,7 @@ struct ClaudeComposerView: View {
                 ClaudePlusIcon(color: ClaudePalette.iconInk, size: ClaudeGlyph.Size.control)
             }
             .frame(width: controlSize, height: controlSize)
+            .frame(width: hitTargetSize, height: hitTargetSize)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -191,15 +207,17 @@ struct ClaudeComposerView: View {
                 }
             }
             .frame(width: controlSize, height: controlSize)
+            .frame(width: hitTargetSize, height: hitTargetSize)
             .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ClaudePressButtonStyle(scale: 0.92))
         .disabled(!canSendOrStop)
         .accessibilityLabel(showsStop ? "停止生成" : (prefersPendingQueueIcon ? "加入等待发送" : (steering ? "引导当前生成" : "发送消息")))
         .overlay {
             if !canSendOrStop {
                 // 禁用样式由共用徽章绘制，避免系统再次降低箭头对比度。
                 sendBadge(stopping: false)
+                    .frame(width: controlSize, height: controlSize)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -216,22 +234,24 @@ struct ClaudeComposerView: View {
     }
 
     private func sendBadge(stopping: Bool) -> some View {
-        ZStack {
-            // 发送、引导、等待发送与停止统一主色，细线矢量图标风格一致。
-            Circle().fill((stopping || canSend) ? BoardTheme.accent : ClaudePalette.disabledSendFill)
+        let isActive = stopping || canSend
+        let iconColor = isActive ? ClaudePalette.canvas : ClaudePalette.disabledSendArrow
+        return ZStack {
+            // 对齐新版 Claude 单色克制体系：激活态使用深墨黑圆盘，禁用态使用干净中性浅灰。
+            Circle().fill(isActive ? ClaudePalette.heroDark : ClaudePalette.disabledSendFill)
             if stopping {
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(Color.white)
+                    .fill(iconColor)
                     .frame(width: 11, height: 11)
             } else if prefersPendingQueueIcon && canSend {
                 ClaudeGlyph.queue.sized(20)
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(iconColor)
             } else if steering {
                 ClaudeGlyph.steer.sized(20)
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(iconColor)
             } else {
                 ClaudeGlyph.send.sized(20)
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(iconColor)
             }
         }
         .compositingGroup()

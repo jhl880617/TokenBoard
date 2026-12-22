@@ -9,36 +9,36 @@ enum ClaudePalette {
     static let canvas = adaptive(0xFFFFFF, 0x1C1C1B)
     static let groupedBackground = BoardTheme.background
     static let softCard = adaptive(0xF6F6F6, 0x262624)
-    static let sidebar = adaptive(0xF3F3F0, 0x181817)
-    static let searchBackground = adaptive(0xF6F6F4, 0x212120)
+    static let sidebar = adaptive(0xFFFFFF, 0x181817)
+    static let searchBackground = adaptive(0xF6F6F6, 0x212120)
     static let searchField = adaptive(0xFAFAFA, 0x2D2D2B)
-    static let searchFieldBorder = adaptive(0xE7E7E7, 0x41413D)
+    static let searchFieldBorder = adaptive(0xE8E8E8, 0x41413D)
     static let surface = BoardTheme.card
-    static let border = adaptive(0xEAEAE8, 0x45453F)
-    static let ink = adaptive(0x191918, 0xF2F1ED)
-    static let secondaryInk = adaptive(0x6E6D68, 0xA9A8A1)
-    static let tertiaryInk = adaptive(0x8E8C86, 0x7A7872)
-    static let mutedInk = adaptive(0x5C5A54, 0xC1BFB7)
-    static let placeholderInk = adaptive(0x7B7974, 0xA6A49C)
-    static let warmSand = adaptive(0xEFECE6, 0x34322D)
-    static let sidebarSelected = adaptive(0xE7E6E2, 0x363633)
-    static let codeBackground = adaptive(0xF4F3EF, 0x1E1E1E)
-    static let codeHeader = adaptive(0xE9E7E1, 0x2A2A28)
+    static let border = adaptive(0xECECEC, 0x45453F)
+    static let ink = adaptive(0x181818, 0xF2F1ED)
+    static let secondaryInk = adaptive(0x6E6E6E, 0xA9A8A1)
+    static let tertiaryInk = adaptive(0x8E8E8E, 0x7A7872)
+    static let mutedInk = adaptive(0x5C5C5C, 0xC1BFB7)
+    static let placeholderInk = adaptive(0x7A7A7A, 0xA6A49C)
+    static let warmSand = adaptive(0xF3F3F3, 0x30302E)
+    static let sidebarSelected = adaptive(0xF2F2F2, 0x333330)
+    static let codeBackground = adaptive(0xF6F6F6, 0x1E1E1E)
+    static let codeHeader = adaptive(0xEFEFEF, 0x2A2A28)
     static let destructive = Color(red: 0xC9 / 255.0, green: 0x4A / 255.0, blue: 0x38 / 255.0)
     static let statusGreen = Color(red: 0x2E / 255.0, green: 0x8B / 255.0, blue: 0x57 / 255.0)
     static let claudeCoral = Color(red: 0xD9 / 255.0, green: 0x77 / 255.0, blue: 0x57 / 255.0)
 
-    // 1:1 像素校准色值
-    static let iconInk = adaptive(0x282725, 0xF0EFEB)
+    // 1:1 像素校准色值（对齐新版 Claude 纯中性灰 + 纯白液态玻璃体系）
+    static let iconInk = adaptive(0x1E1E1E, 0xF0EFEB)
     // 图标墨色只留一个：以前 composeInk/moreInk 各是一个近黑色，并排放着就看得出一深一浅。
     static let composeInk = iconInk
     static let moreInk = iconInk
     static let discDark = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0)         // #141413
     static let heroDark = adaptive(0x141413, 0xF2F1ED)
-    static let composerBorder = adaptive(0xE5E5E3, 0x45433D)
-    static let composerPlusFill = adaptive(0xF3F3F1, 0x353531)
-    static let disabledSendFill = adaptive(0xDFBEB0, 0x67493D)
-    static let disabledSendArrow = Color(.sRGB, red: 236 / 255, green: 216 / 255, blue: 208 / 255)
+    static let composerBorder = adaptive(0xE6E6E6, 0x45433D)
+    static let composerPlusFill = adaptive(0xF4F4F4, 0x353531)
+    static let disabledSendFill = adaptive(0xEBEBEB, 0x363633)
+    static let disabledSendArrow = adaptive(0xA6A6A6, 0x787670)
     static let disabledSaveFill = adaptive(0x989896, 0x6E6E6C)
     static let disabledSaveCheck = adaptive(0x4B4B49, 0x262625)
     static let separator = BoardTheme.line
@@ -53,6 +53,26 @@ enum ClaudePalette {
                 alpha: 1
             )
         })
+    }
+}
+
+/// 全 App 统一物理弹簧动效参数（消除零散定长 easeInOut 带来的网页感）。
+enum ClaudeMotion {
+    static let quick = Animation.spring(response: 0.24, dampingFraction: 0.86)
+    static let standard = Animation.spring(response: 0.32, dampingFraction: 0.86)
+    static let interactive = Animation.interactiveSpring(response: 0.30, dampingFraction: 0.84)
+}
+
+/// 轻量化物理按压反馈（替代无反馈的 `.plain`，保留液态玻璃原生手感）。
+struct ClaudePressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var scale: CGFloat = 0.96
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
+            .opacity(configuration.isPressed ? 0.84 : 1)
+            .animation(reduceMotion ? nil : ClaudeMotion.quick, value: configuration.isPressed)
     }
 }
 

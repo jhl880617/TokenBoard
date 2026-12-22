@@ -324,6 +324,8 @@ private struct ClaudeCodeBlockCard: View {
                         highlightedCodeText
                             .fixedSize(horizontal: true, vertical: false)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
                 }
             }
             .frame(maxHeight: isCollapsed ? Self.collapsedMaxHeight : nil, alignment: .topLeading)

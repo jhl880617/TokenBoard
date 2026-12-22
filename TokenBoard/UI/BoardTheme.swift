@@ -246,7 +246,7 @@ enum BoardTheme {
     // 全 App 共享的分组页底色、卡片底色与分隔线（小组件 target 也引用此文件，因此色值定义在此处）
     static let background = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0, alpha: 1) : UIColor(red: 0xF6 / 255.0, green: 0xF6 / 255.0, blue: 0xF6 / 255.0, alpha: 1) })
     static let card = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x28 / 255.0, green: 0x28 / 255.0, blue: 0x26 / 255.0, alpha: 1) : .white })
-    static let line = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x41 / 255.0, green: 0x41 / 255.0, blue: 0x3C / 255.0, alpha: 1) : UIColor(red: 0xE7 / 255.0, green: 0xE7 / 255.0, blue: 0xE7 / 255.0, alpha: 1) })
+    static let line = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x41 / 255.0, green: 0x41 / 255.0, blue: 0x3C / 255.0, alpha: 1) : UIColor(red: 0xEF / 255.0, green: 0xEF / 255.0, blue: 0xEF / 255.0, alpha: 1) })
     static func number(_ size: CGFloat) -> Font { BoardFont.font(size) }
     static func quotaColor(remaining: Double) -> Color {
         switch QuotaLevel.forRemaining(remaining) {

@@ -13,8 +13,8 @@ struct ClaudeSidebarView: View {
     @State private var pendingSearchProject: String?
     @Namespace private var searchTransition
 
-    private let rowHeight: CGFloat = 44
-    private let searchRowHeight: CGFloat = 46
+    private let rowHeight: CGFloat = 48
+    private let searchRowHeight: CGFloat = 48
     private let searchSource = "sidebar-search"
     private let sessionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     private let historyInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
@@ -63,20 +63,11 @@ struct ClaudeSidebarView: View {
     private var headerRow: some View {
         HStack {
             Text("TokenBoard")
-                .font(BoardFont.font(24, weight: .semibold))
+                .font(BoardFont.font(26, weight: .semibold))
                 .foregroundStyle(ClaudePalette.ink)
                 .accessibilityLabel("TokenBoard")
 
             Spacer()
-
-            ClaudeCircleIconButton(accessibilityLabel: "搜索会话") {
-                ClaudeHaptics.impact()
-                isSearching = true
-            } label: {
-                ClaudeGlyph.search.sized(ClaudeGlyph.Size.control)
-                    .foregroundStyle(ClaudePalette.iconInk)
-            }
-            .claudeZoomSearchSource(id: searchSource, namespace: searchTransition, color: ClaudePalette.sidebar)
         }
     }
 
@@ -330,19 +321,47 @@ struct ClaudeSidebarView: View {
     }
 
     private var bottomBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             ClaudeCircleIconButton(accessibilityLabel: "打开设置", size: 44) {
                 ClaudeHaptics.impact()
                 store.isSettingsPresented = true
             } label: {
-                ClaudeProfileAvatar(size: 30, profile: store.personalProfile)
+                Image(systemName: "gearshape")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(ClaudePalette.iconInk)
             }
 
-            Spacer()
+            Button {
+                ClaudeHaptics.impact()
+                isSearching = true
+            } label: {
+                HStack(spacing: 8) {
+                    Text("搜索")
+                        .font(BoardFont.sans(16))
+                        .foregroundStyle(ClaudePalette.placeholderInk)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(ClaudePressButtonStyle(scale: 0.98))
+            .accessibilityLabel("搜索会话")
+            .claudeZoomSearchSource(id: searchSource, namespace: searchTransition, color: ClaudePalette.sidebar)
 
-            ClaudeNewButton(title: "新建对话", height: 44) {
+            Button {
                 choose { store.startNewChat(incognito: false) }
+            } label: {
+                ClaudeGlyph.compose.sized(18)
+                    .foregroundStyle(ClaudePalette.canvas)
+                    .frame(width: 44, height: 44)
+                    .background(ClaudePalette.heroDark, in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(ClaudePressButtonStyle(scale: 0.94))
+            .accessibilityLabel("新建对话")
         }
     }
 

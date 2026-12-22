@@ -1725,7 +1725,7 @@ private struct ClaudeThinkingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+        TimelineView(.animation(paused: reduceMotion)) { timeline in
             HStack(spacing: 2.5) {
                 ForEach(0..<3) { index in
                     let time = timeline.date.timeIntervalSinceReferenceDate
@@ -1750,7 +1750,7 @@ private struct ClaudeThinkingLabel: View {
         if reduceMotion {
             Text(text).foregroundStyle(ClaudePalette.secondaryInk)
         } else {
-            TimelineView(.animation(minimumInterval: 1 / 30)) { timeline in
+            TimelineView(.animation) { timeline in
                 let cycle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8)
                 let position = cycle / 1.8 * 1.6 - 0.6
                 Text(text)
