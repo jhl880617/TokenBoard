@@ -88,34 +88,36 @@ struct MacFilePreviewSheet: View {
     }
 
     var body: some View {
-        ZStack {
-            ClaudePalette.canvas.ignoresSafeArea()
-            contentBody
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if let toast = saveToast {
-                VStack {
-                    Spacer()
-                    MediaSaveToastView(message: toast.message, isError: toast.isError)
-                        .padding(.bottom, 34)
+        NavigationStack {
+            ZStack {
+                ClaudePalette.canvas.ignoresSafeArea()
+                contentBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let toast = saveToast {
+                    VStack {
+                        Spacer()
+                        MediaSaveToastView(message: toast.message, isError: toast.isError)
+                            .padding(.bottom, 34)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            .appTitledHeader(
+                title,
+                onLeading: {
+                    if let previous = history.popLast() {
+                        currentPath = previous
+                    } else {
+                        dismiss()
+                    }
+                },
+                leadingLabel: history.isEmpty ? "关闭" : "返回",
+                leadingGlyph: history.isEmpty ? .close : .back,
+                trailing: {
+                    headerTrailingControls
+                }
+            )
         }
-        .appTitledHeader(
-            title,
-            onLeading: {
-                if let previous = history.popLast() {
-                    currentPath = previous
-                } else {
-                    dismiss()
-                }
-            },
-            leadingLabel: history.isEmpty ? "关闭" : "返回",
-            leadingGlyph: history.isEmpty ? .close : .back,
-            trailing: {
-                headerTrailingControls
-            }
-        )
         .background {
             Color.clear
                 .quickLookPreview($quickLookURL)

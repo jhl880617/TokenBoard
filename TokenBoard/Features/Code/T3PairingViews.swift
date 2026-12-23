@@ -473,7 +473,6 @@ struct T3ConnectionCard: View {
                 onChanged()
             }
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -483,7 +482,6 @@ struct T3ConnectionCard: View {
                 onChanged()
             }
             .presentationDetents([.medium])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

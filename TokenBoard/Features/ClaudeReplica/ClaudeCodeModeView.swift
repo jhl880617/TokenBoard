@@ -348,7 +348,6 @@ struct ClaudeCodeModeView: View {
             CodeLinkPairingSheet { _ in handleGatewayPaired() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -356,7 +355,6 @@ struct ClaudeCodeModeView: View {
             T3PairingSheet { codeStore.notifyConfigurationChanged() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -481,21 +479,18 @@ struct ClaudeCodeModeView: View {
         .sheet(isPresented: $showsArchived) {
             CodeArchivedSheet(store: codeStore)
                 .presentationDetents([.large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsScheduledTasks) {
             CodeScheduledTasksSheet(store: codeStore)
                 .presentationDetents([.large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsWorkflows) {
             CodeWorkflowsSheet(store: codeStore)
                 .presentationDetents([.large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -507,7 +502,6 @@ struct ClaudeCodeModeView: View {
         .sheet(isPresented: $showsProjects) {
             CodeProjectsSheet(store: codeStore)
                 .presentationDetents([.large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -522,7 +516,6 @@ struct ClaudeCodeModeView: View {
                 initialProjectID: projectFilter
             ) { createdSessionID = $0 }
             .presentationDetents([.large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

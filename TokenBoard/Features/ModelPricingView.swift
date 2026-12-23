@@ -203,7 +203,7 @@ struct ModelPricingView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: "价格与来源", leading: .back { dismiss() }) {
+            ClaudeFloatingHeaderBar(title: "价格与来源", leading: .back { dismiss() }, showsBlurBackdrop: true) {
                 ClaudeCircleIconButton(accessibilityLabel: activeTab == .prices ? "新增自定义价格" : "新增余额或订阅来源") {
                     ClaudeHaptics.impact()
                     if activeTab == .prices {
@@ -251,7 +251,6 @@ struct ModelPricingView: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(36)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

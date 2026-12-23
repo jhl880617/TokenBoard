@@ -72,10 +72,7 @@ struct ClaudePersonalProfilePage: View {
         .background(ClaudeInteractivePopEnabler(enabled: !blocksBackNavigation))
         .appTitledHeader(
             "个人资料",
-            onLeading: {
-                if dirty { confirmDiscard = true }
-                else { onClose() }
-            },
+            onLeading: dirty ? { confirmDiscard = true } : nil,
             leadingLabel: "返回设置",
             leadingGlyph: .back
         ) {

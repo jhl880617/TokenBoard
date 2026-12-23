@@ -620,7 +620,6 @@ extension View {
         sheet(isPresented: isPresented, onDismiss: onDismiss) {
             content()
                 .presentationDetents([.large])
-                .presentationCornerRadius(36)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.searchBackground)
                 .navigationTransition(.zoom(sourceID: id, in: namespace))

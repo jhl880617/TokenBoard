@@ -254,7 +254,6 @@ struct CodeGitControlsSheet: View {
             Text("支持 GitHub PR 链接或 #编号。")
         }
         .presentationDetents([.medium, .large])
-        .presentationCornerRadius(32)
         .presentationDragIndicator(.visible)
         .presentationBackground(ClaudePalette.groupedBackground)
     }

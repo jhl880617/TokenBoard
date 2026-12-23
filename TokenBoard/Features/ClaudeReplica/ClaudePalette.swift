@@ -76,6 +76,18 @@ struct ClaudePressButtonStyle: ButtonStyle {
     }
 }
 
+/// 分组设置行原生按压高亮（对标 iOS 26 / Claude 设置页的即时触控高亮反馈，不缩放卡片）。
+struct ClaudeSettingsRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? ClaudePalette.ink.opacity(0.065) : Color.clear)
+            .animation(
+                configuration.isPressed ? .linear(duration: 0.04) : .easeOut(duration: 0.16),
+                value: configuration.isPressed
+            )
+    }
+}
+
 /// 项目精选主题色板（深浅色自适应，用于项目列表、Dock 快捷菜单、侧栏与新建/编辑颜色选择）。
 enum ClaudeProjectColor: String, CaseIterable, Identifiable, Codable, Sendable {
     case terracotta
@@ -991,7 +1003,7 @@ struct ClaudeTopHeaderBackdrop: View {
     let topInset: CGFloat
 
     var body: some View {
-        let totalHeight = max(1, topInset + 76)
+        let totalHeight = max(1, topInset + 96)
         ClaudeProgressiveHeaderBlur()
             .frame(height: totalHeight)
             .offset(y: -topInset)
@@ -1095,6 +1107,7 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         .background {
             if showsBlurBackdrop {
                 ClaudeProgressiveHeaderBlur()
+                    .padding(.bottom, -42)
                     .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
             }

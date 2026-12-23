@@ -93,7 +93,6 @@ struct TokenBoardOnboardingView: View {
             CodeLinkPairingSheet { _ in handleGatewayPaired() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -103,7 +102,6 @@ struct TokenBoardOnboardingView: View {
             }
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }

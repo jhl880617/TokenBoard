@@ -78,7 +78,6 @@ struct BalanceSourcesSheet: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -245,10 +244,10 @@ struct BalanceSourcesSheet: View {
         }
     }
 
-    /// 机场订阅统一用像素云（BrandLiangxin），与仪表盘余额卡保持一致。
+    /// 机场订阅默认用飞机（BrandVpn），第三方 API 默认用云（BrandRelay），与仪表盘余额卡保持一致。
     @ViewBuilder private func sourceIcon(vpn: Bool) -> some View {
         if vpn {
-            Image("BrandLiangxin")
+            Image("BrandVpn")
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
@@ -256,7 +255,11 @@ struct BalanceSourcesSheet: View {
                 .foregroundStyle(Color.blue)
                 .frame(width: 28)
         } else {
-            ClaudeGlyph.creditCard.sized(18)
+            Image("BrandRelay")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 18, height: 18)
                 .foregroundStyle(BoardTheme.accent)
                 .frame(width: 28)
         }

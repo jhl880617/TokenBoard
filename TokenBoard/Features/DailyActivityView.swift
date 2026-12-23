@@ -245,10 +245,12 @@ struct MonthlyUsagePage: View {
                 Color.clear.frame(height: bottomBarHeight)
             }
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(
                 title: scopeName.map { "月度用量 · \($0)" } ?? "月度用量",
-                leading: .back { dismiss() }
+                leading: .back { dismiss() },
+                showsBlurBackdrop: true
             ) {
                 if !availableProviders.isEmpty {
                     ClaudeCircleMenuButton(accessibilityLabel: "筛选来源，当前\(scopeName ?? "全部来源")") {
@@ -354,7 +356,6 @@ struct MonthlyUsageView: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.large])
-            .presentationCornerRadius(36)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

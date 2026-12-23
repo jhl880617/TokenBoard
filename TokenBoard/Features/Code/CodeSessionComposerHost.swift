@@ -208,7 +208,6 @@ struct CodeSessionComposerHost: View {
                 }
             )
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }

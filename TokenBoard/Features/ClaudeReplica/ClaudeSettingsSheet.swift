@@ -188,7 +188,7 @@ struct ClaudeSettingsSheet: View {
             .frame(minHeight: 72)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ClaudeSettingsRowButtonStyle())
         .claudeCard()
     }
 
@@ -199,21 +199,21 @@ struct ClaudeSettingsSheet: View {
             } label: {
                 rowContent(icon: ClaudeGlyph.profile.image, title: "个人资料") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             Button {
                 navPath.append(.notifications)
             } label: {
                 rowContent(icon: ClaudeGlyph.notifications.image, title: "通知") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             Button {
                 navPath.append(.privacy)
             } label: {
                 rowContent(icon: ClaudeGlyph.privacy.image, title: "隐私") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
         }
         .claudeCard()
     }
@@ -225,14 +225,14 @@ struct ClaudeSettingsSheet: View {
             } label: {
                 rowContent(icon: ClaudeGlyph.sliders.image, title: "功能") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             Button {
                 navPath.append(.connectors)
             } label: {
                 rowContent(icon: ClaudeGlyph.link.image, title: "连接") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             rowContent(icon: ClaudeGlyph.globe.image, title: "链接打开方式") {
                 Menu {
@@ -267,14 +267,14 @@ struct ClaudeSettingsSheet: View {
             } label: {
                 rowContent(icon: ClaudeGlyph.grid.image, title: "底部标签栏") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             Button {
                 navPath.append(.storage)
             } label: {
                 rowContent(icon: Image(systemName: "internaldrive"), title: "存储") { chevron }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
             rowDivider
             rowContent(icon: ClaudeGlyph.haptics.image, title: "触感反馈") {
                 Toggle("触感反馈", isOn: $hapticsEnabled)
@@ -302,7 +302,7 @@ struct ClaudeSettingsSheet: View {
                             .foregroundStyle(selected ? BoardTheme.accent : ClaudePalette.ink)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -467,7 +467,7 @@ struct ClaudeNotificationsPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("通知", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("通知", leadingLabel: "返回设置", leadingGlyph: .back)
     }
 }
 
@@ -506,7 +506,7 @@ struct ClaudePrivacyPage: View {
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudeSettingsRowButtonStyle())
                     .disabled(store.isDirectMode || !store.isConfigured || store.isLoadingSessions)
                 }
                 .claudeCard()
@@ -516,7 +516,7 @@ struct ClaudePrivacyPage: View {
                 } label: {
                     ClaudeSettingsRowContent(icon: ClaudeGlyph.trash.image, title: "清空全部历史记录", tint: ClaudePalette.destructive) {}
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudeSettingsRowButtonStyle())
                 .claudeCard()
                 .padding(.top, 16)
             }
@@ -526,7 +526,7 @@ struct ClaudePrivacyPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("隐私", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("隐私", leadingLabel: "返回设置", leadingGlyph: .back)
         .confirmationDialog(
             "确认清空全部历史记录？",
             isPresented: $confirmClear,
@@ -738,7 +738,7 @@ struct ClaudeFeaturesPage: View {
                                 .padding(.vertical, 15)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClaudeSettingsRowButtonStyle())
                             if index + 1 < ClaudeToolAccessMode.allCases.count {
                                 ClaudeDivider(leading: 20, trailing: 20)
                             }
@@ -762,7 +762,7 @@ struct ClaudeFeaturesPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("功能", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("功能", leadingLabel: "返回设置", leadingGlyph: .back)
     }
 
     private func featureToggleRow(
@@ -846,7 +846,7 @@ private struct ClaudeDockTabsPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("底部标签栏", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("底部标签栏", leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
             if order.isEmpty { order = ClaudeDockTab.ordered(raw: orderRaw) }
         }
@@ -916,7 +916,7 @@ private struct ClaudeDockTabsPage: View {
                 .background(Capsule().fill(ClaudePalette.composerPlusFill))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ClaudePressButtonStyle())
         .disabled(!enabled)
     }
 
@@ -999,7 +999,7 @@ struct ClaudeConnectorsPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("连接", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("连接", leadingLabel: "返回设置", leadingGlyph: .back)
         .onAppear {
             if prioritizeRoutes || !ConnectionSettings.configured {
                 showsAdvancedRoutes = true
@@ -1015,7 +1015,6 @@ struct ClaudeConnectorsPage: View {
             CodeLinkPairingSheet(onPaired: applyImportedPairing)
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -1068,7 +1067,7 @@ struct ClaudeConnectorsPage: View {
                     .padding(.vertical, 14)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudeSettingsRowButtonStyle())
 
                 if showsAdvancedRoutes {
                     ClaudeDivider(leading: 20, trailing: 20)
@@ -1120,7 +1119,7 @@ struct ClaudeConnectorsPage: View {
                 .padding(.vertical, 14)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
 
             ClaudeDivider(leading: 56, trailing: 20)
 
@@ -1147,7 +1146,7 @@ struct ClaudeConnectorsPage: View {
                 .padding(.vertical, 14)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudeSettingsRowButtonStyle())
         }
         .claudeCard()
     }
@@ -1179,7 +1178,7 @@ struct ClaudeConnectorsPage: View {
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudeSettingsRowButtonStyle())
                 .disabled(!canSaveAndTest)
             }
             .padding(.horizontal, 20)
@@ -1384,7 +1383,7 @@ struct ClaudeChatChannelPage: View {
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
         .background(ClaudeInteractivePopEnabler(enabled: true))
-        .appTitledHeader("Chat 通道", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .appTitledHeader("Chat 通道", leadingLabel: "返回设置", leadingGlyph: .back)
     }
 
     private var directModeSections: some View {
@@ -1413,7 +1412,7 @@ struct ClaudeChatChannelPage: View {
                                     .strokeBorder(active ? ClaudePalette.ink.opacity(0.28) : Color.clear, lineWidth: 1)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                 }
             }
 
@@ -1475,7 +1474,7 @@ struct ClaudeChatChannelPage: View {
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudeSettingsRowButtonStyle())
                     .disabled(!canApplyDirect)
                 }
                 .padding(.horizontal, 20)
@@ -1510,7 +1509,7 @@ struct ClaudeChatChannelPage: View {
                         .padding(.vertical, 14)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudeSettingsRowButtonStyle())
                     if index + 1 < DirectWebSearchMode.allCases.count || shouldShowTavilyRow {
                         ClaudeDivider(leading: 20, trailing: 20)
                     }
@@ -1583,7 +1582,7 @@ struct ClaudeChatChannelPage: View {
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudeSettingsRowButtonStyle())
                     .disabled(isTesting)
                 }
                 .padding(.horizontal, 20)
@@ -1867,7 +1866,7 @@ private struct ClaudeStoragePage: View {
                     .frame(height: 50)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudeSettingsRowButtonStyle())
                 .disabled(isClearing || totalBytes == 0)
                 .claudeCard()
 
@@ -1881,7 +1880,8 @@ private struct ClaudeStoragePage: View {
             .padding(.bottom, 36)
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
-        .appTitledHeader("存储", onLeading: { dismiss() }, leadingLabel: "返回设置", leadingGlyph: .back)
+        .background(ClaudeInteractivePopEnabler(enabled: true))
+        .appTitledHeader("存储", leadingLabel: "返回设置", leadingGlyph: .back)
         .task { await refreshSizes() }
         .alert(
             pendingClear?.title ?? "",
@@ -1921,7 +1921,7 @@ private struct ClaudeStoragePage: View {
             .frame(height: 54)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ClaudeSettingsRowButtonStyle())
         .disabled(isClearing || bytes == 0)
     }
 

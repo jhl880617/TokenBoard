@@ -106,7 +106,6 @@ struct ClaudeChatView: View {
                     .sheet(item: $previewPath) { target in
                         MacFilePreviewSheet(path: target.path)
                             .presentationDragIndicator(.visible)
-                            .presentationCornerRadius(32)
                     }
             }
             .background {
@@ -171,7 +170,6 @@ struct ClaudeChatView: View {
             ClaudeResponseDetailsSheet(store: store, route: route)
                 .presentationDetents(route.kind.detents)
                 .presentationDragIndicator(.hidden)
-                .presentationCornerRadius(38)
                 .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(item: $inAppBrowserURL) { target in
@@ -185,7 +183,6 @@ struct ClaudeChatView: View {
             ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
                 .presentationDetents([.height(385)])
                 .presentationDragIndicator(.hidden)
-                .presentationCornerRadius(38)
                 .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(item: $messageSheet) { sheet in
@@ -1893,7 +1890,6 @@ private struct ClaudeIncognitoInfoSheet: View {
             }
         }
         .presentationDetents([.height(370)])
-        .presentationCornerRadius(38)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }

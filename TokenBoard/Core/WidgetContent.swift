@@ -141,7 +141,7 @@ struct TokenWidgetView: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: (resolvedEntityID ?? "").hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
+        default: (resolvedEntityID ?? "").hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
         }
     }
     private enum HeaderTimestampMode {
@@ -618,7 +618,8 @@ struct WidgetProviderIcon: View {
         case "BrandWorkBuddy": 1.45
         case "BrandLiangxin": 0.95
         case "BrandDeepSeek": 1.05
-        case "BrandRelay": 1.3
+        case "BrandVpn": 0.98
+        case "BrandRelay": 1.04
         default: 1
         }
     }

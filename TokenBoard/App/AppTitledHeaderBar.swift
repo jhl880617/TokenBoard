@@ -46,10 +46,11 @@ struct ClaudeProgressiveHeaderBlur: View {
             } else {
                 LinearGradient(
                     stops: [
-                        .init(color: ClaudePalette.canvas.opacity(0.96), location: 0.0),
-                        .init(color: ClaudePalette.canvas.opacity(0.86), location: 0.42),
-                        .init(color: ClaudePalette.canvas.opacity(0.58), location: 0.68),
-                        .init(color: ClaudePalette.canvas.opacity(0.22), location: 0.86),
+                        .init(color: ClaudePalette.canvas.opacity(1.0), location: 0.0),
+                        .init(color: ClaudePalette.canvas.opacity(0.98), location: 0.56),
+                        .init(color: ClaudePalette.canvas.opacity(0.90), location: 0.72),
+                        .init(color: ClaudePalette.canvas.opacity(0.56), location: 0.84),
+                        .init(color: ClaudePalette.canvas.opacity(0.20), location: 0.93),
                         .init(color: ClaudePalette.canvas.opacity(0.0), location: 1.0)
                     ],
                     startPoint: .top,
@@ -61,7 +62,7 @@ struct ClaudeProgressiveHeaderBlur: View {
     }
 }
 
-/// 44pt 圆形液态玻璃图标按钮，与系统原生顶栏控件尺寸与材质统一。
+/// 顶栏圆形图标按钮：置于原生 iOS 26 `ToolbarItem` 内，由系统自动提供单层液态玻璃与跨页 morphing 动效。
 struct AppHeaderCircleButton: View {
     let glyph: ClaudeGlyph
     let label: String
@@ -75,16 +76,12 @@ struct AppHeaderCircleButton: View {
         } label: {
             glyph.sized(ClaudeGlyph.Size.control)
                 .foregroundStyle(tint)
-                .frame(width: 44, height: 44)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 }
 
-/// 顶栏右侧的圆形液态玻璃确认按钮（✓ / 载入中），与左侧圆形按钮同尺寸。
+/// 顶栏右侧的确认按钮（✓ / 载入中），置于原生 iOS 26 `ToolbarItem` 内。
 struct AppHeaderSaveButton: View {
     let label: String
     let canSave: Bool
@@ -107,14 +104,8 @@ struct AppHeaderSaveButton: View {
                         .foregroundStyle(active ? ClaudePalette.canvas : ClaudePalette.placeholderInk.opacity(0.65))
                 }
             }
-            .frame(width: 44, height: 44)
-            .glassEffect(
-                active ? .regular.tint(ClaudePalette.ink).interactive() : .regular,
-                in: .circle
-            )
-            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .tint(active ? ClaudePalette.ink : nil)
         .disabled(!canSave || saving)
         .accessibilityLabel(label)
     }
@@ -127,20 +118,39 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
     let leadingGlyph: ClaudeGlyph
     @ViewBuilder let trailing: () -> Trailing
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.claudeDockVisibility) private var dockVisibility
+    @State private var backToken = UUID()
 
     func body(content: Content) -> some View {
         content
             .scrollEdgeEffectStyle(.soft, for: .top)
-            .background(ClaudeInteractivePopEnabler(enabled: true))
-            .toolbar(.hidden, for: .navigationBar)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                AppTitledHeaderBar(title: title) {
-                    AppHeaderCircleButton(glyph: leadingGlyph, label: leadingLabel) {
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        ClaudeHaptics.impact()
                         if let onLeading { onLeading() } else { dismiss() }
+                    } label: {
+                        leadingGlyph.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.iconInk)
                     }
-                } trailing: {
-                    trailing()
+                    .accessibilityLabel(leadingLabel)
                 }
+                if Trailing.self != EmptyView.self {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        trailing()
+                    }
+                }
+            }
+            .onAppear {
+                if leadingGlyph == .back {
+                    dockVisibility?.registerBackButton(backToken)
+                }
+            }
+            .onDisappear {
+                dockVisibility?.unregisterBackButton(backToken)
             }
     }
 }

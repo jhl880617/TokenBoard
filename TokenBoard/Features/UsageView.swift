@@ -145,7 +145,8 @@ struct UsageView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             ClaudeFloatingHeaderBar(
                 title: fixedProvider == nil && fixedBalance == nil ? "详细用量" : scopeName,
-                leading: .back { dismiss() }
+                leading: .back { dismiss() },
+                showsBlurBackdrop: true
             ) {
                 if fixedProvider == nil && fixedBalance == nil && !availableProviders.isEmpty {
                     ClaudeCircleMenuButton(accessibilityLabel: "筛选来源，当前\(scopeName)") {

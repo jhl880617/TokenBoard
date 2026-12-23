@@ -156,7 +156,6 @@ struct ClaudeReplicaRootView: View {
                                     dismissedLANNotice = false
                                 })
                 .environment(\.colorScheme, colorScheme)
-                .presentationCornerRadius(36)
                 .presentationDragIndicator(.hidden)
         }
         .onAppear { connectionStage = .current }
@@ -170,7 +169,6 @@ struct ClaudeReplicaRootView: View {
             }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(44)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -863,7 +861,7 @@ struct ClaudeReplicaRootView: View {
             return
         }
         let animation = Animation.interpolatingSpring(
-            duration: 0.22, bounce: 0, initialVelocity: initialVelocity
+            duration: 0.165, bounce: 0, initialVelocity: initialVelocity
         )
         withAnimation(animation, completionCriteria: .removed) {
             sidebarMotion.dragProgress = targetProgress

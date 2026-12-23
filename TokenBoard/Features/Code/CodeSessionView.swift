@@ -703,7 +703,6 @@ struct CodeSessionView: View {
             }
             .presentationDetents(ClaudeResponseDetailsKind.thinking.detents)
             .presentationDragIndicator(.hidden)
-            .presentationCornerRadius(38)
             .presentationBackground(ClaudePalette.canvas)
         }
         .sheet(isPresented: $showsModelPicker) {
@@ -772,7 +771,6 @@ struct CodeSessionView: View {
                 initialCwd: session?.cwd
             ) { createdSessionID = $0 }
             .presentationDetents([.large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -796,7 +794,6 @@ struct CodeSessionView: View {
                 }
             )
             .presentationDetents([.medium, .large])
-            .presentationCornerRadius(32)
             .presentationDragIndicator(.visible)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -854,7 +851,6 @@ struct CodeSessionView: View {
                         return store.addFileQuote(quote, sessionID: sessionID, version: version)
                     }
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(32)
                 }
         }
         .onChange(of: store.configurationVersion) { _, _ in previewPath = nil }

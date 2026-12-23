@@ -426,7 +426,7 @@ struct ProviderIcon: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: id.hasPrefix("vpn") ? "BrandLiangxin" : "BrandRelay"
+        default: id.hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
         }
     }
     var body: some View {

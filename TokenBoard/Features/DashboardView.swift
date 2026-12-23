@@ -216,7 +216,6 @@ struct DashboardView: View {
         .sheet(isPresented: $showsT3Pairing) {
             T3PairingSheet { onPaired?() }
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(32)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -1007,8 +1006,11 @@ struct BalanceDetailView: View {
                 UsageUpdatedFooter(store: store)
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: account.name, leading: .back { dismiss() })
+            ClaudeFloatingHeaderBar(title: account.name, leading: .back { dismiss() }, showsBlurBackdrop: true) {
+                EmptyView()
+            }
         }
         .boardBackground()
         .background(ClaudeInteractivePopEnabler(enabled: true))

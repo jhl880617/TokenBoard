@@ -942,7 +942,6 @@ private struct ClaudeProjectInstructionsSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .presentationCornerRadius(38)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
@@ -1110,7 +1109,6 @@ private struct ClaudeProjectFilesSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .presentationCornerRadius(38)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
@@ -1250,7 +1248,6 @@ private struct ClaudeProjectMemorySheet: View {
             .appTitledHeader("项目记忆", leadingLabel: "关闭项目记忆") { EmptyView() }
         }
         .presentationDetents([.medium, .large])
-        .presentationCornerRadius(38)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
