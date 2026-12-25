@@ -1107,7 +1107,6 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         .background {
             if showsBlurBackdrop {
                 ClaudeProgressiveHeaderBlur()
-                    .padding(.bottom, -42)
                     .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
             }
@@ -1134,14 +1133,8 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         switch leading {
         case .menu(let action):
             ClaudeCircleIconButton(accessibilityLabel: "打开侧栏", action: action) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Capsule(style: .continuous)
-                        .frame(width: 16, height: 1.6)
-                    Capsule(style: .continuous)
-                        .frame(width: 10, height: 1.6)
-                }
-                .foregroundStyle(ClaudePalette.iconInk)
-                .accessibilityHidden(true)
+                ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                    .foregroundStyle(ClaudePalette.iconInk)
             }
         case .back(let action):
             ClaudeCircleIconButton(accessibilityLabel: "返回", action: action) {
