@@ -52,8 +52,8 @@ struct ChooseService: WidgetConfigurationIntent {
 
 struct TokenProvider: AppIntentTimelineProvider {
     init() { BoardFont.register() }
-    private func entry(snapshot: DashboardSnapshot?, serviceID: String?, serviceName: String? = nil, offline: Bool, date: Date = .now) -> TokenEntry {
-        let settings = SharedStorage.readSettings()
+    private func entry(snapshot: DashboardSnapshot?, serviceID: String?, serviceName: String? = nil, offline: Bool,
+                       date: Date = .now, settings: SharedWidgetSettings = SharedStorage.readSettings()) -> TokenEntry {
         return TokenEntry(date: date, snapshot: snapshot, serviceID: serviceID, serviceName: serviceName, isOffline: offline,
                           showUsed: settings.showUsedQuota,
                           hideAmounts: settings.hideAmounts,
@@ -70,73 +70,29 @@ struct TokenProvider: AppIntentTimelineProvider {
                 ?? snapshot?.balances.first.map { "balance:" + $0.id })
             : nil
         let serviceID = configuration.service?.id ?? previewFallbackID
-        return entry(snapshot: snapshot, serviceID: serviceID, serviceName: configuration.service?.name, offline: snapshot?.isStale == true)
-    }
-    // 仅使用已绑定的服务和子额度。网关可能不包含 T3 或仅在手机上配置的服务。
-    private func observation(_ snapshot: DashboardSnapshot?, serviceID: String?) -> Date? {
-        guard let snapshot else { return nil }
-        if let target = WidgetServiceTarget.parseQuota(serviceID),
-           let account = snapshot.accounts.first(where: { $0.id == target.accountID }),
-           !account.visibleWindows(forTrack: target.trackKey).isEmpty {
-            return account.observedAt ?? snapshot.generatedAt
-        }
-        if let id = WidgetServiceTarget.parseBalanceID(serviceID),
-           let balance = snapshot.balances.first(where: { $0.id == id }) {
-            return balance.observedAt ?? snapshot.generatedAt
-        }
-        return nil
+        let refresh = WidgetRefresh(serviceID: serviceID, cached: snapshot)
+        let offline = refresh.resolve(remote: nil, attempted: false, now: .now).offline
+        return entry(snapshot: snapshot, serviceID: serviceID, serviceName: configuration.service?.name, offline: offline)
     }
 
     func timeline(for configuration: ChooseService, in context: Context) async -> Timeline<TokenEntry> {
         let serviceID = configuration.service?.id
-        let cached = SharedStorage.load()
-        let savedAt = observation(cached, serviceID: serviceID)
-        let fresh = savedAt.map { Date().timeIntervalSince($0) < 90 } == true && cached?.isStale != true
-        var result = cached
-        var offline = cached?.isStale == true
-        let balanceID = WidgetServiceTarget.parseBalanceID(serviceID) ?? ""
-        let appOnly = balanceID == "chat-direct" || balanceID.hasPrefix("vpnlocal-")
-            || WidgetServiceTarget.parseQuota(serviceID)?.accountID.contains("@") == true
-            || ConnectionSettings.resolvedCandidateURLs().isEmpty
-        if !fresh, serviceID != nil, !appOnly {
-            let remote = try? await RemoteSnapshotRepository.shared.fetchSettledSnapshot()
-            if let updated = observation(remote, serviceID: serviceID), updated >= (savedAt ?? .distantPast) {
-                result = remote
-                offline = remote?.isStale == true
-            } else if savedAt == nil {
-                result = remote ?? cached
-                offline = remote == nil || remote?.isStale == true
-            } else {
-                offline = remote == nil || cached?.isStale == true
-            }
-        }
-        // App 独有来源继续显示最近快照，不能误报网关离线，也不能伪装成刚更新。
-        let observed = observation(result, serviceID: serviceID)
-        if let observed, Date().timeIntervalSince(observed) > 30 * 60 { offline = true }
-        if let serviceID {
-            let source = String(serviceID.prefix { $0 != "#" })
-            if result?.staleSources?.contains(source) == true || result?.refreshingSources?.contains(source) == true {
-                offline = true
-            }
-        }
-        if let target = WidgetServiceTarget.parseQuota(serviceID),
-           let account = result?.accounts.first(where: { $0.id == target.accountID }),
-           account.statusCode == "upstream_stale" || account.statusMessage?.isEmpty == false {
-            offline = true
+        var refresh = WidgetRefresh(serviceID: serviceID, cached: SharedStorage.load())
+        let attempted = refresh.shouldFetch() && !ConnectionSettings.resolvedCandidateURLs().isEmpty
+        let remote = attempted ? try? await RemoteSnapshotRepository.shared.fetchSettledSnapshot() : nil
+        // 网关采集期间主应用可能已发布更新的额度，或同一服务已切换到 T3 来源。
+        if attempted, let latest = SharedStorage.load() {
+            refresh = WidgetRefresh(serviceID: serviceID, cached: latest)
         }
         let now = Date.now
+        let (result, offline) = refresh.resolve(remote: remote, attempted: attempted, now: now)
         let serviceName = configuration.service?.name
-        var entries = [entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: now)]
-        var reloadAt = now.addingTimeInterval(offline ? 10 * 60 : 30 * 60)
-        if let target = WidgetServiceTarget.parseQuota(serviceID),
-           let account = result?.accounts.first(where: { $0.id == target.accountID }),
-           let reset = account.visibleWindows(forTrack: target.trackKey).compactMap(\.resetAt).filter({ $0 > now && $0 < reloadAt }).min() {
-            if reset.timeIntervalSince(now) >= 5 * 60 {
-                entries.append(entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: reset))
-            }
-            reloadAt = max(now.addingTimeInterval(5 * 60), reset.addingTimeInterval(5))
+        let schedule = refresh.schedule(snapshot: result, offline: offline, now: now)
+        let settings = SharedStorage.readSettings()
+        let entries = ([now] + schedule.resets).map { date in
+            entry(snapshot: result, serviceID: serviceID, serviceName: serviceName, offline: offline, date: date, settings: settings)
         }
-        return Timeline(entries: entries, policy: .after(reloadAt))
+        return Timeline(entries: entries, policy: .after(schedule.reloadAt))
     }
 }
 

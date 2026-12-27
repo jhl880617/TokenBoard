@@ -8,7 +8,7 @@ enum ClaudeDateParser {
 @MainActor enum T3Settings {
     static var environmentId = "test-host-a"
     static var baseURLText = ""
-    static let isConfigured = true
+    static var isConfigured = true
     static var candidateURLs: [String] { [] }
     static func token() throws -> String { throw ConnectionError.invalid }
 }
@@ -22,16 +22,19 @@ actor T3Client {
 }
 
 actor T3CodeBackend {
+    enum Summary { case normal, empty, unavailable }
     static let shared = T3CodeBackend()
     var config: CodeJSONValue = .object(["providers": .array([])])
     var requests: [CodeJSONValue] = []
     var fail = false
     var pending = false
+    var summary = Summary.normal
     var quotaCalls = 0
-    func setup(_ config: CodeJSONValue, fail: Bool = false, pending: Bool = false) {
+    func setup(_ config: CodeJSONValue, fail: Bool = false, pending: Bool = false, summary: Summary = .normal) {
         self.config = config
         self.fail = fail
         self.pending = pending
+        self.summary = summary
         requests = []
         quotaCalls = 0
     }
@@ -46,7 +49,7 @@ actor T3CodeBackend {
     }
     func fetchUsageSummary(payload: CodeJSONValue) async throws -> CodeJSONValue {
         requests.append(payload)
-        if fail { throw ConnectionError.invalid }
+        if fail || summary == .unavailable { throw ConnectionError.invalid }
         try await Task.sleep(for: .milliseconds(10))
         let refreshing = pending && payload.t3Bool("awaitRefresh") != true
         let source = CodeJSONValue.object([
@@ -58,7 +61,7 @@ actor T3CodeBackend {
             "model": .string("demo"), "totals": .object(["uncachedInputTokens": .int(refreshing ? 1 : 2)]),
             "hourStart": payload.field("sinceTime") ?? .null, "records": .int(1), "costUsd": .int(0)
         ])
-        return .object(["sources": .array([source]), "buckets": .array([bucket])])
+        return .object(["sources": .array([source]), "buckets": .array(summary == .empty ? [] : [bucket])])
     }
 }
 
@@ -249,11 +252,16 @@ private actor PartialProbe: SnapshotRepository {
         let second = account("codex@work%231", 0.3, 1, 100)
         let expired = account("codex", 0.2, 0, -1)
         let merge = T3UsageStore.mergedAccounts
-        precondition(merge([old], [zero, second], now) == [zero, second])
-        precondition(merge([zero], [old], now) == [zero])
-        precondition(merge([zero], [expired], now) == [zero])
-        precondition(merge([], [expired], now).first?.statusCode == "upstream_expired")
-        precondition(merge([], [expired], now).first?.windows.isEmpty == true)
+        var t3Zero = zero, t3Second = second, gatewayZero = zero
+        t3Zero.quotaSource = .t3
+        t3Second.quotaSource = .t3
+        gatewayZero.quotaSource = .gateway
+        precondition(merge([old], [zero, second], now) == [t3Zero, t3Second])
+        precondition(merge([zero], [old], now) == [gatewayZero])
+        precondition(merge([zero], [expired], now) == [gatewayZero])
+        let expiredAccount = merge([], [expired], now).first
+        precondition(expiredAccount?.statusCode == "upstream_expired" && expiredAccount?.quotaSource == .t3)
+        precondition(expiredAccount?.windows.isEmpty == true)
     }
 
     @MainActor static func refreshChecks() async throws {
@@ -273,24 +281,64 @@ private actor PartialProbe: SnapshotRepository {
         let calls = await backend.requests
         let quota = await backend.quotaCalls
         precondition(calls.count == 4 && calls.filter { $0.t3Bool("awaitRefresh") == true }.count == 2 && quota == 1)
-        precondition(store.merge(with: nil)?.accounts.count == 1)
+        precondition(store.merge(with: nil)?.accounts.count == 1 && !store.refreshFailed)
+        let saved = store.merge(with: nil)!
+        let aged = store.merge(with: nil, now: saved.generatedAt.addingTimeInterval(301))
+        precondition(aged?.staleSources == ["t3"] && !store.refreshFailed)
         await backend.setup(config, fail: true)
         await store.refresh(force: true, zone: zone)
-        precondition(store.merge(with: nil)?.accounts.count == 1)
+        let cached = store.merge(with: nil)
+        precondition(store.refreshFailed && cached?.staleSources == ["t3"])
+        precondition(cached?.accounts == saved.accounts && cached?.generatedAt == saved.generatedAt)
         await backend.setup(config)
         await store.refresh(force: true, zone: zone)
-        precondition(store.merge(with: nil)?.accounts == [])
+        precondition(!store.refreshFailed && store.merge(with: nil)?.accounts == [])
         T3Settings.environmentId = "test-host-b"
         precondition(store.merge(with: nil) == nil)
         await backend.setup(config, fail: true)
         await store.refresh(zone: zone)
-        precondition(store.merge(with: nil) == nil)
+        let feedback = DashboardStore(repository: PartialProbe(), usageRefreshFailed: { store.refreshFailed })
+        precondition(store.merge(with: nil) == nil && feedback.refreshFailureMessage?.contains("T3") == true)
+        await feedback.refresh()
+        precondition(feedback.manualRefreshFailed && feedback.manualRefreshCount == 1)
+
+        // T3 首次断线时，已获得的余额和直连数据仍能显示，且不覆盖其他来源的提示。
+        let balance = BalanceAccount(id: "sample", name: "示例", symbol: "circle", value: "3", unit: "USD",
+                                     caption: "", remainingAmount: 3, totalAmount: nil)
+        let direct = ModelUsage(id: "direct", name: "示例", providerID: "chat-direct", source: "直连",
+                                tokenCount: 13, estimatedCostUSD: nil, requestCount: 1, bucketTokens: [13])
+        let local = DashboardSnapshot(generatedAt: now, isDemo: false, accounts: [], balances: [balance],
+                                      usage: [UsageSummary(period: .today, models: [direct])],
+                                      staleSources: ["balance:sample"])
+        let partial = store.merge(with: local)
+        precondition(partial?.staleSources == ["balance:sample", "t3"] && partial?.balances.first?.remainingAmount == 3)
+        precondition(partial?.usageSummary(for: .today)?.tokenCount == 13)
+        await backend.setup(.object(["providers": .array(providers)]), summary: .unavailable)
+        await store.refresh(force: true, zone: zone)
+        precondition(store.merge(with: nil)?.accounts.count == 1 && store.merge(with: nil)?.staleSources == ["t3"])
+        precondition(store.merge(with: partial)?.staleSources == ["balance:sample", "t3"])
+        T3Settings.environmentId = "test-host-c"
+        precondition(feedback.refreshFailureMessage == nil && store.merge(with: nil) == nil)
+        await backend.setup(config, fail: true)
+        await store.refresh(zone: zone)
+        precondition(store.refreshFailed && store.merge(with: nil) == nil)
+        T3Settings.isConfigured = false
+        await store.refresh(zone: zone)
+        precondition(feedback.refreshFailureMessage == nil)
+        T3Settings.isConfigured = true
+        await backend.setup(config, summary: .empty)
+        await store.refresh(force: true, zone: zone)
+        let empty = store.merge(with: nil)
+        precondition(empty?.usageSummary(for: .today)?.tokenCount == 0 && empty?.staleSources == nil)
+        await feedback.refresh()
+        precondition(feedback.refreshFailureMessage == nil && !feedback.manualRefreshFailed && feedback.manualRefreshCount == 2)
+        T3Settings.environmentId = "test-host-d"
         await backend.setup(config, pending: true)
         await store.refresh(zone: zone)
         try await Task.sleep(for: .milliseconds(70))
         let follow = await backend.requests
         precondition(follow.count == 4 && follow.suffix(2).allSatisfy { $0.t3Bool("awaitRefresh") == true })
-        precondition(store.merge(with: nil)?.usageSummary(for: .today)?.tokenCount == 2)
+        precondition(store.merge(with: nil)?.usageSummary(for: .today)?.tokenCount == 2 && !store.refreshFailed)
         let dashboardProbe = PartialProbe()
         let dashboard = DashboardStore(repository: dashboardProbe)
         let warm = Task { await dashboard.load() }
@@ -302,7 +350,7 @@ private actor PartialProbe: SnapshotRepository {
         try await Task.sleep(for: .milliseconds(80))
         let requested = await dashboardProbe.calls
         precondition(requested == [false, true] && dashboard.snapshot?.refreshingSources == nil)
-        print("零额度、过期、断线、清空、切换主机、强刷合并及部分结果补拉通过。")
+        print("零额度、首次失败、刷新反馈、缓存与部分结果、切换主机、零用量恢复、强刷合并及补拉通过。")
     }
 
     @MainActor static func main() async throws {

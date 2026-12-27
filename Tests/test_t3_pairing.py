@@ -52,9 +52,44 @@ class T3PairingChecks(unittest.TestCase):
             )
             self.assertEqual(t3_pairing.cloudflared_hostnames(3773, config), ["https://t3.example.com"])
 
+    def test_t3_connect_tunnel_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "server-runtime.json"
+            self.assertIsNone(t3_pairing.t3_connect_tunnel_url(runtime))
+
+            runtime.write_text("{not-json", encoding="utf-8")
+            self.assertIsNone(t3_pairing.t3_connect_tunnel_url(runtime))
+
+            runtime.write_text(json.dumps({
+                "connectTunnel": {"hostname": "prod-abc.t3coderelay.com", "unreachable": True},
+            }), encoding="utf-8")
+            self.assertIsNone(t3_pairing.t3_connect_tunnel_url(runtime))
+
+            runtime.write_text(json.dumps({
+                "connectTunnel": {"hostname": "prod-abc.t3coderelay.com", "unreachable": False},
+            }), encoding="utf-8")
+            self.assertEqual(
+                t3_pairing.t3_connect_tunnel_url(runtime),
+                "https://prod-abc.t3coderelay.com",
+            )
+
+    def test_routes_prefer_t3_connect_over_cloudflared(self):
+        with patch.object(t3_pairing, "local_hostname", return_value="mac"), \
+             patch.object(t3_pairing, "detect_lan_ipv4", return_value="192.168.1.9"), \
+             patch.object(t3_pairing, "t3_connect_tunnel_url", return_value="https://prod-abc.t3coderelay.com"), \
+             patch.object(t3_pairing, "cloudflared_hostnames", return_value=["https://cc.example.com"]), \
+             patch.object(t3_pairing, "detect_tailscale_info", return_value={"online": False}):
+            routes = t3_pairing.discover_routes(3773, {})
+        self.assertEqual(routes, [
+            "http://mac.local:3773",
+            "http://192.168.1.9:3773",
+            "https://prod-abc.t3coderelay.com",
+        ])
+
     def test_routes_prefer_hostname_then_lan_then_tunnel_then_tailscale(self):
         with patch.object(t3_pairing, "local_hostname", return_value="mac"), \
              patch.object(t3_pairing, "detect_lan_ipv4", return_value="192.168.1.9"), \
+             patch.object(t3_pairing, "t3_connect_tunnel_url", return_value=None), \
              patch.object(t3_pairing, "cloudflared_hostnames", return_value=[]), \
              patch.object(t3_pairing, "detect_tailscale_info", return_value={
                  "online": True, "ip": "100.101.102.103", "dnsName": "mac.tail.ts.net", "serveHttps": True,
@@ -97,6 +132,7 @@ class T3PairingChecks(unittest.TestCase):
                  patch.object(t3_pairing, "_local_t3_alive", return_value=True), \
                  patch.object(t3_pairing, "local_hostname", return_value="mac"), \
                  patch.object(t3_pairing, "detect_lan_ipv4", return_value="192.168.1.9"), \
+                 patch.object(t3_pairing, "t3_connect_tunnel_url", return_value=None), \
                  patch.object(t3_pairing, "detect_tailscale_info", return_value={"online": False}):
                 payload = t3_pairing.pairing_payload()
         self.assertTrue(payload["available"])

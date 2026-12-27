@@ -204,6 +204,29 @@ def _tailscale_routes(port: int) -> list[str]:
     return routes
 
 
+def t3_connect_tunnel_url(runtime_path: Path | None = None) -> str | None:
+    """Read the active T3 Connect managed tunnel hostname from T3's server-runtime.json."""
+    path = runtime_path or (HOME / ".t3/userdata/server-runtime.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tunnel = data.get("connectTunnel")
+    if not isinstance(tunnel, dict) or tunnel.get("unreachable") is True:
+        return None
+    host = str(tunnel.get("hostname") or "").strip().rstrip("/")
+    if not host:
+        return None
+    if "://" not in host:
+        host = f"https://{host}"
+    parsed = urlsplit(host)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return host
+
+
 def discover_routes(port: int, config: dict[str, Any]) -> list[str]:
     routes: list[str] = []
     host = local_hostname()
@@ -221,7 +244,10 @@ def discover_routes(port: int, config: dict[str, Any]) -> list[str]:
             tunnel = f"https://{tunnel}"
         if tunnel not in routes:
             routes.append(tunnel)
-    else:
+    connect_url = t3_connect_tunnel_url()
+    if connect_url and connect_url not in routes:
+        routes.append(connect_url)
+    if not tunnel and not connect_url:
         for url in cloudflared_hostnames(port):
             if url not in routes:
                 routes.append(url)

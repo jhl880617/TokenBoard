@@ -1540,10 +1540,27 @@ enum T3Mapping {
             } else {
                 guard isThinkingOption(optionId) else { continue }
             }
-            if let text = option.t3String("value") { return canonicalThinkingLevel(text) }
+            if let text = option.t3String("value")?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
             if let flag = option.t3Bool("value") { return flag ? "max" : "off" }
         }
         return nil
+    }
+
+    static func modelOptions(selection: CodeJSONValue?, reasoningOptionId: String?) -> [String: CodeJSONValue]? {
+        var result: [String: CodeJSONValue] = [:]
+        for option in T3ModelWire.options(in: selection) {
+            guard let optionId = option.t3String("id"), !optionId.isEmpty,
+                  let value = option.field("value") else { continue }
+            if let wanted = reasoningOptionId {
+                if optionId == wanted { continue }
+            } else if isThinkingOption(optionId) {
+                continue
+            }
+            result[optionId] = value
+        }
+        return result.isEmpty ? nil : result
     }
 
     /// 与 T3 的 `nOt` + `Yse` + `JK`（resolveThreadListStatus）同优先级：审批 > 提问 > 访客请求 > 运行/等待 > 失败/限额 > 就绪。
@@ -1606,6 +1623,7 @@ enum T3Mapping {
             messageCount: row.t3Int("visibleItemCount") ?? row.t3Int("itemCount") ?? 0,
             model: modelFullId(selection: selection),
             thinkingLevel: thinkingLevel(selection: selection, reasoningOptionId: reasoningOptionId),
+            modelOptions: modelOptions(selection: selection, reasoningOptionId: reasoningOptionId),
             running: isRunning(row: row),
             awaitingApproval: pending,
             activeClients: 1,
@@ -2112,6 +2130,28 @@ enum T3Mapping {
         model.field("capabilities")?.t3Array("optionDescriptors") ?? []
     }
 
+    static func optionDescriptors(model: CodeJSONValue) -> [CodeModelOptionDescriptor] {
+        descriptors(model: model).compactMap { raw in
+            guard let id = raw.t3String("id"), !id.isEmpty else { return nil }
+            let label = raw.t3String("label") ?? id
+            let type = raw.t3String("type") ?? "select"
+            let role = raw.t3String("role")
+            let choices: [CodeModelOptionChoice] = raw.t3Array("options").compactMap { item in
+                guard let choiceID = item.t3String("id"), !choiceID.isEmpty else { return nil }
+                let choiceLabel = item.t3String("label") ?? choiceID
+                return CodeModelOptionChoice(id: choiceID, label: choiceLabel, isDefault: item.t3Bool("isDefault"))
+            }
+            return CodeModelOptionDescriptor(
+                id: id,
+                label: label,
+                type: type,
+                role: role,
+                options: choices.isEmpty ? nil : choices,
+                currentValue: raw.field("currentValue")
+            )
+        }
+    }
+
     static func reasoningDescriptor(model: CodeJSONValue) -> CodeJSONValue? {
         let list = descriptors(model: model)
         if let match = list.first(where: { $0.t3String("role") == "reasoning" }) { return match }
@@ -2176,8 +2216,22 @@ enum T3Mapping {
             for model in models {
                 guard let slug = model.t3String("slug") else { continue }
                 let descriptor = reasoningDescriptor(model: model)
+                let parsedDescriptors = optionDescriptors(model: model)
                 let tmap = descriptor.map(thinkingMap)
-                let hasReasoning = !(tmap?.isEmpty ?? true)
+                let hasReasoning = !(tmap?.isEmpty ?? true) || parsedDescriptors.contains(where: \.isReasoning)
+                let defaultThinking: String? = {
+                    if let text = descriptor?.t3String("currentValue")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !text.isEmpty {
+                        return text
+                    }
+                    if let flag = descriptor?.field("currentValue")?.boolValue {
+                        return flag ? "max" : "off"
+                    }
+                    return descriptor?.t3Array("options").first(where: { $0.t3Bool("isDefault") == true })?.t3String("id")
+                }()
+                let aliases = model.t3Array("aliases")
+                    .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
                 result.append(
                     CodeModelOption(
                         provider: instanceId,
@@ -2188,18 +2242,24 @@ enum T3Mapping {
                         maxTokens: nil,
                         supportsImages: nil,
                         thinkingLevelMap: hasReasoning ? tmap : nil,
-                        defaultThinking: canonicalThinkingLevel(descriptor?.t3String("currentValue")),
+                        defaultThinking: defaultThinking,
                         isHidden: model.t3Bool("isCustom") != true && hidden.contains(slug),
-                        isDefault: model.t3Bool("isDefault") == true
+                        isDefault: model.t3Bool("isDefault") == true,
+                        aliases: aliases.isEmpty ? nil : aliases,
+                        optionDescriptors: parsedDescriptors.isEmpty ? nil : parsedDescriptors
                     )
                 )
             }
         }
         var catalog = CodeModelCatalog(models: result, favorites: favoriteModels(config: config),
-                                       defaultSelection: settings?.field("defaultModelSelection"))
+                                       defaultSelection: settings?.field("defaultModelSelection"),
+                                       defaultRuntimeMode: settings?.t3String("defaultRuntimeMode"))
         for (id, override) in settings?.t3Object("projectSettingsOverrides") ?? [:] {
             catalog.projectDefaults[id] = override.objectValue?["defaultModelSelection"]
             catalog.projectEngines[id] = override.t3Object("providerInstances").compactMapValues { $0.t3Bool("enabled") }
+            if let runtimeMode = override.t3String("defaultRuntimeMode"), !runtimeMode.isEmpty {
+                catalog.projectRuntimeModes[id] = runtimeMode
+            }
         }
         return catalog
     }

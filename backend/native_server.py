@@ -47,6 +47,22 @@ def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _has_balance_value(item):
+    return item.get("remainingAmount") is not None or item.get("observedAt") is not None
+
+
+def _balances_snapshot(snapshot):
+    """余额请求只裁剪响应，与小组件和完整快照共用采集、缓存与补拉。"""
+    result = {key: snapshot[key] for key in ("generatedAt", "isDemo", "isStale", "balances", "matchKeys")
+              if key in snapshot}
+    result.update(accounts=[], usage=[])
+    for field in ("staleSources", "refreshingSources"):
+        sources = [key for key in snapshot.get(field, []) if key == "snapshot" or key.startswith("balance:")]
+        if sources:
+            result[field] = sources
+    return result
+
+
 def widget_snapshot(snapshot):
     """Project the authenticated dashboard into the small-widget data contract."""
     accounts = []
@@ -96,8 +112,6 @@ class SnapshotSource:
         self._lock = threading.Lock()
         self._collect_lock = threading.Lock()
         self._sources = SourceCache()
-        self._balance_lock = threading.Lock()
-        self._balance_sources = SourceCache()
         self._active = None
         self._queued = None
         self._published = None
@@ -125,10 +139,7 @@ class SnapshotSource:
     def _balance_jobs(self):
         jobs = {}
         for name, fetch in self.source_store.fetchers().items():
-            jobs["balance:" + name] = Source(
-                fetch, 300, 12,
-                lambda item: item.get("remainingAmount") is not None or item.get("observedAt") is not None,
-            )
+            jobs["balance:" + name] = Source(fetch, 300, 12, _has_balance_value)
         return jobs
 
     def _empty_snapshot(self, now):
@@ -141,34 +152,7 @@ class SnapshotSource:
         }
 
     def read_balances_only(self, *, force=False):
-        now = datetime.now(timezone.utc)
-        jobs = self._balance_jobs()
-        if not jobs:
-            return self._empty_snapshot(now)
-        with self._balance_lock:
-            final_values, final_stale = {}, []
-            for values, pending, stale in self._balance_sources.collect(jobs, force=force):
-                final_values, final_stale = values, stale
-                if not pending:
-                    break
-        balances, match_keys = [], []
-        for key, value in final_values.items():
-            if not key.startswith("balance:") or value is None:
-                continue
-            balance = dict(value)
-            match_key = balance.pop("matchKey", None)
-            if match_key and match_key not in match_keys:
-                match_keys.append(match_key)
-            if key in final_stale and balance.get("observedAt"):
-                balance["caption"] = balance.get("caption", "") + " · 上次成功"
-            balances.append(balance)
-        result = self._empty_snapshot(now)
-        result["balances"] = balances
-        if match_keys:
-            result["matchKeys"] = match_keys
-        if final_stale:
-            result["staleSources"] = final_stale
-        return result
+        return _balances_snapshot(self.read(force=force))
 
     def _request(self, force, partial, follow=False):
         with self._lock:
@@ -234,8 +218,6 @@ class SnapshotSource:
         self._invalidate("usage:")
 
     def invalidate_sources_cache(self):
-        with self._balance_lock:
-            self._balance_sources.invalidate("balance:")
         self._invalidate("balance:")
 
     def _invalidate(self, prefix):
@@ -297,7 +279,8 @@ class SnapshotSource:
                 result["staleSources"] = stale
             if not pending:
                 return result
-            if not accounts and not balances:
+            # App 只补拉一次。先返回失败占位会让下一笔可用余额一直等到最慢来源结束。
+            if not accounts and not any(_has_balance_value(item) for item in balances):
                 continue
             result["refreshingSources"] = pending
             self._publish_partial(result)
@@ -664,9 +647,7 @@ def make_handler(source, secret, chat_store=None):
                 allows_cache = self.headers.get("X-TokenBoard-Stale-OK") == "1"
                 is_widget_snapshot = path == "/api/v1/snapshot" and qs.get("widget") == ["1"]
                 balances_only = (qs.get("balances_only") or [""])[0].strip().lower() in ("1", "true", "yes")
-                if balances_only and not is_widget_snapshot and hasattr(source, "read_balances_only"):
-                    snapshot = source.read_balances_only(force=force)
-                elif partial == "1" and allows_cache and hasattr(source, "read_partial") and not is_widget_snapshot:
+                if partial == "1" and allows_cache and hasattr(source, "read_partial") and not is_widget_snapshot:
                     snapshot = source.read_partial(force=force)
                 elif partial == "0" and not force and not is_widget_snapshot and hasattr(source, "read_settled"):
                     snapshot = source.read_settled()
@@ -674,6 +655,8 @@ def make_handler(source, secret, chat_store=None):
                     snapshot = source.read(force=True) if force else source.read()
                 if snapshot.get("isStale") and self.headers.get("X-TokenBoard-Stale-OK") != "1":
                     return self._send(503, b"{}")
+                if balances_only and not is_widget_snapshot:
+                    snapshot = _balances_snapshot(snapshot)
                 if path == "/api/v1/widget":
                     snapshot = widget_snapshot(snapshot)
                 elif is_widget_snapshot:
@@ -817,7 +800,7 @@ def make_handler(source, secret, chat_store=None):
                     return self._send_json(200, source.save_source_payload(body))
                 except ValueError as exc:
                     return self._send_json(400, {"error": str(exc)})
-            if path not in ("/api/v1/chat/completions",
+            if path not in ("/api/v1/chat/completions", "/api/v1/chat/completions/continue",
                             "/api/v1/chat/completions/edit", "/api/v1/chat/completions/retry"):
                 return self._send(404, b"{}")
             if not self._authorized():
@@ -833,6 +816,7 @@ def make_handler(source, secret, chat_store=None):
                 body,
                 editing=path.endswith("/edit"),
                 retrying=path.endswith("/retry"),
+                continuing=path.endswith("/continue"),
                 async_mode=async_mode,
             )
 
@@ -898,7 +882,7 @@ def make_handler(source, secret, chat_store=None):
             finally:
                 run.unsubscribe(sub_id)
 
-        def _handle_chat_completion(self, body, *, editing=False, retrying=False, async_mode=False):
+        def _handle_chat_completion(self, body, *, editing=False, retrying=False, continuing=False, async_mode=False):
             session_id = body.get("sessionId")
             if session_id is not None and not isinstance(session_id, str):
                 return self._send(400, b'{"error":"bad sessionId"}')
@@ -955,6 +939,10 @@ def make_handler(source, secret, chat_store=None):
                     return self._send(400, b'{"error":"bad projectInstructions"}')
 
             new_session_id = body.get("newSessionId")
+            if continuing and (new_session_id is None or not history
+                               or len(history) > chat_service.MAX_HISTORY_ITEMS
+                               or len(chat_service._sanitize_history(history)) != len(history)):
+                return self._send_json(400, {"error": "续聊需要新的会话标识和有效的历史文本。"})
             options = {}
             start = chat_manager.start_run
             if new_session_id is not None:
@@ -970,7 +958,8 @@ def make_handler(source, secret, chat_store=None):
                 session_id=session_id or None,
                 message=message,
                 attachments=attachments,
-                history=history,
+                # 仅显式续聊可将传入的历史写入新会话。普通请求仍以网关记录为准。
+                history=history if incognito or continuing else None,
                 incognito=incognito,
                 model=model,
                 thinking=thinking,

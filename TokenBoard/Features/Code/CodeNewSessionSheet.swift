@@ -12,8 +12,10 @@ struct CodeNewSessionSheet: View {
     @State private var selectedCwd = ""
     @State private var selectedEngine = ""
     @State private var followsDefault = true
-    @State private var thinking: CodeThinkingLevel? = nil
+    @State private var thinking: String? = nil
     @State private var modelID: String?
+    @State private var modelOptions: [String: CodeJSONValue] = [:]
+    @State private var interactionMode: String? = "default"
     @State private var requestError: String?
     @State private var creating = false
 
@@ -40,7 +42,8 @@ struct CodeNewSessionSheet: View {
         let resolvedModel = store.defaultModel(for: selectedEngine, project: selectedProjectID)
         modelID = resolvedModel?.fullId
         thinking = store.defaultThinking(for: selectedEngine, project: selectedProjectID)
-            ?? CodeThinkingLevel.optionalFromServer(resolvedModel?.defaultThinking)
+            ?? resolvedModel?.defaultThinking
+        modelOptions = store.defaultModelOptions(for: selectedEngine, project: selectedProjectID)
     }
 
     /// 仅展示项目列表（包含 T3 的「无项目」），不再列出 Mac 目录浏览器。
@@ -106,11 +109,14 @@ struct CodeNewSessionSheet: View {
                         requiresImages: false,
                         allowsDefaultModel: false,
                         availableRuntimeModes: [],
+                        availableInteractionModes: ["default", "plan"],
                         isDisabled: creating,
                         activeEngine: engineBinding,
                         modelID: $modelID,
                         thinking: $thinking,
+                        modelOptions: $modelOptions,
                         selectedRuntimeMode: .constant(nil),
+                        selectedInteractionMode: $interactionMode,
                         onUserModifiedSelection: { followsDefault = false },
                         topAccessory: {
                             ClaudeSectionHeader(title: "项目", leading: 4, top: 20, bottom: 8)
@@ -154,7 +160,8 @@ struct CodeNewSessionSheet: View {
                 let resolved = store.defaultModel(for: selectedEngine, project: selectedProjectID)
                 self.modelID = resolved?.fullId
                 self.thinking = store.defaultThinking(for: selectedEngine, project: selectedProjectID)
-                    ?? CodeThinkingLevel.optionalFromServer(resolved?.defaultThinking)
+                    ?? resolved?.defaultThinking
+                self.modelOptions = store.defaultModelOptions(for: selectedEngine, project: selectedProjectID)
             }
         }
         .task {
@@ -232,11 +239,14 @@ struct CodeNewSessionSheet: View {
         requestError = nil
         Task {
             let model = store.model(modelID, engine: selectedEngine)
-            let supported = CodeThinkingLevel.supportedCases(for: model)
-            let resolvedThinking = supported.isEmpty ? nil : thinking?.resolvedForModel(model)
+            let choices = model?.reasoningChoices ?? []
+            let resolvedThinking = choices.isEmpty ? nil : (model?.resolvedReasoningOptionID(thinking) ?? thinking)
+            let extraOptions = modelOptions.isEmpty ? nil : modelOptions
+            let resolvedInteraction = interactionMode == "plan" ? "plan" : nil
             if let sid = await store.createSession(
                 cwd: selectedCwd, engine: selectedEngine, model: modelID,
-                thinkingLevel: resolvedThinking, title: nil
+                thinkingLevel: resolvedThinking, title: nil,
+                modelOptions: extraOptions, interactionMode: resolvedInteraction
             ) {
                 onCreated(sid)
                 dismiss()
@@ -258,29 +268,39 @@ struct CodeModelSelectionSheet: View {
     let engine: String?
     let originalRuntimeMode: String?
     let availableRuntimeModes: [String]
+    let originalInteractionMode: String?
+    let availableInteractionModes: [String]
+    let originalModelOptions: [String: CodeJSONValue]
     let onSelectEngine: ((String) -> Void)?
     let onSelectRuntimeMode: ((String) -> Void)?
-    let onSave: (String?, String?) -> Void
+    let onSelectInteractionMode: ((String) -> Void)?
+    let onSave: (String?, String?, [String: CodeJSONValue]?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var activeEngine: String?
     @State private var modelID: String?
-    @State private var thinking: CodeThinkingLevel?
+    @State private var thinking: String?
+    @State private var modelOptions: [String: CodeJSONValue]
     @State private var selectedRuntimeMode: String?
+    @State private var selectedInteractionMode: String?
 
     init(
         store: CodeStore,
         modelID: String?,
-        thinking: CodeThinkingLevel?,
+        thinking: String?,
+        modelOptions: [String: CodeJSONValue] = [:],
         requiresImages: Bool = false,
         allowsDefaultModel: Bool = false,
         projectID: String? = nil,
         engine: String? = nil,
         runtimeMode: String? = nil,
         availableRuntimeModes: [String] = [],
+        interactionMode: String? = nil,
+        availableInteractionModes: [String] = [],
         onSelectEngine: ((String) -> Void)? = nil,
         onSelectRuntimeMode: ((String) -> Void)? = nil,
-        onSave: @escaping (String?, String?) -> Void
+        onSelectInteractionMode: ((String) -> Void)? = nil,
+        onSave: @escaping (String?, String?, [String: CodeJSONValue]?) -> Void
     ) {
         self.store = store
         self.projectID = projectID
@@ -290,13 +310,19 @@ struct CodeModelSelectionSheet: View {
         self.engine = engine
         self.originalRuntimeMode = runtimeMode
         self.availableRuntimeModes = availableRuntimeModes
+        self.originalInteractionMode = interactionMode
+        self.availableInteractionModes = availableInteractionModes
+        self.originalModelOptions = modelOptions
         self.onSelectEngine = onSelectEngine
         self.onSelectRuntimeMode = onSelectRuntimeMode
+        self.onSelectInteractionMode = onSelectInteractionMode
         self.onSave = onSave
         _activeEngine = State(initialValue: engine)
         _modelID = State(initialValue: modelID)
         _thinking = State(initialValue: thinking)
+        _modelOptions = State(initialValue: modelOptions)
         _selectedRuntimeMode = State(initialValue: runtimeMode)
+        _selectedInteractionMode = State(initialValue: interactionMode)
     }
 
     private var readyEngines: [CodeEngineStatus] {
@@ -307,19 +333,21 @@ struct CodeModelSelectionSheet: View {
         guard let activeEngine, readyEngines.contains(where: { $0.engine == activeEngine }) else { return nil }
         let retained = !allowsDefaultModel && activeEngine == engine ? originalModelID : nil
         let all = store.models(for: activeEngine, retaining: retained).filter { !requiresImages || $0.supportsImages != false }
-        return all.first { $0.fullId == modelID || $0.id == modelID }
+        guard let modelID else { return nil }
+        return all.first { $0.matchesModelID(modelID) }
     }
 
-    private var levels: [CodeThinkingLevel] {
-        CodeThinkingLevel.supportedCases(for: selectedModel)
+    private var reasoningChoices: [CodeModelOptionChoice] {
+        selectedModel?.reasoningChoices ?? []
     }
 
-    private var displayedThinking: CodeThinkingLevel? {
-        if let thinking, levels.contains(thinking) { return thinking }
-        if let level = CodeThinkingLevel.optionalFromServer(selectedModel?.defaultThinking), levels.contains(level) { return level }
-        return levels.first(where: { $0 == .medium })
-            ?? levels.first(where: { $0 == .low })
-            ?? levels.first
+    private var displayedThinkingID: String? {
+        if let resolved = selectedModel?.resolvedReasoningOptionID(thinking) { return resolved }
+        if let resolved = selectedModel?.resolvedReasoningOptionID(selectedModel?.defaultThinking) { return resolved }
+        if let def = reasoningChoices.first(where: { $0.isDefault == true }) { return def.id }
+        return reasoningChoices.first(where: { $0.id == "medium" })?.id
+            ?? reasoningChoices.first(where: { $0.id == "low" })?.id
+            ?? reasoningChoices.first?.id
     }
 
     private var canConfirm: Bool {
@@ -334,6 +362,9 @@ struct CodeModelSelectionSheet: View {
         if let mode = selectedRuntimeMode, mode != originalRuntimeMode {
             onSelectRuntimeMode?(mode)
         }
+        if let mode = selectedInteractionMode, mode != originalInteractionMode {
+            onSelectInteractionMode?(mode)
+        }
         let resolvedModelID: String? = if let selectedModel {
             selectedModel.fullId
         } else if let raw = modelID, !raw.isEmpty {
@@ -341,8 +372,13 @@ struct CodeModelSelectionSheet: View {
         } else {
             nil
         }
-        let resolvedThinking = levels.isEmpty ? nil : displayedThinking?.resolvedForModel(selectedModel)
-        onSave(resolvedModelID, resolvedThinking)
+        let resolvedThinking = reasoningChoices.isEmpty ? nil : displayedThinkingID
+        let validOptionIDs = Set((selectedModel?.extraOptionDescriptors ?? []).map(\.id))
+        let filteredOptions = modelOptions.filter { validOptionIDs.contains($0.key) }
+        let optionsToSend: [String: CodeJSONValue]? = (filteredOptions != originalModelOptions || resolvedModelID != originalModelID)
+            ? (filteredOptions.isEmpty ? nil : filteredOptions)
+            : nil
+        onSave(resolvedModelID, resolvedThinking, optionsToSend)
         dismiss()
     }
 
@@ -352,6 +388,14 @@ struct CodeModelSelectionSheet: View {
         case "auto-accept-edits": return "改文件不用问"
         case "auto": return "自动处理"
         case "full-access": return "完全访问"
+        default: return mode
+        }
+    }
+
+    static func interactionModeLabel(_ mode: String) -> String {
+        switch mode {
+        case "default": return "默认"
+        case "plan": return "规划 (Plan)"
         default: return mode
         }
     }
@@ -367,11 +411,14 @@ struct CodeModelSelectionSheet: View {
                     requiresImages: requiresImages,
                     allowsDefaultModel: allowsDefaultModel,
                     availableRuntimeModes: availableRuntimeModes,
+                    availableInteractionModes: availableInteractionModes,
                     isDisabled: false,
                     activeEngine: $activeEngine,
                     modelID: $modelID,
                     thinking: $thinking,
-                    selectedRuntimeMode: $selectedRuntimeMode
+                    modelOptions: $modelOptions,
+                    selectedRuntimeMode: $selectedRuntimeMode,
+                    selectedInteractionMode: $selectedInteractionMode
                 )
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -394,11 +441,14 @@ struct CodeModelSelectionSheet: View {
             activeEngine = first
             modelID = nil
             thinking = nil
+            modelOptions = [:]
         }
         .onChange(of: selectedModel?.fullId) { _, _ in
-            if !levels.isEmpty, let thinking, !levels.contains(thinking) {
-                self.thinking = displayedThinking
+            if !reasoningChoices.isEmpty, selectedModel?.resolvedReasoningOptionID(thinking) == nil {
+                self.thinking = displayedThinkingID
             }
+            let validIDs = Set((selectedModel?.extraOptionDescriptors ?? []).map(\.id))
+            modelOptions = modelOptions.filter { validIDs.contains($0.key) }
         }
         .presentationDetents([.medium, .large])
         .presentationContentInteraction(.scrolls)
@@ -420,11 +470,14 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
     let requiresImages: Bool
     let allowsDefaultModel: Bool
     let availableRuntimeModes: [String]
+    let availableInteractionModes: [String]
     let isDisabled: Bool
     @Binding var activeEngine: String?
     @Binding var modelID: String?
-    @Binding var thinking: CodeThinkingLevel?
+    @Binding var thinking: String?
+    @Binding var modelOptions: [String: CodeJSONValue]
     @Binding var selectedRuntimeMode: String?
+    @Binding var selectedInteractionMode: String?
     var onUserModifiedSelection: (() -> Void)? = nil
     @ViewBuilder var topAccessory: () -> TopAccessory
 
@@ -436,11 +489,14 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
         requiresImages: Bool,
         allowsDefaultModel: Bool,
         availableRuntimeModes: [String],
+        availableInteractionModes: [String] = [],
         isDisabled: Bool,
         activeEngine: Binding<String?>,
         modelID: Binding<String?>,
-        thinking: Binding<CodeThinkingLevel?>,
+        thinking: Binding<String?>,
+        modelOptions: Binding<[String: CodeJSONValue]> = .constant([:]),
         selectedRuntimeMode: Binding<String?>,
+        selectedInteractionMode: Binding<String?> = .constant(nil),
         onUserModifiedSelection: (() -> Void)? = nil,
         @ViewBuilder topAccessory: @escaping () -> TopAccessory
     ) {
@@ -451,11 +507,14 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
         self.requiresImages = requiresImages
         self.allowsDefaultModel = allowsDefaultModel
         self.availableRuntimeModes = availableRuntimeModes
+        self.availableInteractionModes = availableInteractionModes
         self.isDisabled = isDisabled
         self._activeEngine = activeEngine
         self._modelID = modelID
         self._thinking = thinking
+        self._modelOptions = modelOptions
         self._selectedRuntimeMode = selectedRuntimeMode
+        self._selectedInteractionMode = selectedInteractionMode
         self.onUserModifiedSelection = onUserModifiedSelection
         self.topAccessory = topAccessory
     }
@@ -471,23 +530,71 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
     private var visibleModels: [CodeModelOption] {
         guard let activeEngine, readyEngines.contains(where: { $0.engine == activeEngine }) else { return [] }
         let retained = !allowsDefaultModel && activeEngine == originalEngine ? originalModelID : nil
-        return store.models(for: activeEngine, retaining: retained).filter { !requiresImages || $0.supportsImages != false }
+        let filtered = store.models(for: activeEngine, retaining: retained).filter { !requiresImages || $0.supportsImages != false }
+        var starred: [CodeModelOption] = []
+        var others: [CodeModelOption] = []
+        for model in filtered {
+            if store.isFavoriteModel(engine: activeEngine, model: model) {
+                starred.append(model)
+            } else {
+                others.append(model)
+            }
+        }
+        return starred + others
     }
 
     private var selectedModel: CodeModelOption? {
-        visibleModels.first { $0.fullId == modelID || $0.id == modelID }
+        guard let modelID else { return nil }
+        return visibleModels.first { $0.matchesModelID(modelID) }
     }
 
-    private var levels: [CodeThinkingLevel] {
-        CodeThinkingLevel.supportedCases(for: selectedModel)
+    private var reasoningChoices: [CodeModelOptionChoice] {
+        selectedModel?.reasoningChoices ?? []
     }
 
-    private var displayedThinking: CodeThinkingLevel? {
-        if let thinking, levels.contains(thinking) { return thinking }
-        if let level = CodeThinkingLevel.optionalFromServer(selectedModel?.defaultThinking), levels.contains(level) { return level }
-        return levels.first(where: { $0 == .medium })
-            ?? levels.first(where: { $0 == .low })
-            ?? levels.first
+    private var extraDescriptors: [CodeModelOptionDescriptor] {
+        selectedModel?.extraOptionDescriptors ?? []
+    }
+
+    private var hasAnyOptions: Bool {
+        !reasoningChoices.isEmpty || !extraDescriptors.isEmpty || !availableRuntimeModes.isEmpty || !availableInteractionModes.isEmpty
+    }
+
+    private var displayedThinkingID: String? {
+        if let resolved = selectedModel?.resolvedReasoningOptionID(thinking) { return resolved }
+        if let resolved = selectedModel?.resolvedReasoningOptionID(selectedModel?.defaultThinking) { return resolved }
+        if let def = reasoningChoices.first(where: { $0.isDefault == true }) { return def.id }
+        return reasoningChoices.first(where: { $0.id == "medium" })?.id
+            ?? reasoningChoices.first(where: { $0.id == "low" })?.id
+            ?? reasoningChoices.first?.id
+    }
+
+    private var displayedThinkingLabel: String {
+        if let id = displayedThinkingID,
+           let choice = reasoningChoices.first(where: { $0.id == id }) {
+            return CodeThinkingDisplay.label(id: choice.id, serverLabel: choice.label)
+        }
+        if let raw = thinking, !raw.isEmpty {
+            return CodeThinkingDisplay.label(id: raw)
+        }
+        return "默认"
+    }
+
+    private static func descriptorTitle(_ descriptor: CodeModelOptionDescriptor) -> String {
+        switch descriptor.id.lowercased() {
+        case "servicetier": return "服务层级"
+        case "cyberaccessprogram": return "安全访问"
+        case "contextwindow": return "上下文窗口"
+        case "ultracode": return "Ultracode"
+        default: return descriptor.label
+        }
+    }
+
+    private static func optionChoiceLabel(_ choice: CodeModelOptionChoice) -> String {
+        switch choice.id.lowercased() {
+        case "default", "standard": return choice.label == "Standard" ? "标准" : choice.label
+        default: return choice.label
+        }
     }
 
     private func isFavoriteSelected(_ favorite: CodeFavoriteModel) -> Bool {
@@ -519,7 +626,7 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
 
             topAccessory()
 
-            if !levels.isEmpty || !availableRuntimeModes.isEmpty {
+            if hasAnyOptions {
                 ClaudeSectionHeader(title: "选项", leading: 4, top: favorites.isEmpty && TopAccessory.self == EmptyView.self ? 4 : 20, bottom: 8)
                 optionsCard
             }
@@ -527,7 +634,7 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
             ClaudeSectionHeader(
                 title: readyEngines.count > 1 ? "全部模型" : "模型",
                 leading: 4,
-                top: (favorites.isEmpty && TopAccessory.self == EmptyView.self && levels.isEmpty && availableRuntimeModes.isEmpty) ? 4 : 20,
+                top: (favorites.isEmpty && TopAccessory.self == EmptyView.self && !hasAnyOptions) ? 4 : 20,
                 bottom: 8
             )
 
@@ -551,6 +658,7 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
                         activeEngine = fav.engine
                         modelID = fav.fullId
                         thinking = nil
+                        modelOptions = [:]
                     } label: {
                         HStack(spacing: 6) {
                             CodeHarnessIcon(engine: fav.engine, driver: fav.driver, size: 14)
@@ -587,8 +695,10 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
     }
 
     private var optionsCard: some View {
-        let hasThinking = !levels.isEmpty
+        let hasThinking = !reasoningChoices.isEmpty
+        let extras = extraDescriptors
         let hasRuntimeMode = !availableRuntimeModes.isEmpty
+        let hasInteractionMode = !availableInteractionModes.isEmpty
         return VStack(spacing: 0) {
             if hasThinking {
                 HStack(spacing: 10) {
@@ -597,21 +707,22 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
                         .foregroundStyle(ClaudePalette.ink)
                     Spacer(minLength: 8)
                     Menu {
-                        ForEach(levels) { level in
+                        ForEach(reasoningChoices) { choice in
+                            let label = CodeThinkingDisplay.label(id: choice.id, serverLabel: choice.label)
                             Button {
                                 ClaudeHaptics.impact()
-                                thinking = level
+                                thinking = choice.id
                             } label: {
-                                if displayedThinking == level {
-                                    Label(level.title, image: "ClaudeIconCheck")
+                                if displayedThinkingID == choice.id {
+                                    Label(label, image: "ClaudeIconCheck")
                                 } else {
-                                    Text(level.title)
+                                    Text(label)
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(displayedThinking?.title ?? "默认")
+                            Text(displayedThinkingLabel)
                                 .font(BoardFont.sans(14.5, weight: .medium))
                             ClaudeGlyph.upDown.sized(ClaudeGlyph.Size.inline)
                         }
@@ -624,7 +735,14 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
                 .padding(.vertical, 12)
             }
 
-            if hasThinking && hasRuntimeMode {
+            ForEach(Array(extras.enumerated()), id: \.element.id) { index, descriptor in
+                if hasThinking || index > 0 {
+                    ClaudeDivider(leading: 14, trailing: 14)
+                }
+                extraOptionRow(descriptor)
+            }
+
+            if (hasThinking || !extras.isEmpty) && hasRuntimeMode {
                 ClaudeDivider(leading: 14, trailing: 14)
             }
 
@@ -662,8 +780,113 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
             }
+
+            if (hasThinking || !extras.isEmpty || hasRuntimeMode) && hasInteractionMode {
+                ClaudeDivider(leading: 14, trailing: 14)
+            }
+
+            if hasInteractionMode {
+                let activeInteraction = selectedInteractionMode ?? availableInteractionModes.first ?? "default"
+                HStack(spacing: 10) {
+                    Text("交互模式")
+                        .font(BoardFont.sans(15))
+                        .foregroundStyle(ClaudePalette.ink)
+                    Spacer(minLength: 8)
+                    Menu {
+                        ForEach(availableInteractionModes, id: \.self) { mode in
+                            Button {
+                                ClaudeHaptics.impact()
+                                selectedInteractionMode = mode
+                            } label: {
+                                if activeInteraction == mode {
+                                    Label(CodeModelSelectionSheet.interactionModeLabel(mode), image: "ClaudeIconCheck")
+                                } else {
+                                    Text(CodeModelSelectionSheet.interactionModeLabel(mode))
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(CodeModelSelectionSheet.interactionModeLabel(activeInteraction))
+                                .font(BoardFont.sans(14.5, weight: .medium))
+                            ClaudeGlyph.upDown.sized(ClaudeGlyph.Size.inline)
+                        }
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(isDisabled)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
         }
         .claudeCard()
+    }
+
+    @ViewBuilder
+    private func extraOptionRow(_ descriptor: CodeModelOptionDescriptor) -> some View {
+        if descriptor.type == "boolean" {
+            let binding = Binding<Bool>(
+                get: { modelOptions[descriptor.id]?.boolValue ?? descriptor.currentValue?.boolValue ?? false },
+                set: { newValue in
+                    ClaudeHaptics.impact()
+                    onUserModifiedSelection?()
+                    modelOptions[descriptor.id] = .bool(newValue)
+                }
+            )
+            HStack(spacing: 10) {
+                Text(Self.descriptorTitle(descriptor))
+                    .font(BoardFont.sans(15))
+                    .foregroundStyle(ClaudePalette.ink)
+                Spacer(minLength: 8)
+                Toggle("", isOn: binding)
+                    .labelsHidden()
+                    .tint(BoardTheme.accent)
+                    .disabled(isDisabled)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        } else if let choices = descriptor.options, !choices.isEmpty {
+            let currentID = modelOptions[descriptor.id]?.stringValue
+                ?? descriptor.currentValue?.stringValue
+                ?? choices.first(where: { $0.isDefault == true })?.id
+                ?? choices.first?.id
+                ?? ""
+            let currentChoice = choices.first(where: { $0.id == currentID })
+            HStack(spacing: 10) {
+                Text(Self.descriptorTitle(descriptor))
+                    .font(BoardFont.sans(15))
+                    .foregroundStyle(ClaudePalette.ink)
+                Spacer(minLength: 8)
+                Menu {
+                    ForEach(choices) { choice in
+                        let label = Self.optionChoiceLabel(choice)
+                        Button {
+                            ClaudeHaptics.impact()
+                            onUserModifiedSelection?()
+                            modelOptions[descriptor.id] = .string(choice.id)
+                        } label: {
+                            if currentID == choice.id {
+                                Label(label, image: "ClaudeIconCheck")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(currentChoice.map(Self.optionChoiceLabel) ?? currentID)
+                            .font(BoardFont.sans(14.5, weight: .medium))
+                        ClaudeGlyph.upDown.sized(ClaudeGlyph.Size.inline)
+                    }
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .contentShape(Rectangle())
+                }
+                .disabled(isDisabled)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
     }
 
     private var providerSwitcher: some View {
@@ -679,11 +902,13 @@ struct CodeModelPickerContent<TopAccessory: View>: View {
                         if allowsDefaultModel {
                             modelID = nil
                             thinking = nil
+                            modelOptions = [:]
                         } else {
                             let resolved = store.defaultModel(for: eng.engine, project: projectID)
                             modelID = resolved?.fullId
                             thinking = store.defaultThinking(for: eng.engine, project: projectID)
-                                ?? CodeThinkingLevel.optionalFromServer(resolved?.defaultThinking)
+                                ?? resolved?.defaultThinking
+                            modelOptions = store.defaultModelOptions(for: eng.engine, project: projectID)
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -846,11 +1071,14 @@ extension CodeModelPickerContent where TopAccessory == EmptyView {
         requiresImages: Bool,
         allowsDefaultModel: Bool,
         availableRuntimeModes: [String],
+        availableInteractionModes: [String] = [],
         isDisabled: Bool,
         activeEngine: Binding<String?>,
         modelID: Binding<String?>,
-        thinking: Binding<CodeThinkingLevel?>,
+        thinking: Binding<String?>,
+        modelOptions: Binding<[String: CodeJSONValue]> = .constant([:]),
         selectedRuntimeMode: Binding<String?>,
+        selectedInteractionMode: Binding<String?> = .constant(nil),
         onUserModifiedSelection: (() -> Void)? = nil
     ) {
         self.init(
@@ -861,11 +1089,14 @@ extension CodeModelPickerContent where TopAccessory == EmptyView {
             requiresImages: requiresImages,
             allowsDefaultModel: allowsDefaultModel,
             availableRuntimeModes: availableRuntimeModes,
+            availableInteractionModes: availableInteractionModes,
             isDisabled: isDisabled,
             activeEngine: activeEngine,
             modelID: modelID,
             thinking: thinking,
+            modelOptions: modelOptions,
             selectedRuntimeMode: selectedRuntimeMode,
+            selectedInteractionMode: selectedInteractionMode,
             onUserModifiedSelection: onUserModifiedSelection,
             topAccessory: { EmptyView() }
         )

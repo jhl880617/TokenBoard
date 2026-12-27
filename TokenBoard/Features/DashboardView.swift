@@ -118,11 +118,11 @@ struct DashboardView: View {
                         bottomUpdatedFooter(snapshot: snapshot)
                             .padding(.top, 20)
                             .id("dashboard.scroll.footer")
-                    } else if let error = store.errorMessage {
+                    } else if !store.isLoading, let error = store.refreshFailureMessage {
                         ClaudeEmptyStateView(
                             icon: .wifi,
                             iconTint: BoardTheme.accent,
-                            title: "无法连接电脑",
+                            title: "暂时无法载入用量",
                             message: error,
                             style: .card,
                             primaryTitle: "重试",

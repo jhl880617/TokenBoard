@@ -997,15 +997,25 @@ struct ClaudeGhostIcon: View {
     }
 }
 
-/// 统一的顶部防透底渐变遮罩（纯色画布覆盖状态栏 + 顶栏，下方 22pt 多段柔和羽化，无实时毛玻璃滚动掉帧）。
-/// 需挂在 `.padding(.top, -topInset)` 之后的 `.overlay(alignment: .top)` 上。
+/// 顶栏叠在安全区内，对话滚动区则从屏幕顶端开始。安全区高度只在滚动区和遮罩中计入一次。
+enum ClaudeTranscriptLayout {
+    static let toolbarHeight: CGFloat = 54
+    static let fadeEnd: CGFloat = 96
+    static let searchButtonSize: CGFloat = 44
+
+    static func contentTop(topInset: CGFloat, showsSearchBar: Bool = false) -> CGFloat {
+        let searchEnd = showsSearchBar ? toolbarHeight + searchButtonSize + 12 : 0
+        return topInset + max(fadeEnd, searchEnd)
+    }
+}
+
+/// 顶部渐隐与对话首项共用同一条边界，滚动时正文仍能滑入顶栏下方。
 struct ClaudeTopHeaderBackdrop: View {
     let topInset: CGFloat
 
     var body: some View {
-        let totalHeight = max(1, topInset + 96)
         ClaudeProgressiveHeaderBlur()
-            .frame(height: totalHeight)
+            .frame(height: topInset + ClaudeTranscriptLayout.fadeEnd)
             .offset(y: -topInset)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

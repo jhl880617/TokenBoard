@@ -56,6 +56,7 @@ PROBE_CANDIDATES = (
     "billing/credit",
 )
 
+# 自动识别时，原始配额和累计充值额都不能直接当作可用余额。手填的字段路径仍可读取原值。
 BALANCE_KEY_PRIORITY = (
     "total_available_credits",
     "available_credits",
@@ -67,10 +68,7 @@ BALANCE_KEY_PRIORITY = (
     "totalBalance",
     "available",
     "left",
-    "quota",
     "credit",
-    "total_credits",
-    "total_granted",
     "money",
     "amount",
 )
@@ -339,23 +337,34 @@ def detect_currency(json_obj, base_url: str = "", explicit_currency: str = "AUTO
     return "USD"
 
 
+def _openrouter_remaining(obj: dict) -> float | None:
+    total, _ = resolve_json_path(obj, "data.total_credits")
+    used, _ = resolve_json_path(obj, "data.total_usage")
+    if total is None or used is None:
+        return None
+    remaining = total - used
+    return max(0.0, remaining) if math.isfinite(remaining) else None
+
+
+def _newapi_balance(obj: dict, prefix: str = "") -> float | None:
+    quota, _ = resolve_json_path(obj, prefix + "quota")
+    per_unit, _ = resolve_json_path(obj, prefix + "quota_per_unit")
+    if quota is None or per_unit is None or per_unit <= 0:
+        return None
+    amount = quota / per_unit
+    return amount if math.isfinite(amount) else None
+
+
 def extract_balance_path(json_obj: dict, base_url: str = "") -> tuple[str | None, float | None, str]:
     """Identify numeric balance path & currency from arbitrary JSON payloads."""
-    # OpenRouter /api/v1/credits style: data.total_credits - data.total_usage
-    data = json_obj.get("data") if isinstance(json_obj.get("data"), dict) else None
-    if data and "total_credits" in data and "total_usage" in data:
-        tot, _ = _to_number_and_symbol(data.get("total_credits"))
-        used, _ = _to_number_and_symbol(data.get("total_usage"))
-        if tot is not None and used is not None:
-            return "data.__openrouter_remaining__", max(0.0, tot - used), detect_currency(json_obj, base_url)
+    remaining = _openrouter_remaining(json_obj)
+    if remaining is not None:
+        return "data.__openrouter_remaining__", remaining, detect_currency(json_obj, base_url)
 
     def _check_dict(d: dict, prefix: str) -> tuple[str, float, str | None] | None:
-        # NewAPI / OneAPI style: quota + quota_per_unit
-        if "quota" in d and "quota_per_unit" in d:
-            q, _ = _to_number_and_symbol(d.get("quota"))
-            per, _ = _to_number_and_symbol(d.get("quota_per_unit"))
-            if q is not None and per is not None and per > 0:
-                return (f"{prefix}__newapi_quota__" if prefix else "__newapi_quota__", q / per, None)
+        amount = _newapi_balance(d)
+        if amount is not None:
+            return f"{prefix}__newapi_quota__", amount, None
         for key in BALANCE_KEY_PRIORITY:
             if key in d:
                 val, hint = _to_number_and_symbol(d[key])
@@ -557,19 +566,11 @@ def _evaluate_json_amount(
     explicit_currency: str,
 ) -> tuple[float | None, str]:
     currency = detect_currency(json_obj, base_url, explicit_currency=explicit_currency)
+    # 已确认计算方式的来源缺少字段时，交给分源缓存保留上次成功值，避免误用其他金额。
     if balance_path == "data.__openrouter_remaining__":
-        d = json_obj.get("data") or {}
-        tot, _ = _to_number_and_symbol(d.get("total_credits"))
-        used, _ = _to_number_and_symbol(d.get("total_usage"))
-        if tot is not None and used is not None:
-            return max(0.0, tot - used), currency
-    if balance_path.endswith("__newapi_quota__"):
-        prefix = balance_path[:-len("__newapi_quota__")].rstrip(".")
-        target = json_obj.get(prefix) if prefix and isinstance(json_obj.get(prefix), dict) else json_obj
-        q, _ = _to_number_and_symbol(target.get("quota"))
-        per, _ = _to_number_and_symbol(target.get("quota_per_unit"))
-        if q is not None and per is not None and per > 0:
-            return q / per, currency
+        return _openrouter_remaining(json_obj), currency
+    if balance_path.rsplit(".", 1)[-1] == "__newapi_quota__":
+        return _newapi_balance(json_obj, balance_path.removesuffix("__newapi_quota__")), currency
 
     if balance_path:
         amt, hint = resolve_json_path(json_obj, balance_path)
@@ -586,13 +587,14 @@ def _evaluate_json_amount(
         d = json_obj.get("data")
         if isinstance(d, dict):
             for key in ("balance", "quota", "available_balance", "remaining"):
+                if key == "quota":
+                    amount = _newapi_balance(d)
+                    if amount is not None:
+                        return amount, currency
+                    continue
                 if key in d:
                     amt, hint = _to_number_and_symbol(d.get(key))
                     if amt is not None:
-                        if key == "quota":
-                            per, _ = _to_number_and_symbol(d.get("quota_per_unit"))
-                            if per and per > 0:
-                                amt = amt / per
                         return amt, detect_currency(json_obj, base_url, explicit_currency=explicit_currency, value_hint=hint)
     # Fallback smart scan
     _, amt, auto_cur = extract_balance_path(json_obj, base_url)

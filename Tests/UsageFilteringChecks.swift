@@ -266,9 +266,12 @@ struct UsageFilteringChecks {
         await store.load()
         let successfulCalls = await probe.calls
         precondition(successfulCalls == 2 && store.snapshot != nil)
+        let lastSuccess = store.snapshot?.generatedAt
         await probe.failNext()
         await store.load()
-        precondition(store.snapshot != nil && store.errorMessage == "刷新失败，请稍后重试。仍显示上次快照。")
+        precondition(store.snapshot?.generatedAt == lastSuccess)
+        precondition(store.errorMessage == "暂时无法刷新，请稍后重试。仍显示上次快照。")
+        precondition(store.refreshFailureMessage == store.errorMessage)
         print("Provider 过滤、额度切换、进度、刷新及失败保留快照核对通过。")
     }
 }

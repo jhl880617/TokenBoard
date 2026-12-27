@@ -54,11 +54,12 @@ struct CodeSessionTranscriptContent: View {
     @Binding var selectingText: IdentifiableCodeText?
     @Binding var sharingText: IdentifiableCodeText?
     @Binding var showsScheduledTasks: Bool
-    let visibleGroupLimit: Int
+    let visibleGroupRange: Range<Int>
     var activeSearchGroupID: String? = nil
     var matchedSearchGroupIDs: Set<String> = []
     var onOpenThread: ((String) -> Void)? = nil
-    let onLoadOlderHistory: (_ anchorGroupID: String?, _ hasHiddenLocalGroups: Bool) -> Void
+    let onLoadOlderHistory: () -> Void
+    let onLoadNewerHistory: () -> Void
 
     @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -72,15 +73,15 @@ struct CodeSessionTranscriptContent: View {
     var body: some View {
         // 固定使用 VStack + 有界尾部窗口：进页只排版最近一段（不卡），全量真实高度（上滑绝不跳变），不切容器也不触发 iOS 26 LazyVStack 白屏。
         let allGroups = groups
-        let hiddenLocalCount = max(0, allGroups.count - visibleGroupLimit)
-        let visibleGroups = hiddenLocalCount > 0 ? Array(allGroups.suffix(visibleGroupLimit)) : allGroups
+        let range = visibleGroupRange.clamped(to: allGroups.indices)
+        let visibleGroups = Array(allGroups[range])
         VStack(alignment: .leading, spacing: 14) {
-            transcriptItems(visibleGroups, hiddenLocalCount: hiddenLocalCount)
+            transcriptItems(visibleGroups, hasOlder: range.lowerBound > 0, hasNewer: range.upperBound < allGroups.count)
         }
     }
 
     @ViewBuilder
-    private func transcriptItems(_ currentGroups: [CodeTimelineGroup], hiddenLocalCount: Int) -> some View {
+    private func transcriptItems(_ currentGroups: [CodeTimelineGroup], hasOlder: Bool, hasNewer: Bool) -> some View {
         if store.linkPhase.isBusy, store.sessionError != nil {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.mini)
@@ -112,8 +113,8 @@ struct CodeSessionTranscriptContent: View {
                 )
         }
 
-        if hiddenLocalCount > 0 || store.hasMoreHistory || store.isLoadingOlderHistory {
-            olderHistoryHeader(anchorGroupID: currentGroups.first?.id, hiddenLocalCount: hiddenLocalCount)
+        if hasOlder || store.hasMoreHistory || store.isLoadingOlderHistory {
+            historyButton(older: true)
         }
 
         let waitingForHistory = store.isSessionLoading && currentGroups.isEmpty
@@ -129,7 +130,8 @@ struct CodeSessionTranscriptContent: View {
         } else if currentGroups.isEmpty {
             emptyConversationHint
         } else {
-            conversationRows(currentGroups)
+            conversationRows(currentGroups, includesLatest: !hasNewer)
+            if hasNewer { historyButton(older: false) }
         }
 
         Color.clear
@@ -159,20 +161,20 @@ struct CodeSessionTranscriptContent: View {
         }
     }
 
-    private func olderHistoryHeader(anchorGroupID: String?, hiddenLocalCount: Int) -> some View {
+    private func historyButton(older: Bool) -> some View {
         HStack {
             Spacer()
             Button {
                 ClaudeHaptics.impact()
-                onLoadOlderHistory(anchorGroupID, hiddenLocalCount > 0)
+                if older { onLoadOlderHistory() } else { onLoadNewerHistory() }
             } label: {
                 HStack(spacing: 7) {
-                    if store.isLoadingOlderHistory {
+                    if older && store.isLoadingOlderHistory {
                         ProgressView().controlSize(.mini)
                         Text("正在加载更早的活动…")
                     } else {
-                        ClaudeGlyph.up.sized(12)
-                        Text("加载更早的活动")
+                        (older ? ClaudeGlyph.up : ClaudeGlyph.down).sized(12)
+                        Text(older ? "加载更早的活动" : "加载较新的活动")
                     }
                 }
                 .font(BoardFont.sans(13.5, weight: .medium))
@@ -185,9 +187,13 @@ struct CodeSessionTranscriptContent: View {
                         .strokeBorder(ClaudePalette.border.opacity(0.45), lineWidth: 0.5)
                 }
                 .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+                // 利用上下留白扩大点击范围，保持胶囊和相邻消息的位置不变。
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(store.isLoadingOlderHistory)
+            .padding(.vertical, -5)
             Spacer()
         }
         .padding(.top, 4)
@@ -229,8 +235,8 @@ struct CodeSessionTranscriptContent: View {
     }
 
     @ViewBuilder
-    private func conversationRows(_ groups: [CodeTimelineGroup]) -> some View {
-        let lastGroupID = groups.last?.id
+    private func conversationRows(_ groups: [CodeTimelineGroup], includesLatest: Bool) -> some View {
+        let lastGroupID = includesLatest ? groups.last?.id : nil
         ForEach(groups) { group in
             Group {
                 if group.isResponse {
@@ -306,7 +312,7 @@ struct CodeSessionTranscriptContent: View {
             }
             .id(group.id)
         }
-        if isRunning, groups.last?.isResponse != true {
+        if includesLatest, isRunning, groups.last?.isResponse != true {
             ClaudeActivityRow(title: "正在处理…", isRunning: true) {
                 activityID = groups.last?.id ?? sessionID
             }

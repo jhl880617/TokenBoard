@@ -86,6 +86,78 @@ class BalanceSourcesChecks(unittest.TestCase):
         path2, amt2, cur2 = extract_balance_path({"data": {"quota": 1_500_000, "quota_per_unit": 500_000}}, "https://newapi.example.com")
         self.assertEqual((path2, round(amt2, 2), cur2), ("data.__newapi_quota__", 3.0, "USD"))
 
+    def test_incomplete_balance_calculations_do_not_fall_back_to_raw_values(self):
+        opener = MagicMock()
+        for service, path, data in (
+            ("openrouter", "data.__openrouter_remaining__", {"total_credits": 25}),
+            ("openrouter", "data.__openrouter_remaining__", {"total_credits": 25, "total_usage": "未知"}),
+            ("openrouter", "data.__openrouter_remaining__", {"total_usage": 0, "balance": 99}),
+            ("newapi", "data.__newapi_quota__", {"quota": 1_500_000}),
+            ("newapi", "data.__newapi_quota__", {"quota": 1_500_000, "quota_per_unit": 0}),
+            ("newapi", "data.__newapi_quota__", {"quota": 1_500_000, "quota_per_unit": "未知"}),
+            ("newapi", "data.__newapi_quota__", {"quota_per_unit": 500_000, "balance": 99}),
+        ):
+            with self.subTest(service=service, data=data):
+                opener.open.return_value = _FakeHTTPResponse({"data": data})
+                result = fetch_api_balance({"baseUrl": "https://relay.example.test", "apiKey": "test",
+                                            "serviceType": service, "balancePath": path}, opener=opener)
+                self.assertIsNone(result["remainingAmount"])
+                self.assertEqual(result["value"], "—")
+                self.assertIsNone(result.get("observedAt"))
+
+    def test_auto_probe_requires_units_but_keeps_explicit_raw_paths(self):
+        for field, raw in (("total_credits", 25), ("total_granted", 25), ("quota", 1_500_000)):
+            with self.subTest(field=field):
+                opener = MagicMock()
+                opener.open.return_value = _FakeHTTPResponse({"data": {field: raw}})
+                host = "https://openrouter.ai" if field == "total_credits" else "https://relay.example.test"
+                self.assertFalse(detect_api_balance_spec(host, "test", opener=opener)["ok"])
+                explicit = {"baseUrl": host, "apiKey": "test", "balanceUrl": "credits", "balancePath": "data." + field}
+                self.assertEqual(fetch_api_balance(explicit, opener=opener)["remainingAmount"], raw)
+
+    def test_newapi_uses_only_the_selected_quota_and_its_own_conversion_rate(self):
+        opener = MagicMock()
+        config = {"baseUrl": "https://relay.example.test", "apiKey": "test", "serviceType": "newapi"}
+        opener.open.return_value = _FakeHTTPResponse({"data": {"quota": 1_500_000}})
+        self.assertIsNone(fetch_api_balance(config, opener=opener)["remainingAmount"])
+        response = {"accounts": [{"quota": "1,500,000", "quota_per_unit": 500_000}]}
+        path, amount, _ = extract_balance_path(response)
+        self.assertEqual((path, amount), ("accounts.0.__newapi_quota__", 3))
+        config["balancePath"] = path
+        opener.open.return_value = _FakeHTTPResponse(response)
+        self.assertEqual(fetch_api_balance(config, opener=opener)["remainingAmount"], 3)
+        opener.open.return_value = _FakeHTTPResponse({"quota": 100, "quota_per_unit": 5})
+        self.assertIsNone(fetch_api_balance(config, opener=opener)["remainingAmount"])
+
+    def test_balance_refresh_preserves_last_good_observation_and_recovers_to_zero(self):
+        for service, path, good, missing, zero, expected in (
+            ("openrouter", "data.__openrouter_remaining__", {"total_credits": 25, "total_usage": 5.5},
+             {"total_credits": 25}, {"total_credits": 25, "total_usage": 25}, 19.5),
+            ("newapi", "data.__newapi_quota__", {"quota": 1_500_000, "quota_per_unit": 500_000},
+             {"quota": 1_500_000}, {"quota": 0, "quota_per_unit": 500_000}, 3),
+        ):
+            with self.subTest(service=service), tempfile.TemporaryDirectory(dir="/tmp") as directory:
+                source = SnapshotSource(config_dir=directory)
+                config = {"id": "sample", "baseUrl": "https://relay.example.test", "apiKey": "test",
+                          "serviceType": service, "balancePath": path}
+                opener = MagicMock()
+                opener.open.side_effect = [_FakeHTTPResponse({"data": data}) for data in (missing, good, missing, zero)]
+                source.source_store.fetchers = lambda: {"sample": lambda: fetch_api_balance(config, opener=opener)}
+                first = source.read(force=True)
+                self.assertIsNone(first["balances"][0]["remainingAmount"])
+                self.assertEqual(first["staleSources"], ["balance:sample"])
+                valid = source.read(force=True)["balances"][0]
+                self.assertEqual(valid["remainingAmount"], expected)
+                stale = source.read(force=True)
+                self.assertEqual(stale["staleSources"], ["balance:sample"])
+                self.assertEqual(stale["balances"][0]["remainingAmount"], expected)
+                self.assertEqual(stale["balances"][0]["observedAt"], valid["observedAt"])
+                self.assertIn("上次成功", stale["balances"][0]["caption"])
+                recovered = source.read(force=True)
+                self.assertNotIn("staleSources", recovered)
+                self.assertEqual(recovered["balances"][0]["remainingAmount"], 0)
+                self.assertEqual(recovered["balances"][0]["value"], "0.00")
+
     def test_probe_detects_generic_relay_and_401_diagnostic(self):
         opener = MagicMock()
 

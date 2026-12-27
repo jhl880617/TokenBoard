@@ -138,6 +138,7 @@ actor T3CodeBackend {
         var title = ""
         var model: String?
         var thinking: String?
+        var modelOptions: [String: CodeJSONValue]? = nil
         var instanceID: String?
         var runtimeMode: String?
         var interactionMode: String?
@@ -1980,6 +1981,7 @@ actor T3CodeBackend {
 
     private func hasConfigurationChange(_ new: StatusSnapshot, _ old: StatusSnapshot) -> Bool {
         new.title != old.title || new.model != old.model || new.thinking != old.thinking ||
+        new.modelOptions != old.modelOptions ||
         new.instanceID != old.instanceID || new.runtimeMode != old.runtimeMode ||
         new.interactionMode != old.interactionMode
     }
@@ -1989,6 +1991,7 @@ actor T3CodeBackend {
             "title": .string(snapshot.title),
             "model": snapshot.model.map(CodeJSONValue.string) ?? .null,
             "thinkingLevel": snapshot.thinking.map(CodeJSONValue.string) ?? .null,
+            "modelOptions": snapshot.modelOptions.map(CodeJSONValue.object) ?? .null,
             "instanceId": snapshot.instanceID.map(CodeJSONValue.string) ?? .null,
             "runtimeMode": snapshot.runtimeMode.map(CodeJSONValue.string) ?? .null,
             "interactionMode": snapshot.interactionMode.map(CodeJSONValue.string) ?? .null,
@@ -2021,6 +2024,9 @@ actor T3CodeBackend {
         snapshot.instanceID = selection?.t3String("instanceId")
             ?? header?.t3String("providerInstanceId") ?? fallback?.t3String("providerInstanceId")
         snapshot.thinking = T3Mapping.thinkingLevel(
+            selection: selection, reasoningOptionId: reasoningOptionId(selection: selection)
+        )
+        snapshot.modelOptions = T3Mapping.modelOptions(
             selection: selection, reasoningOptionId: reasoningOptionId(selection: selection)
         )
         snapshot.runtimeMode = header?.t3String("runtimeMode") ?? fallback?.t3String("runtimeMode")
@@ -2198,7 +2204,10 @@ actor T3CodeBackend {
         return config?.t3Array("providers")
             .first { $0.t3String("instanceId") == instanceId }?
             .t3Array("models")
-            .first { $0.t3String("slug") == slug }
+            .first { model in
+                model.t3String("slug") == slug ||
+                model.t3Array("aliases").contains(where: { $0.stringValue == slug })
+            }
     }
 
     private func reasoningOptionId(selection: CodeJSONValue?) -> String? {
@@ -2212,7 +2221,8 @@ actor T3CodeBackend {
 
     private func modelSelection(
         engine: String, model: String?, thinkingLevel: String?, existing: CodeJSONValue? = nil,
-        projectId: String? = nil, modelIsSlug: Bool = false
+        projectId: String? = nil, modelIsSlug: Bool = false,
+        optionUpdates: [String: CodeJSONValue]? = nil
     ) throws -> (instanceId: String, json: CodeJSONValue) {
         guard let config, let catalog else { throw T3CodeError.modelUnavailable }
         let known = Set(config.t3Array("providers").compactMap { $0.t3String("instanceId") })
@@ -2224,27 +2234,39 @@ actor T3CodeBackend {
         if !retained {
             let usable = catalog.readyEngines(T3Mapping.engines(config: config), project: projectId)
             guard usable.contains(where: { $0.engine == id }),
-                  catalog.visible(id).contains(where: { $0.id == slug }) else {
+                  catalog.visible(id).contains(where: { $0.matchesModelID(slug) }) else {
                 throw T3CodeError.modelUnavailable
             }
         }
-        let descriptor = modelRecord(instanceId: id, slug: slug)
-            .flatMap { T3Mapping.reasoningDescriptor(model: $0) }
+        let record = modelRecord(instanceId: id, slug: slug)
+        let descriptor = record.flatMap { T3Mapping.reasoningDescriptor(model: $0) }
         let existingOptions = retained ? T3ModelWire.options(in: existing) : []
-        guard let options = T3ModelWire.replaceReasoning(
+        guard var options = T3ModelWire.replaceReasoning(
             requested: thinkingLevel, descriptor: descriptor, options: existingOptions
         ) else {
             throw T3CodeError.reasoningUnavailable
         }
+        if let optionUpdates, !optionUpdates.isEmpty {
+            let allDescriptors = record.map { T3Mapping.descriptors(model: $0) } ?? []
+            for (optId, optValue) in optionUpdates.sorted(by: { $0.key < $1.key }) {
+                let optDescriptor = allDescriptors.first(where: { $0.t3String("id") == optId })
+                if let updated = T3ModelWire.replaceOption(
+                    id: optId, value: optValue, descriptor: optDescriptor, options: options
+                ) {
+                    options = updated
+                }
+            }
+        }
         return (id, .object(["instanceId": .string(id), "model": .string(slug), "options": .array(options)]))
     }
 
-    private func defaultRuntimeMode(provider: String) -> String {
+    private func defaultRuntimeMode(provider: String, projectId: String? = nil) -> String {
         let supported = config?.t3Array("providers")
             .first { $0.t3String("instanceId") == provider }?
             .t3Array("supportedRuntimeModes")
             .compactMap(\.stringValue) ?? []
-        let preferred = config?.field("settings")?.t3String("defaultRuntimeMode") ?? "approval-required"
+        let projectPreferred = projectId.flatMap { catalog?.projectRuntimeModes[$0] }
+        let preferred = projectPreferred ?? config?.field("settings")?.t3String("defaultRuntimeMode") ?? "approval-required"
         if supported.isEmpty || supported.contains(preferred) { return preferred }
         if supported.contains("approval-required") { return "approval-required" }
         return supported[0]
@@ -4235,20 +4257,26 @@ actor T3CodeBackend {
         engine: String,
         model: String?,
         thinkingLevel: String?,
-        title: String?
+        title: String?,
+        modelOptions: [String: CodeJSONValue]? = nil,
+        interactionMode: String? = nil
     ) async throws -> CodeSessionDetailResponse {
         try await ensureConnected()
         try await requireCurrentModelConfiguration()
         let projectId = try await resolveProject(cwd: cwd)
         guard let catalog, catalog.readyEngines(T3Mapping.engines(config: config), project: projectId)
             .contains(where: { $0.engine == engine }) else { throw T3CodeError.modelUnavailable }
+        let preferred = catalog.selection(for: projectId)
         let selection: (instanceId: String, json: CodeJSONValue)
-        if model == nil, thinkingLevel == nil, let preferred = catalog.selection(for: projectId),
+        if model == nil, thinkingLevel == nil, (modelOptions?.isEmpty ?? true), let preferred,
            preferred.t3String("instanceId") == engine {
             // 复用项目或全局默认设置，包括它指定的思考强度和速度。
             selection = (engine, preferred)
         } else {
-            selection = try modelSelection(engine: engine, model: model, thinkingLevel: thinkingLevel, projectId: projectId)
+            selection = try modelSelection(
+                engine: engine, model: model, thinkingLevel: thinkingLevel,
+                existing: preferred, projectId: projectId, optionUpdates: modelOptions
+            )
         }
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // T3 仅将 "New thread" 识别为占位标题；传中文占位会导致首条消息跳过自动命名。
@@ -4262,8 +4290,8 @@ actor T3CodeBackend {
                 "title": .string(resolvedTitle),
                 "generateTitle": .bool(trimmedTitle.isEmpty),
                 "modelSelection": selection.json,
-                "runtimeMode": .string(defaultRuntimeMode(provider: selection.instanceId)),
-                "interactionMode": .string("default"),
+                "runtimeMode": .string(defaultRuntimeMode(provider: selection.instanceId, projectId: projectId)),
+                "interactionMode": .string(interactionMode ?? "default"),
                 "workspaceStrategy": .object(["type": .string("root")]),
             ])
         )
@@ -4665,6 +4693,7 @@ actor T3CodeBackend {
         sessionId: String,
         model: String? = nil,
         thinkingLevel: String? = nil,
+        modelOptions: [String: CodeJSONValue]? = nil,
         title: String? = nil
     ) async throws -> CodeAppliedThreadConfiguration {
         try await ensureConnected()
@@ -4673,7 +4702,8 @@ actor T3CodeBackend {
         var result = CodeAppliedThreadConfiguration()
         let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         var intended: (instanceId: String, json: CodeJSONValue)?
-        if model != nil || thinkingLevel != nil {
+        let hasOptionUpdates = !(modelOptions?.isEmpty ?? true)
+        if model != nil || thinkingLevel != nil || hasOptionUpdates {
             try await requireCurrentModelConfiguration()
             // Read only the thread header, not its transcript. A desktop model
             // change can be newer than the shell row queued on this phone.
@@ -4688,7 +4718,8 @@ actor T3CodeBackend {
             guard let engine else { throw T3CodeError.modelUnavailable }
             intended = try modelSelection(
                 engine: engine, model: model ?? current?.t3String("model"), thinkingLevel: thinkingLevel,
-                existing: current, projectId: thread.t3String("projectId"), modelIsSlug: model == nil
+                existing: current, projectId: thread.t3String("projectId"), modelIsSlug: model == nil,
+                optionUpdates: modelOptions
             )
         }
 
@@ -4718,9 +4749,9 @@ actor T3CodeBackend {
             )
             result.instanceID = intended.instanceId
             result.model = T3Mapping.modelFullId(selection: intended.json)
-            result.thinkingLevel = T3Mapping.thinkingLevel(
-                selection: intended.json, reasoningOptionId: reasoningOptionId(selection: intended.json)
-            )
+            let reasoningId = reasoningOptionId(selection: intended.json)
+            result.thinkingLevel = T3Mapping.thinkingLevel(selection: intended.json, reasoningOptionId: reasoningId)
+            result.modelOptions = T3Mapping.modelOptions(selection: intended.json, reasoningOptionId: reasoningId)
         }
         return result
     }

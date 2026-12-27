@@ -164,7 +164,7 @@ struct AppShell: View {
     var body: some View {
         ClaudeReplicaRootView(dashboardStore: store, quotaReminders: quotaReminders)
             .sensoryFeedback(trigger: store.manualRefreshCount) { _, _ in
-                store.errorMessage == nil ? .impact(weight: .light, intensity: 1) : .warning
+                store.manualRefreshFailed ? .warning : .impact(weight: .light, intensity: 1)
             }
     }
 }

@@ -130,11 +130,14 @@ final class CodeStore {
     }
     @ObservationIgnored private var suppressTimelineGroupRebuild = false
     @ObservationIgnored private var timelineRevision: UInt64 = 0
+    // 尾部追加和最后一组的流式更新可以复用已查找的前缀。
+    @ObservationIgnored private(set) var searchHistoryRevision: UInt64 = 0
     @ObservationIgnored private var timelineGroupIndex = CodeTimelineGroupIndex()
     var timeline: [CodeTimelineItem] = [] {
         didSet {
             timelineRevision &+= 1
             guard !suppressTimelineGroupRebuild else { return }
+            searchHistoryRevision &+= 1
             timelineGroups = CodeTimelineGroup.build(from: timeline)
             timelineGroupIndex = CodeTimelineGroupIndex(groups: timelineGroups)
         }
@@ -167,26 +170,32 @@ final class CodeStore {
         if let choice = modelCatalog.selection(for: project),
            choice.t3String("instanceId") == engine,
            let slug = choice.t3String("model"),
-           let matched = modelCatalog.visible(engine).first(where: { $0.id == slug || $0.fullId == slug }) {
+           let matched = modelCatalog.visible(engine).first(where: { $0.matchesModelID(slug) }) {
             return matched
         }
         return modelCatalog.preferred(engine)
     }
 
-    func defaultThinking(for engine: String?, project: String?) -> CodeThinkingLevel? {
+    func defaultThinking(for engine: String?, project: String?) -> String? {
         guard let engine, !engine.isEmpty,
               let choice = modelCatalog.selection(for: project),
               choice.t3String("instanceId") == engine else {
             return nil
         }
-        let options = choice.t3Object("options")
-        for key in ["thinkingLevel", "reasoningEffort", "effort", "thinking"] {
-            if let raw = options[key]?.stringValue,
-               let level = CodeThinkingLevel.optionalFromServer(raw) {
-                return level
-            }
+        let matchedModel = defaultModel(for: engine, project: project)
+        let reasoningId = matchedModel?.reasoningDescriptor?.id
+        return T3Mapping.thinkingLevel(selection: choice, reasoningOptionId: reasoningId)
+    }
+
+    func defaultModelOptions(for engine: String?, project: String?) -> [String: CodeJSONValue] {
+        guard let engine, !engine.isEmpty,
+              let choice = modelCatalog.selection(for: project),
+              choice.t3String("instanceId") == engine else {
+            return [:]
         }
-        return nil
+        let matchedModel = defaultModel(for: engine, project: project)
+        let reasoningId = matchedModel?.reasoningDescriptor?.id
+        return T3Mapping.modelOptions(selection: choice, reasoningOptionId: reasoningId) ?? [:]
     }
     func models(for engine: String?, retaining current: String? = nil) -> [CodeModelOption] {
         modelCatalog.visible(engine, retaining: current)
@@ -196,7 +205,7 @@ final class CodeStore {
     }
     func model(_ id: String?, engine: String?) -> CodeModelOption? {
         guard let id else { return nil }
-        return modelCatalog.models.first { $0.provider == engine && ($0.fullId == id || $0.id == id) }
+        return modelCatalog.models.first { $0.provider == engine && $0.matchesModelID(id) }
     }
     /// 与 T3 `settings.favorites` 双向同步的收藏模型列表（单一数据源，不再维护独立本地收藏）。
     var favoriteModels: [CodeFavoriteModel] = []
@@ -1256,6 +1265,7 @@ final class CodeStore {
 
     private func setTimeline(_ items: [CodeTimelineItem], prebuiltGroups: [CodeTimelineGroup]?) {
         if let prebuiltGroups {
+            searchHistoryRevision &+= 1
             suppressTimelineGroupRebuild = true
             timeline = items
             suppressTimelineGroupRebuild = false
@@ -1960,7 +1970,9 @@ final class CodeStore {
         engine: String = "pi",
         model: String? = nil,
         thinkingLevel: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        modelOptions: [String: CodeJSONValue]? = nil,
+        interactionMode: String? = nil
     ) async -> String? {
         #if DEBUG
         if isDebugDemoMode {
@@ -1976,6 +1988,7 @@ final class CodeStore {
                 messageCount: 0,
                 model: model,
                 thinkingLevel: thinkingLevel,
+                modelOptions: modelOptions?.isEmpty == false ? modelOptions : nil,
                 running: false,
                 awaitingApproval: false,
                 activeClients: 1,
@@ -1984,7 +1997,8 @@ final class CodeStore {
                 gitAdded: 0,
                 gitRemoved: 0,
                 sessionPath: nil,
-                preview: ""
+                preview: "",
+                interactionMode: interactionMode
             )
             sessions.insert(created, at: 0)
             activeSession = created
@@ -2002,7 +2016,9 @@ final class CodeStore {
                 engine: engine,
                 model: model,
                 thinkingLevel: thinkingLevel,
-                title: title
+                title: title,
+                modelOptions: modelOptions,
+                interactionMode: interactionMode
             )
             applyDetail(detail)
             sessions.removeAll { $0.id == detail.session.id }
@@ -2166,7 +2182,12 @@ final class CodeStore {
         }
     }
 
-    func updateConfig(model: String? = nil, thinkingLevel: String? = nil, title: String? = nil) async {
+    func updateConfig(
+        model: String? = nil,
+        thinkingLevel: String? = nil,
+        modelOptions: [String: CodeJSONValue]? = nil,
+        title: String? = nil
+    ) async {
         guard let sid = activeSession?.id else { return }
         let normalizedThinking: String? = thinkingLevel.flatMap { $0.isEmpty ? nil : $0 }
         let switchedEngine: CodeEngineStatus? = {
@@ -2184,6 +2205,13 @@ final class CodeStore {
             }
             if let model { activeSession?.model = model }
             if thinkingLevel != nil { activeSession?.thinkingLevel = normalizedThinking }
+            if let modelOptions {
+                var merged = activeSession?.modelOptions ?? [:]
+                for (key, value) in modelOptions {
+                    if value == .null { merged.removeValue(forKey: key) } else { merged[key] = value }
+                }
+                activeSession?.modelOptions = merged.isEmpty ? nil : merged
+            }
             if let title { activeSession?.title = title }
             return
         }
@@ -2193,7 +2221,8 @@ final class CodeStore {
         let revision = serverConfigurationRevision
         do {
             let confirmed = try await T3CodeBackend.shared.updateConfig(
-                sessionId: sid, model: model, thinkingLevel: thinkingLevel, title: title
+                sessionId: sid, model: model, thinkingLevel: thinkingLevel,
+                modelOptions: modelOptions, title: title
             )
             guard activeSession?.id == sid, sessionLoadGeneration == generation,
                   configurationVersion == version, serverConfigurationRevision == revision else { return }
@@ -2215,6 +2244,7 @@ final class CodeStore {
         if hasModel {
             next.model = value.model
             next.thinkingLevel = value.thinkingLevel
+            next.modelOptions = value.modelOptions
         }
         if let engine = value.instanceID, !engine.isEmpty, next.engine != engine {
             let record = hostStatus?.engines.first { $0.engine == engine }
@@ -2234,6 +2264,7 @@ final class CodeStore {
                 row.engineDriver = next.engineDriver
                 row.model = next.model
                 row.thinkingLevel = next.thinkingLevel
+                row.modelOptions = next.modelOptions
                 row.runtimeMode = next.runtimeMode
                 row.interactionMode = next.interactionMode
                 if row != sessions[index] { sessions[index] = row }
@@ -3720,7 +3751,9 @@ final class CodeStore {
             applyThreadConfiguration(
                 CodeAppliedThreadConfiguration(
                     instanceID: payload["instanceId"]?.stringValue, model: payload["model"]?.stringValue,
-                    thinkingLevel: payload["thinkingLevel"]?.stringValue, title: payload["title"]?.stringValue
+                    thinkingLevel: payload["thinkingLevel"]?.stringValue,
+                    modelOptions: payload["modelOptions"]?.objectValue,
+                    title: payload["title"]?.stringValue
                 ), hasModel: payload["model"] != nil,
                 runtimeMode: payload["runtimeMode"]?.stringValue,
                 interactionMode: payload["interactionMode"]?.stringValue
@@ -3841,12 +3874,15 @@ final class CodeStore {
         var items = timeline
         var groups = timelineGroups
         var index = timelineGroupIndex
+        let tailStart = items.count - (groups.last?.items.count ?? 0)
         for mid in order {
             let text = texts[mid] ?? "", thinking = thinkings[mid] ?? ""
             if let offset = index.offset(for: mid), items.indices.contains(offset), items[offset].id == mid {
+                if offset < tailStart { searchHistoryRevision &+= 1 }
                 items[offset].text += text
                 items[offset].thinking += thinking
                 if !index.replace(items[offset], at: offset, groups: &groups) {
+                    searchHistoryRevision &+= 1
                     groups = CodeTimelineGroup.build(from: items)
                     index = CodeTimelineGroupIndex(groups: groups)
                 }
@@ -3887,8 +3923,11 @@ final class CodeStore {
         mutate(&timeline[idx])
         suppressTimelineGroupRebuild = false
         if !timelineGroupIndex.replace(timeline[idx], at: idx, groups: &timelineGroups) {
+            searchHistoryRevision &+= 1
             timelineGroups = CodeTimelineGroup.build(from: timeline)
             timelineGroupIndex = CodeTimelineGroupIndex(groups: timelineGroups)
+        } else if idx < timeline.count - (timelineGroups.last?.items.count ?? 0) {
+            searchHistoryRevision &+= 1
         }
         if scroll { streamScrollTick &+= 1 }
     }

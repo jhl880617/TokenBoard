@@ -11,7 +11,7 @@ final class ClaudeChatStore {
     var returnPage: ClaudeReplicaMode?
     private(set) var conversationVisit = 0
     private(set) var welcomeVisit = 0
-    private(set) var projects: [ClaudeChatProject]
+    private(set) var projects: [ClaudeChatProject] = []
     var sessions: [ClaudeChatSession] = []
     var activeSessionId: String?
     var activeSessionTitle: String?
@@ -35,6 +35,7 @@ final class ClaudeChatStore {
     private(set) var personalProfile = ClaudePersonalProfile()
     private(set) var hasLoadedProfile = false
     @ObservationIgnored private var profileLoad: Task<Void, Error>?
+    @ObservationIgnored private var gatewayProfile: ClaudePersonalProfile?
     private(set) var failedEditID: String?
     private var drafts: [DraftScope: String] = [:]
     var draft: String {
@@ -63,8 +64,15 @@ final class ClaudeChatStore {
         didSet { thinkingEffort.save() }
     }
     var waitingForInitialSessions: Bool {
-        isLoadingSessions && lastSyncedAt == nil && sessions.isEmpty
+        (isRestoringCache || isLoadingSessions) && lastSyncedAt == nil && sessions.isEmpty
     }
+
+    private enum CacheState { case restoring, ready, unavailable }
+    private var cacheState: CacheState = .restoring
+    var isRestoringCache: Bool { cacheState == .restoring }
+    @ObservationIgnored private var cacheLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var hasDeferredSave = false
+    @ObservationIgnored private var sessionListRevision = 0
 
     #if DEBUG
     var forceExpandedComposerForDebug: Bool = false
@@ -74,6 +82,7 @@ final class ClaudeChatStore {
     @ObservationIgnored private var messagesCache: [String: [ClaudeChatMessage]] = [:]
     @ObservationIgnored private var activeStreamTask: Task<Void, Never>?
     @ObservationIgnored private var messagesLoadTask: Task<Void, Never>?
+    @ObservationIgnored private let historyLoader = ChatHistoryLoader()
     @ObservationIgnored private var activeReplyID: String?
     /// 流式输出增量缓冲（35ms 合并一次写入，减少高频 token 造成的界面重排卡顿）。
     @ObservationIgnored private var pendingDeltaAssistantID: String?
@@ -87,12 +96,14 @@ final class ClaudeChatStore {
     @ObservationIgnored private var messagesBeforeUnconfirmedEdit: [ClaudeChatMessage]?
     @ObservationIgnored private var messagesBeforeRetry: [ClaudeChatMessage]?
     private var pendingFirstSessionIds = Set<String>()
+    private var missingAttachmentSessionID: String?
     private var pendingSessionDeletes = Set<String>()
     @ObservationIgnored private var confirmedSessionDeletes = Set<String>()
     @ObservationIgnored private var thinkingStartedAt: ContinuousClock.Instant?
     @ObservationIgnored private var didSyncOnAppear = false
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var healthMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var healthCheckRevision = 0
     @ObservationIgnored private var isForegroundActive = true
     @ObservationIgnored private var isResyncingForeground = false
     @ObservationIgnored private var hasStartedRealtimeMonitoring = false
@@ -111,26 +122,6 @@ final class ClaudeChatStore {
     }
 
     init() {
-        let cached = ClaudeChatLocalCache.load()
-        lastSyncedAt = cached.sessionListSyncedAt
-        sessions = cached.sessions
-        messagesCache = cached.messagesBySession
-        sessionOptions = cached.sessionOptions ?? [:]
-        projects = cached.projects ?? []
-        if isDirectMode {
-            let local = DirectChatSettings.loadLocalProfile()
-            personalProfile = ClaudePersonalProfile(
-                fullName: local.fullName,
-                nickname: local.nickname,
-                instructions: local.instructions,
-                avatar: local.avatar
-            )
-        } else if let cachedProfile = cached.personalProfile {
-            personalProfile = cachedProfile
-        }
-
-        pendingFirstSessionIds = cached.pendingFirstSessionIds ?? []
-
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--claude-incognito") {
@@ -157,9 +148,6 @@ final class ClaudeChatStore {
         if args.contains("--claude-projects") {
             mode = .projects
         }
-        if args.contains("--claude-project-detail"), let pid = projects.first?.id {
-            mode = .project(pid, fromList: true)
-        }
         if args.contains("--claude-usage") {
             mode = .usage
         }
@@ -182,25 +170,33 @@ final class ClaudeChatStore {
 
     func loadProfile() async throws {
         guard !hasLoadedProfile else { return }
-        if isDirectMode {
-            let local = DirectChatSettings.loadLocalProfile()
-            personalProfile = ClaudePersonalProfile(
-                fullName: local.fullName,
-                nickname: local.nickname,
-                instructions: local.instructions,
-                avatar: local.avatar
-            )
-            hasLoadedProfile = true
-            return
-        }
         if let profileLoad { return try await profileLoad.value }
+        let requestedMode = channelMode
         let task = Task {
-            personalProfile = try await ClaudeChatClient.personalProfile()
+            let profile: ClaudePersonalProfile
+            if requestedMode == .direct {
+                let local = await Task.detached(priority: .userInitiated) {
+                    DirectChatSettings.loadLocalProfile()
+                }.value
+                profile = ClaudePersonalProfile(
+                    fullName: local.fullName,
+                    nickname: local.nickname,
+                    instructions: local.instructions,
+                    avatar: local.avatar
+                )
+            } else {
+                profile = try await ClaudeChatClient.personalProfile()
+            }
+            guard !Task.isCancelled, requestedMode == channelMode, !hasLoadedProfile else { return }
+            personalProfile = profile
             hasLoadedProfile = true
-            persistCache()
+            if !isDirectMode {
+                gatewayProfile = profile
+                persistCache()
+            }
         }
         profileLoad = task
-        defer { profileLoad = nil }
+        defer { if !task.isCancelled { profileLoad = nil } }
         try await task.value
     }
 
@@ -215,11 +211,14 @@ final class ClaudeChatStore {
             ))
             personalProfile = cleaned
             hasLoadedProfile = true
-            persistCache()
             return
         }
-        personalProfile = try await ClaudeChatClient.personalProfile(saving: profile)
-        hasLoadedProfile = true
+        let saved = try await ClaudeChatClient.personalProfile(saving: profile)
+        gatewayProfile = saved
+        if !isDirectMode {
+            personalProfile = saved
+            hasLoadedProfile = true
+        }
         persistCache()
     }
 
@@ -437,7 +436,7 @@ final class ClaudeChatStore {
     }
 
     func loadPreview(for session: ClaudeChatSession) async -> [ClaudeChatMessage] {
-        if isDirectMode {
+        if isDirectMode || session.id.hasPrefix("direct-") {
             return cachedPreview(for: session)
         }
         guard isConfigured else { return [] }
@@ -448,10 +447,59 @@ final class ClaudeChatStore {
         return Array(history.suffix(2))
     }
 
+    /// 本地历史和新对话可以并行。恢复只合并持久化数据，不移动当前会话或改动输入框。
+    private func restoreCacheIfNeeded() async {
+        guard cacheState != .ready else { return }
+        if let cacheLoadTask { return await cacheLoadTask.value }
+        cacheState = .restoring
+        let task = Task {
+            let loadingDelay = Task {
+                try await Task.sleep(for: .milliseconds(350))
+                showsSessionSkeleton = waitingForInitialSessions
+            }
+            defer {
+                loadingDelay.cancel()
+                showsSessionSkeleton = false
+                cacheLoadTask = nil
+            }
+            do {
+                var cached = try await ClaudeChatLocalCache.load()
+                cached.mergeNewer(cachePayload)
+                lastSyncedAt = cached.sessionListSyncedAt
+                sessions = cached.sessions
+                messagesCache = cached.messagesBySession
+                sessionOptions = cached.sessionOptions ?? [:]
+                projects = cached.projects ?? []
+                pendingFirstSessionIds = cached.pendingFirstSessionIds ?? []
+                gatewayProfile = cached.personalProfile
+                if !isDirectMode, !hasLoadedProfile, let gatewayProfile {
+                    personalProfile = gatewayProfile
+                }
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--claude-project-detail"), let id = projects.first?.id {
+                    mode = .project(id, fromList: true)
+                }
+                #endif
+                cacheState = .ready
+                sessionListError = nil
+                if hasDeferredSave {
+                    hasDeferredSave = false
+                    persistCache()
+                }
+            } catch {
+                cacheState = .unavailable
+                sessionListError = "暂时无法读取本地历史，请重试。恢复前的新消息仅保留在内存中。"
+            }
+        }
+        cacheLoadTask = task
+        await task.value
+    }
+
     func bootstrap() {
         startRealtimeMonitoring()
         guard !didSyncOnAppear else { return }
         didSyncOnAppear = true
+        Task { await restoreCacheIfNeeded() }
 
         Task {
             if isConfigured {
@@ -459,7 +507,7 @@ final class ClaudeChatStore {
                 await checkHealth(force: false, silent: false)
             }
         }
-        if isConfigured {
+        if isDirectMode || isConfigured {
             Task { try? await loadProfile() }
         }
     }
@@ -500,6 +548,7 @@ final class ClaudeChatStore {
         switch phase {
         case .active:
             isForegroundActive = true
+            if cacheState == .unavailable { Task { await restoreCacheIfNeeded() } }
             startRealtimeMonitoring()
             restartHealthPolling()
             if wasInBackground {
@@ -537,7 +586,11 @@ final class ClaudeChatStore {
         defer { isResyncingForeground = false }
         async let refreshed: Void = refreshSessions(silent: true)
         if !isIncognito, let sid = activeSessionId, activeStreamTask == nil {
-            await syncActiveSessionFromServer(sid)
+            if let messagesLoadTask {
+                await messagesLoadTask.value
+            } else {
+                await syncActiveSessionFromServer(sid)
+            }
         } else if isIncognito, let runId = activeRunID, activeStreamTask == nil,
                   let replyID = messages.last(where: { $0.role == .assistant })?.id {
             let prompt = messages.last(where: { $0.role == .user })?.content ?? ""
@@ -615,7 +668,6 @@ final class ClaudeChatStore {
 
     func selectSession(_ session: ClaudeChatSession, returningTo page: ClaudeReplicaMode? = nil) {
         detachStream(restorePending: true, clearRunTracking: true)
-        cancelMessageLoad()
         drafts[.incognito] = nil
         isIncognito = false
         returnPage = page
@@ -633,22 +685,19 @@ final class ClaudeChatStore {
         }
         persistCache()
 
-        #if DEBUG
-        if isDebugProofMode && session.id.hasPrefix("demo-") {
-            return
-        }
-        #endif
-
         loadActiveSession(session.id)
     }
 
     func retryLoadingConversation() {
-        guard let id = activeSessionId, !isLoadingMessages else { return }
+        guard let id = activeSessionId, !isLoadingMessages, !isStreaming else { return }
         loadActiveSession(id)
     }
 
     private func loadActiveSession(_ id: String) {
-        messageLoadError = nil
+        cancelMessageLoad()
+        #if DEBUG
+        if isDebugProofMode && id.hasPrefix("demo-") { return }
+        #endif
         if isDirectMode || id.hasPrefix("direct-") {
             messages = messagesCache[id] ?? []
             isLoadingMessages = false
@@ -661,18 +710,27 @@ final class ClaudeChatStore {
         isLoadingMessages = messages.isEmpty
         messagesLoadTask = Task {
             defer {
-                if !Task.isCancelled { isLoadingMessages = false }
+                if !Task.isCancelled {
+                    messagesLoadTask = nil
+                    isLoadingMessages = false
+                }
             }
             await syncActiveSessionFromServer(id, reportErrorOnEmpty: true)
         }
     }
 
     private func syncActiveSessionFromServer(_ id: String, reportErrorOnEmpty: Bool = false) async {
+        guard activeSessionId == id, !isDirectMode, !id.hasPrefix("direct-") else { return }
+        #if DEBUG
+        if isDebugProofMode && id.hasPrefix("demo-") { return }
+        #endif
+        let result = await historyLoader.load { try await ClaudeChatClient.getSession(id: id) }
+        guard let result, activeSessionId == id else { return }
         do {
-            let (freshSession, freshMessages, activeRun) = try await ClaudeChatClient.getSession(id: id)
-            guard !Task.isCancelled, activeSessionId == id else { return }
+            let (freshSession, freshMessages, activeRun) = try result.get()
             pendingFirstSessionIds.remove(id)
             activeSessionTitle = freshSession.title
+            messageLoadError = nil
             errorBanner = nil
             var synced = freshMessages
             if let activeRun, activeRun.status == "running" {
@@ -720,17 +778,20 @@ final class ClaudeChatStore {
                 persistCache()
             }
         } catch ClaudeChatServiceError.sessionMissing where pendingFirstSessionIds.contains(id) {
-            guard !Task.isCancelled, activeSessionId == id, activeStreamTask == nil,
-                  let user = messages.first(where: { $0.role == .user }) else { return }
-            messages = []
-            sendPrompt(user.content, userID: user.id, restoringFirstSession: id)
-        } catch ClaudeChatServiceError.httpStatus(404, _) where pendingFirstSessionIds.contains(id) {
-            if !Task.isCancelled, activeSessionId == id {
-                errorBanner = "当前网关版本无法确认首次发送结果。"
+            guard activeStreamTask == nil,
+                  let pending = ChatChannelContinuation.pendingSubmission(messages) else { return }
+            guard pending.user.resolvedAttachments.isEmpty else {
+                missingAttachmentSessionID = id
+                if draft.isEmpty { draft = pending.user.content }
+                errorBanner = "网关未收到消息，原附件未保存在手机上，请重新选择附件后发送。"
+                return
             }
+            messages = pending.history
+            sendPrompt(pending.user.content, userID: pending.user.id, restoringFirstSession: id)
+        } catch ClaudeChatServiceError.httpStatus(404, _) where pendingFirstSessionIds.contains(id) {
+            errorBanner = "当前网关版本无法确认首次发送结果。"
         } catch {
-            if !Task.isCancelled, activeSessionId == id,
-               reportErrorOnEmpty || pendingFirstSessionIds.contains(id) {
+            if reportErrorOnEmpty || pendingFirstSessionIds.contains(id) {
                 if messages.isEmpty {
                     messageLoadError = error.localizedDescription
                 } else {
@@ -741,6 +802,8 @@ final class ClaudeChatStore {
     }
 
     private func cancelMessageLoad() {
+        missingAttachmentSessionID = nil
+        historyLoader.invalidate()
         messagesLoadTask?.cancel()
         messagesLoadTask = nil
         isLoadingMessages = false
@@ -793,6 +856,12 @@ final class ClaudeChatStore {
 
     @discardableResult
     func clearAllHistory() async -> Bool {
+        // 先恢复需要保留的项目和资料，避免迟到的本地结果重新填入已清空的会话。
+        await restoreCacheIfNeeded()
+        guard cacheState == .ready else {
+            sessionActionError = "暂时无法读取项目和个人资料，为保留这些内容，未清空历史。请稍后重试。"
+            return false
+        }
         stopStreaming()
         cancelMessageLoad()
         if !isDirectMode && ClaudeChatClient.isConfigured {
@@ -805,6 +874,7 @@ final class ClaudeChatStore {
                 return false
             }
         }
+        invalidateSessionList()
         sessions = []
         pendingFirstSessionIds.removeAll()
         messagesCache = [:]
@@ -815,8 +885,8 @@ final class ClaudeChatStore {
             activeSessionTitle = nil
             messages = []
         }
-        ClaudeChatLocalCache.clear()
-        persistCache()
+        // 原子替换为仅保留项目和资料的快照，避免删除旧文件后退出丢失这些内容。
+        persistCache(immediately: true)
         return true
     }
 
@@ -825,6 +895,7 @@ final class ClaudeChatStore {
     /// - Mac 网关模式：并行刷新远端会话列表并强制做一次通道健康检查。
     func refreshForPullToRefresh() async {
         if isDirectMode {
+            await restoreCacheIfNeeded()
             async let healthTask: Void = checkHealth(force: true, silent: false)
             if DirectChatSettings.isConfigured {
                 async let balanceTask: Void = DirectChatUsageStore.shared.refreshBalance(
@@ -843,38 +914,51 @@ final class ClaudeChatStore {
         _ = await (sessionsTask, healthTask)
     }
 
+    private func invalidateSessionList() {
+        sessionListRevision &+= 1
+        isLoadingSessions = false
+        showsSessionSkeleton = false
+    }
+
     func refreshSessions(silent: Bool = false) async {
-        guard !isDirectMode else { return }
+        let revision = sessionListRevision
+        await restoreCacheIfNeeded()
+        guard !Task.isCancelled, revision == sessionListRevision, !isDirectMode else { return }
         guard ClaudeChatClient.isConfigured, !isLoadingSessions else { return }
         isLoadingSessions = true
-        sessionListError = nil
+        if cacheState == .ready { sessionListError = nil }
         let loadingDelay = Task {
             try await Task.sleep(for: .milliseconds(350))
+            guard revision == sessionListRevision else { return }
             showsSessionSkeleton = waitingForInitialSessions
         }
         defer {
             loadingDelay.cancel()
-            showsSessionSkeleton = false
-            isLoadingSessions = false
+            if revision == sessionListRevision {
+                showsSessionSkeleton = false
+                isLoadingSessions = false
+            }
         }
         let pendingAtStart = pendingFirstSessionIds
+        let knownAtStart = Set(sessions.map(\.id))
         do {
             let remote = try await ClaudeChatClient.listSessions()
+            guard !Task.isCancelled, revision == sessionListRevision, !isDirectMode else { return }
             #if DEBUG
             if isDebugProofMode && remote.isEmpty {
                 return
             }
             #endif
             let pending = pendingAtStart.union(pendingFirstSessionIds)
-            let local = sessions.filter { pending.contains($0.id) || $0.id.hasPrefix("direct-") }
+            let local = sessions.filter { pending.contains($0.id) || $0.id.hasPrefix("direct-") || !knownAtStart.contains($0.id) }
             let remoteIds = Set(remote.map(\.id))
             sessions = local.filter { !remoteIds.contains($0.id) }
                 + remote.filter { !confirmedSessionDeletes.contains($0.id) }
             lastSyncedAt = Date()
             persistCache()
         } catch {
-            guard !Task.isCancelled else { return }
-            sessionListError = error.localizedDescription
+            guard !Task.isCancelled, revision == sessionListRevision, !isDirectMode else { return }
+            if cacheState == .ready { sessionListError = error.localizedDescription }
             if !silent {
                 errorBanner = error.localizedDescription
             }
@@ -883,38 +967,9 @@ final class ClaudeChatStore {
     }
 
     func checkHealth(force: Bool = false, silent: Bool = false) async {
-        if isDirectMode {
-            guard DirectChatSettings.isConfigured else {
-                healthStatus = nil
-                healthError = "未配置直连 API"
-                return
-            }
-            guard isNetworkReachable else {
-                healthStatus = nil
-                healthError = "当前无网络连接"
-                return
-            }
-            if healthCheckInFlight && !force { return }
-            let showSpinner = !silent || healthStatus == nil
-            if showSpinner { healthCheckInFlight = true }
-            defer {
-                if showSpinner { healthCheckInFlight = false }
-            }
-            switch await DirectChatClient.health() {
-            case .success(let summary):
-                healthStatus = ClaudeHealthStatus(ok: summary.ok, model: summary.model, titleUpdates: summary.titleUpdates)
-                healthError = summary.ok ? nil : "直连通道不可用"
-                lastHealthCheckAt = Date()
-            case .failure(let error):
-                healthStatus = nil
-                healthError = error.localizedDescription
-                lastHealthCheckAt = Date()
-            }
-            return
-        }
-        guard ClaudeChatClient.isConfigured else {
+        guard isConfigured else {
             healthStatus = nil
-            healthError = "未配置数据连接"
+            healthError = isDirectMode ? "未配置直连 API" : "未配置数据连接"
             return
         }
         guard isNetworkReachable else {
@@ -923,23 +978,30 @@ final class ClaudeChatStore {
             return
         }
         if healthCheckInFlight && !force { return }
-        let showSpinner = !silent || healthStatus == nil
-        if showSpinner {
-            healthCheckInFlight = true
-        }
+        // 切换通道或手动强刷后，旧响应不能改写当前模型、标题或加载状态。
+        healthCheckRevision &+= 1
+        let revision = healthCheckRevision
+        healthCheckInFlight = !silent || healthStatus == nil
         defer {
-            if showSpinner {
-                healthCheckInFlight = false
-            }
+            if revision == healthCheckRevision { healthCheckInFlight = false }
         }
-        let result = await ClaudeChatClient.health(force: force)
+        let result: Result<ClaudeHealthStatus, Error>
+        if isDirectMode {
+            result = await DirectChatClient.health().map {
+                ClaudeHealthStatus(ok: $0.ok, model: $0.model, titleUpdates: $0.titleUpdates)
+            }
+        } else {
+            result = await ClaudeChatClient.health(force: force)
+        }
+        guard revision == healthCheckRevision, !Task.isCancelled, isNetworkReachable else { return }
         switch result {
         case .success(let status):
             healthStatus = status
-            healthError = status.ok ? nil : "通道不可用"
+            healthError = status.ok ? nil : (isDirectMode ? "直连通道不可用" : "通道不可用")
             lastHealthCheckAt = Date()
-            if status.titleUpdates {
+            if !isDirectMode && status.titleUpdates {
                 for (id, options) in sessionOptions {
+                    guard revision == healthCheckRevision else { return }
                     guard let generated = options.generatedTitle else { continue }
                     await syncGeneratedTitle(generated, sessionID: id)
                 }
@@ -954,7 +1016,13 @@ final class ClaudeChatStore {
     func reloadChannelConfiguration(dashboardStore: DashboardStore? = nil) async {
         let previousMode = channelMode
         channelMode = DirectChatSettings.channelMode
+        healthCheckRevision &+= 1
+        healthCheckInFlight = false
+        profileLoad?.cancel()
+        profileLoad = nil
+        invalidateSessionList()
         if channelMode != previousMode {
+            personalProfile = isDirectMode ? ClaudePersonalProfile() : (gatewayProfile ?? ClaudePersonalProfile())
             detachStream(restorePending: true, clearRunTracking: true)
             cancelMessageLoad()
             if !isIncognito {
@@ -999,8 +1067,18 @@ final class ClaudeChatStore {
             && (isIncognito || activeSessionId != nil)
     }
 
+    var isChannelContinuation: Bool {
+        ChatChannelContinuation.needsCopy(sessionID: activeSessionId, direct: isDirectMode, incognito: isIncognito)
+    }
+
+    var channelContinuationNotice: String {
+        let project = newChatProjectID == nil ? "" : "项目资料仍会随请求发送。"
+        return "发送后在\(channelMode.title)新建副本，原对话保留。最多复制最近 \(ChatChannelContinuation.limit) 条正文，不含旧附件和思考过程。\(project)"
+    }
+
     var canSubmit: Bool {
         !isLoadingMessages && messageLoadError == nil
+            && (!isChannelContinuation || !messages.isEmpty)
             && (activeSessionId.map { !pendingSessionDeletes.contains($0) } ?? true)
     }
 
@@ -1012,7 +1090,14 @@ final class ClaudeChatStore {
     ) -> Bool {
         let trimmed = (edit?.1 ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!trimmed.isEmpty || !attachments.isEmpty), !isStreaming, canSubmit else { return false }
-        if let sid = activeSessionId, pendingFirstSessionIds.contains(sid) {
+        if !isChannelContinuation, let sid = activeSessionId, pendingFirstSessionIds.contains(sid) {
+            if missingAttachmentSessionID == sid, edit == nil,
+               let pending = ChatChannelContinuation.pendingSubmission(messages) {
+                messages = pending.history
+                draft = ""
+                sendPrompt(trimmed, attachments: attachments, userID: id, restoringFirstSession: sid)
+                return true
+            }
             loadActiveSession(sid)
             return false
         }
@@ -1020,7 +1105,7 @@ final class ClaudeChatStore {
             guard canEdit(original), let index = messages.firstIndex(where: { $0.id == original.id }) else {
                 return false
             }
-            messagesBeforeUnconfirmedEdit = isIncognito ? nil : messages
+            messagesBeforeUnconfirmedEdit = isIncognito || isChannelContinuation ? nil : messages
             messages.removeSubrange(index...)
         } else {
             draft = ""
@@ -1034,7 +1119,7 @@ final class ClaudeChatStore {
         guard !isStreaming, canSubmit else { return }
         guard let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else { return }
         let original = messages[lastUserIndex]
-        if let sid = activeSessionId, pendingFirstSessionIds.contains(sid) {
+        if !isChannelContinuation, let sid = activeSessionId, pendingFirstSessionIds.contains(sid) {
             loadActiveSession(sid)
             return
         }
@@ -1043,9 +1128,15 @@ final class ClaudeChatStore {
             return
         }
         ClaudeHaptics.impact()
-        messagesBeforeRetry = messages
+        let copying = isChannelContinuation
+        if copying && original.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            errorBanner = "这条问题只有附件，请在新通道重新选择附件。"
+            return
+        }
+        messagesBeforeRetry = copying ? nil : messages
         messages.removeSubrange(lastUserIndex...)
-        sendPrompt(original.content, userID: original.id, retryMessageID: isIncognito ? nil : original.serverID)
+        sendPrompt(original.content, userID: copying ? UUID().uuidString : original.id,
+                   retryMessageID: isIncognito || copying ? nil : original.serverID)
     }
 
     func stopStreaming() {
@@ -1107,14 +1198,23 @@ final class ClaudeChatStore {
         retryMessageID: String? = nil,
         restoringFirstSession: String? = nil
     ) {
+        // 普通发送、编辑和重新生成共用此入口，保留缓存秒开时立即发送的能力。
+        cancelMessageLoad()
         errorBanner = nil
         failedEditID = nil
 
-        let isCrossChannelDirectToGateway = !isDirectMode && !isIncognito && (activeSessionId?.hasPrefix("direct-") == true)
-        let historyForRequest: [ClaudeChatClient.HistoryEntry]? = (isIncognito || isCrossChannelDirectToGateway)
-            ? messages.suffix(20).map { ClaudeChatClient.HistoryEntry(role: $0.role.rawValue, content: $0.content) }
+        let direct = isDirectMode
+        let destination = ChatChannelContinuation(sessionID: activeSessionId, direct: direct,
+                                                  incognito: isIncognito, restoring: restoringFirstSession)
+        let copying = destination.isCopy
+        if copying {
+            messages = ChatChannelContinuation.copyText(messages)
+        }
+        let context = messages.suffix(ChatChannelContinuation.limit)
+        let historyForRequest: [ClaudeChatClient.HistoryEntry]? = !direct && (isIncognito || copying || restoringFirstSession != nil)
+            ? context.map { ClaudeChatClient.HistoryEntry(role: $0.role.rawValue, content: $0.content, id: isIncognito ? nil : $0.id) }
             : nil
-        let directHistoryEntries = messages.suffix(20).map { (role: $0.role.rawValue, content: $0.content) }
+        let directHistoryEntries = direct ? context.map { (role: $0.role.rawValue, content: $0.content) } : []
 
         let persistedAttachments = attachments.isEmpty ? nil : attachments.map(\.persistedCopy)
         let userMessage = ClaudeChatMessage(
@@ -1141,15 +1241,16 @@ final class ClaudeChatStore {
         thinkingStartedAt = nil
 
         let titleSeed = prompt.isEmpty ? (attachments.first?.name ?? "新对话") : prompt
-        let targetSessionId = (isIncognito || restoringFirstSession != nil || isCrossChannelDirectToGateway) ? nil : activeSessionId
-        let firstSessionId = !isIncognito && targetSessionId == nil
-            ? (restoringFirstSession ?? (isDirectMode ? "direct-" : "") + UUID().uuidString.lowercased())
-            : nil
+        let targetSessionId = destination.existingID
+        let firstSessionId = destination.newID
         if let firstSessionId {
             let title = String(titleSeed.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(24))
             let now = Date()
             activeSessionId = firstSessionId
             activeSessionTitle = title.isEmpty ? "新对话" : title
+            if let newChatProjectID {
+                sessionOptions[firstSessionId, default: ClaudeSessionOptions()].projectID = newChatProjectID
+            }
             upsertSession(ClaudeChatSession(id: firstSessionId, title: activeSessionTitle ?? "新对话", createdAt: now, updatedAt: now))
             if !isDirectMode { pendingFirstSessionIds.insert(firstSessionId) }
         }
@@ -1173,12 +1274,13 @@ final class ClaudeChatStore {
             }
         }
         activeStreamTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.activeReplyID == assistantId else { return }
             do {
-                if self.isDirectMode {
+                if direct {
                     if !self.hasLoadedProfile {
                         try? await self.loadProfile()
                     }
+                    guard !Task.isCancelled, self.activeReplyID == assistantId else { return }
                     let resolvedSID = targetSessionId ?? firstSessionId ?? "direct-\(UUID().uuidString.lowercased())"
                     let collapsed = titleSeed.split(whereSeparator: \.isNewline).joined(separator: " ")
                     let initialTitle = targetSessionId == nil
@@ -1240,7 +1342,7 @@ final class ClaudeChatStore {
                         attachments: attachments,
                         history: historyForRequest,
                         incognito: incognitoFlag,
-                        editingMessageId: incognitoFlag ? nil : editingMessageID,
+                        editingMessageId: incognitoFlag || copying ? nil : editingMessageID,
                         retryMessageId: retryMessageID,
                         thinking: selectedThinking,
                         webSearch: webSearchEnabled,
@@ -1406,10 +1508,10 @@ final class ClaudeChatStore {
         switch event {
         case .session(let sid, let title, let isIncog, let userMessageId, let copiedMessageIds):
             if !incognito && !isIncog {
-                if messagesBeforeUnconfirmedEdit != nil {
-                    messagesBeforeUnconfirmedEdit = nil
+                messagesBeforeUnconfirmedEdit = nil
+                if let copiedMessageIds {
                     for index in messages.indices {
-                        if let id = copiedMessageIds?[messages[index].serverID] {
+                        if let id = copiedMessageIds[messages[index].serverID] {
                             messages[index].remoteID = id
                         }
                     }
@@ -1546,7 +1648,8 @@ final class ClaudeChatStore {
     }
 
     private func finalizeAssistantMessage(assistantId: String, incognito: Bool, userID: String) {
-        guard activeReplyID == assistantId else { return }
+        // 404 恢复后可能重新订阅同一条消息，旧订阅不能结束新订阅。
+        guard !Task.isCancelled, activeReplyID == assistantId else { return }
         flushPendingChatDeltas()
         endSubmissionTask()
         restoreUnconfirmedEdit(failedID: userID)
@@ -1572,7 +1675,7 @@ final class ClaudeChatStore {
     }
 
     private func failAssistantMessage(assistantId: String, userID: String, errorText: String) {
-        guard activeReplyID == assistantId else { return }
+        guard !Task.isCancelled, activeReplyID == assistantId else { return }
         flushPendingChatDeltas()
         restoreUnconfirmedEdit(failedID: userID)
         restoreUnconfirmedRetry()
@@ -1627,19 +1730,20 @@ final class ClaudeChatStore {
         persistCache()
         guard sessionOptions[sessionID]?.title == nil else { return }
 
+        let direct = sessionID.hasPrefix("direct-")
         Task { [weak self] in
+            guard let self, self.isDirectMode == direct else { return }
             let generatedTitle: String?
-            if let self, self.isDirectMode {
+            if direct {
                 generatedTitle = await DirectChatClient.generateTitle(question: question, reply: reply)
             } else {
                 generatedTitle = try? await ClaudeChatClient.generateTitle(question: question, reply: reply)
             }
-            guard let title = generatedTitle,
-                  let self, self.sessions.contains(where: { $0.id == sessionID }),
+            guard let title = generatedTitle, self.sessions.contains(where: { $0.id == sessionID }),
                   self.sessionOptions[sessionID]?.title == nil else { return }
             let generated = ClaudeGeneratedTitle(title: title, previousTitle: session.title)
             self.sessionOptions[sessionID, default: ClaudeSessionOptions()].generatedTitle = generated
-            if self.isDirectMode {
+            if direct {
                 if let idx = self.sessions.firstIndex(where: { $0.id == sessionID }) {
                     self.sessions[idx].title = title
                     if self.activeSessionId == sessionID {
@@ -1651,7 +1755,7 @@ final class ClaudeChatStore {
                 return
             }
             self.persistCache()
-            if self.healthStatus?.titleUpdates == true {
+            if !self.isDirectMode, self.healthStatus?.titleUpdates == true {
                 await self.syncGeneratedTitle(generated, sessionID: sessionID)
             }
         }
@@ -1696,9 +1800,11 @@ final class ClaudeChatStore {
     }
 
     private func syncGeneratedTitle(_ generated: ClaudeGeneratedTitle, sessionID: String) async {
-        guard sessionOptions[sessionID]?.title == nil,
+        let revision = sessionListRevision
+        guard !isDirectMode, !sessionID.hasPrefix("direct-"), sessionOptions[sessionID]?.title == nil,
               sessions.first(where: { $0.id == sessionID })?.title == generated.previousTitle,
               let updated = try? await ClaudeChatClient.persistGeneratedTitle(generated, sessionID: sessionID),
+              revision == sessionListRevision,
               sessionOptions[sessionID]?.generatedTitle == generated,
               let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         sessions[index] = updated
@@ -1720,31 +1826,31 @@ final class ClaudeChatStore {
         sessions.sort { $0.updatedAt > $1.updatedAt }
     }
 
-    private func persistCache() {
-        #if DEBUG
-        if isDebugProofMode {
-            let realSessions = sessions.filter { !$0.id.hasPrefix("demo-") }
-            let realMessages = messagesCache.filter { !$0.key.hasPrefix("demo-") }
-            ClaudeChatLocalCache.save(ClaudeChatCachePayload(
-                sessions: realSessions,
-                messagesBySession: realMessages,
-                sessionOptions: sessionOptions.filter { !$0.key.hasPrefix("demo-") },
-                projects: projects,
-                sessionListSyncedAt: lastSyncedAt,
-                personalProfile: personalProfile
-            ))
-            return
-        }
-        #endif
-        ClaudeChatLocalCache.save(ClaudeChatCachePayload(
+    private var cachePayload: ClaudeChatCachePayload {
+        ClaudeChatCachePayload(
             sessions: sessions,
             messagesBySession: messagesCache,
             sessionOptions: sessionOptions,
             projects: projects,
             sessionListSyncedAt: lastSyncedAt,
-            resumeSessionId: nil,
             pendingFirstSessionIds: pendingFirstSessionIds,
-            personalProfile: personalProfile
-        ))
+            personalProfile: gatewayProfile
+        )
+    }
+
+    private func persistCache(immediately: Bool = false) {
+        guard cacheState == .ready else {
+            hasDeferredSave = true
+            return
+        }
+        var payload = cachePayload
+        #if DEBUG
+        if isDebugProofMode {
+            payload.sessions.removeAll { $0.id.hasPrefix("demo-") }
+            payload.messagesBySession = messagesCache.filter { !$0.key.hasPrefix("demo-") }
+            payload.sessionOptions = sessionOptions.filter { !$0.key.hasPrefix("demo-") }
+        }
+        #endif
+        ClaudeChatLocalCache.save(payload, immediately: immediately)
     }
 }

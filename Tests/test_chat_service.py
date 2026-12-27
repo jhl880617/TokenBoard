@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -44,7 +45,7 @@ class ChatStoreTests(unittest.TestCase):
             old = chat_service.ChatStore(legacy)
             session = old.create_session("旧会话")
             old.append_message(session["id"], "assistant", "旧回复")
-            with sqlite3.connect(legacy) as conn:
+            with closing(sqlite3.connect(legacy)) as conn:
                 conn.execute("ALTER TABLE messages DROP COLUMN details_json")
 
             home = root / "Documents" / "TokenBoard Chat"
@@ -60,7 +61,7 @@ class ChatStoreTests(unittest.TestCase):
 
             reopened = chat_service.open_workspace(legacy, home)
             self.assertEqual(len(reopened.get_session(session["id"])["messages"]), 2)
-            with sqlite3.connect(legacy) as conn:
+            with closing(sqlite3.connect(legacy)) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
 
     def test_wal_foreign_keys_and_crud(self):
@@ -68,7 +69,7 @@ class ChatStoreTests(unittest.TestCase):
             db_path = Path(tmp) / "nested" / "chat.sqlite3"
             store = chat_service.ChatStore(db_path)
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
                 self.assertEqual(mode.lower(), "wal")
 
@@ -95,7 +96,7 @@ class ChatStoreTests(unittest.TestCase):
             self.assertFalse(store.delete_session(s1["id"]))
             self.assertIsNone(store.get_session(s1["id"]))
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 remaining_msgs = conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE session_id = ?", (s1["id"],)
                 ).fetchone()[0]
@@ -143,6 +144,7 @@ class ChatHTTPEndpointTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as error:
                 urlopen(request)
             self.assertEqual(error.exception.code, 401)
+            error.exception.close()
         with urlopen(Request(path, headers=self._headers())) as response:
             self.assertEqual(json.load(response), {"fullName": "", "nickname": "", "instructions": "", "avatar": None})
         with urlopen(Request(path, headers=self._headers(), data=body, method="PATCH")) as response:
@@ -152,6 +154,7 @@ class ChatHTTPEndpointTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(path, headers=self._headers(), data=invalid, method="PATCH"))
         self.assertEqual(error.exception.code, 400)
+        error.exception.close()
         self.assertEqual(self.store.get_profile(), profile)
 
         captured = []
@@ -253,6 +256,7 @@ class ChatHTTPEndpointTests(unittest.TestCase):
             ("DELETE", "/api/v1/chat/sessions/missing", None),
             ("DELETE", "/api/v1/chat/sessions", None),
             ("POST", "/api/v1/chat/completions", json.dumps({"message": "hi"}).encode()),
+            ("POST", "/api/v1/chat/completions/continue", json.dumps({"message": "hi"}).encode()),
             ("POST", "/api/v1/chat/completions/edit", json.dumps({"message": "hi"}).encode()),
         ]
         for method, path, body in cases:
@@ -481,6 +485,86 @@ class ChatHTTPEndpointTests(unittest.TestCase):
         self.assertEqual([message["content"] for message in captured[0]["messages"]], ["前问", "前答", "改后问题"])
         self.assertEqual(self.store.get_session(original_id), original)
 
+    def test_channel_copy_persists_only_text_and_replays_first_submission_once(self):
+        sid = "7285de2d-8ec5-455d-8d67-0c9e5c18ea47"
+        history = [
+            {"id": "local-a", "role": "user", "content": "记住松果", "attachments": [{"name": "不要复制"}]},
+            {"id": "local-b", "role": "assistant", "content": "记住了", "thinking": "不复制推理"},
+        ]
+        body = {"newSessionId": sid, "message": "我让你记住了什么？", "history": history}
+        endpoint = self.root + "/api/v1/chat/completions/continue?async=1"
+        request = Request(endpoint, data=json.dumps(body).encode(), headers=self._headers())
+        captured = []
+
+        class MockOpener:
+            def open(self, req, timeout):
+                from contextlib import nullcontext
+                captured.append(json.loads(req.data)["messages"])
+                return nullcontext(iter([b'data: {"choices":[{"delta":{"content":"pinecone"}}]}\n',
+                                         b"data: [DONE]\n"]))
+
+        with patch.object(chat_service.urllib.request, "build_opener", return_value=MockOpener()):
+            with urlopen(request, timeout=3) as response:
+                started = json.load(response)
+            with urlopen(request, timeout=3) as response:
+                self.assertEqual(json.load(response)["runId"], started["runId"])
+            url = self.root + "/api/v1/chat/sessions/" + sid
+            with urlopen(Request(url + "/events?afterSeq=0", headers=self._headers()), timeout=3) as response:
+                events, done = _parse_sse_lines(response.read())
+            self.assertTrue(done and events[-1]["type"] == "done")
+            with urlopen(Request(url, headers=self._headers()), timeout=3) as response:
+                saved = json.load(response)["messages"]
+        expected = [{"role": item["role"], "content": item["content"]} for item in history]
+        expected.append({"role": "user", "content": body["message"]})
+        self.assertEqual(captured, [expected])
+        self.assertEqual([m["content"] for m in saved], [m["content"] for m in expected] + ["pinecone"])
+        self.assertEqual([m["seq"] for m in saved], [1, 2, 3, 4])
+        self.assertEqual([m["id"] for m in saved[:3]], [
+            started["copiedMessageIds"]["local-a"], started["copiedMessageIds"]["local-b"],
+            started["userMessageId"]])
+        self.assertFalse(any(m["thinking"] or m.get("details") for m in saved[:2]))
+        self.assertEqual(len(self.store.list_sessions()), 1)
+        self.assertIsNone(chat_service.ChatRunManager().start_new_run(self.store, new_session_id=sid, message="重发"))
+
+        # 第二轮从网关已保存的副本继续，即使客户端再次带上历史也不能重复导入。
+        follow_up = {"sessionId": sid, "message": "再说一次", "history": history}
+        request = Request(self.root + "/api/v1/chat/completions", data=json.dumps(follow_up).encode(),
+                          headers=self._headers())
+        with patch.object(chat_service.urllib.request, "build_opener", return_value=MockOpener()):
+            with urlopen(request, timeout=3) as response:
+                _, done = _parse_sse_lines(response.read())
+        self.assertTrue(done)
+        self.assertEqual(captured[1], expected + [{"role": "assistant", "content": "pinecone"},
+                                                 {"role": "user", "content": "再说一次"}])
+        self.assertEqual(len(self.store.get_session(sid)["messages"]), 6)
+
+    def test_ordinary_new_session_does_not_import_supplied_history(self):
+        body = {"newSessionId": "dedb96c2-bcff-4e08-bb54-05943fee6761", "message": "新对话",
+                "history": [{"role": "user", "content": "不应写入"}]}
+        request = Request(self.root + "/api/v1/chat/completions?async=1", data=json.dumps(body).encode(),
+                          headers=self._headers())
+        with patch.object(chat_service.ChatRunManager, "start_new_run", return_value=None) as start:
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=3)
+            self.assertEqual(error.exception.code, 409)
+            error.exception.close()
+            self.assertIsNone(start.call_args.kwargs["history"])
+
+    def test_channel_copy_rejects_invalid_history_and_existing_targets(self):
+        body = {"newSessionId": "7285de2d-8ec5-455d-8d67-0c9e5c18ea47", "message": "继续",
+                "history": [{"role": "user", "content": "原文"}]}
+        endpoint = self.root + "/api/v1/chat/completions/continue?async=1"
+        for change in ({"newSessionId": None}, {"sessionId": "existing"}, {"incognito": True},
+                       {"history": []}, {"history": [{"role": "system", "content": "指令"}]},
+                       {"history": body["history"] * 21}):
+            with self.subTest(change=change):
+                req = Request(endpoint, data=json.dumps({**body, **change}).encode(), headers=self._headers())
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(req, timeout=3)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+        self.assertEqual(self.store.list_sessions(), [])
+
     def test_incognito_zero_persistence_and_history_limit(self):
         captured = []
 
@@ -530,7 +614,7 @@ class ChatHTTPEndpointTests(unittest.TestCase):
             self.assertEqual(captured[0]["messages"][-1]["content"], "无痕提问")
             # Zero persistence in SQLite.
             self.assertEqual(self.store.list_sessions(), [])
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
         finally:
@@ -809,6 +893,7 @@ class PiBackendTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(root + "/api/v1/chat/completions", data=invalid, method="POST", headers=headers))
             self.assertEqual(error.exception.code, 400)
+            error.exception.close()
         finally:
             srv.shutdown()
             srv.server_close()

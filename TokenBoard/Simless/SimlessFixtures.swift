@@ -76,9 +76,9 @@ private struct GitOverlayFixture: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, topInset + 56)
             .padding(.bottom, 100)
         }
+        .contentMargins(.top, ClaudeTranscriptLayout.contentTop(topInset: topInset), for: .scrollContent)
         .padding(.top, -topInset)
         .overlay {
             if store.isRunningGitAction {

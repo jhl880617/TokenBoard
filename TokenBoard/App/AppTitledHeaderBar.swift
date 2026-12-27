@@ -90,7 +90,7 @@ struct AppHeaderSaveButton: View {
 
     var body: some View {
         let active = canSave || saving
-        Button {
+        let button = Button {
             ClaudeHaptics.impact()
             action()
         } label: {
@@ -105,9 +105,16 @@ struct AppHeaderSaveButton: View {
                 }
             }
         }
-        .tint(active ? ClaudePalette.ink : nil)
         .disabled(!canSave || saving)
         .accessibilityLabel(label)
+
+        if active {
+            button
+                .buttonStyle(.borderedProminent)
+                .tint(ClaudePalette.ink)
+        } else {
+            button
+        }
     }
 }
 
@@ -116,6 +123,7 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
     let onLeading: (() -> Void)?
     let leadingLabel: String
     let leadingGlyph: ClaudeGlyph
+    let showsTrailing: Bool
     @ViewBuilder let trailing: () -> Trailing
     @Environment(\.dismiss) private var dismiss
     @Environment(\.claudeDockVisibility) private var dockVisibility
@@ -138,7 +146,7 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
                     }
                     .accessibilityLabel(leadingLabel)
                 }
-                if Trailing.self != EmptyView.self {
+                if Trailing.self != EmptyView.self && showsTrailing {
                     ToolbarItem(placement: .topBarTrailing) {
                         trailing()
                     }
@@ -162,6 +170,7 @@ extension View {
         onLeading: (() -> Void)? = nil,
         leadingLabel: String = "关闭",
         leadingGlyph: ClaudeGlyph = .close,
+        showsTrailing: Bool = true,
         @ViewBuilder trailing: @escaping () -> some View
     ) -> some View {
         modifier(AppTitledHeaderModifier(
@@ -169,6 +178,7 @@ extension View {
             onLeading: onLeading,
             leadingLabel: leadingLabel,
             leadingGlyph: leadingGlyph,
+            showsTrailing: showsTrailing,
             trailing: trailing
         ))
     }

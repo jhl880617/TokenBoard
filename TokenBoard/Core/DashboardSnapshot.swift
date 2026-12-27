@@ -568,6 +568,8 @@ struct QuotaWindow: Identifiable, Codable, Sendable, Equatable {
 }
 
 struct ProviderAccount: Identifiable, Codable, Sendable, Equatable {
+    enum QuotaSource: String, Codable, Sendable { case gateway, t3 }
+
     let id: String
     let name: String
     let plan: String
@@ -579,6 +581,8 @@ struct ProviderAccount: Identifiable, Codable, Sendable, Equatable {
     var creditTotal: Double? = nil
     var statusCode: String? = nil
     var statusMessage: String? = nil
+    /// 由主应用合并时标记。旧版共享快照没有该字段。
+    var quotaSource: QuotaSource? = nil
 
     var displayName: String { id == "museai" ? "Muse" : name }
     /// 真实会员/套餐名；若为空或与服务名重复（如 "Antigravity" / "Grok"），则不显示重复副标题。
@@ -727,6 +731,10 @@ enum QuotaPeriodTier: Int, Comparable, Sendable {
 extension ProviderAccount {
     /// 同轨道内若周额度/月额度已用尽（展示为 100%），则隐藏同轨道内更短周期的额度行；多轨道互不影响。
     var visibleWindows: [QuotaWindow] {
+        visibleWindows(in: windows)
+    }
+
+    private func visibleWindows(in windows: [QuotaWindow]) -> [QuotaWindow] {
         var highestExhaustedByTrack: [String: QuotaPeriodTier] = [:]
         for window in windows {
             guard window.isExhaustedForDisplay,
@@ -752,20 +760,22 @@ extension ProviderAccount {
         }
     }
 
+    func windows(forTrack trackKey: String?) -> [QuotaWindow] {
+        guard let trackKey, !trackKey.isEmpty else { return windows }
+        return windows.filter { $0.quotaTrackKey(for: id) == trackKey }
+    }
+
     func visibleWindows(forTrack trackKey: String?) -> [QuotaWindow] {
-        guard let trackKey, !trackKey.isEmpty else { return visibleWindows }
-        return visibleWindows.filter { $0.quotaTrackKey(for: id) == trackKey }
+        visibleWindows(in: windows(forTrack: trackKey))
     }
 
     func visibleWindows(forTrack trackKey: String?, asOf date: Date) -> [QuotaWindow] {
-        visibleWindows(forTrack: trackKey).filter { window in
-            guard let resetAt = window.resetAt else { return true }
-            return resetAt > date
-        }
+        // 先剔除已重置的长周期，避免它继续遮住同轨道仍有效的短周期。
+        visibleWindows(in: windows(forTrack: trackKey).filter { ($0.resetAt ?? .distantFuture) > date })
     }
 
     func hasExpiredWindows(forTrack trackKey: String?, asOf date: Date) -> Bool {
-        let base = visibleWindows(forTrack: trackKey)
+        let base = windows(forTrack: trackKey)
         guard !base.isEmpty else { return false }
         return base.allSatisfy { window in
             guard let resetAt = window.resetAt else { return false }
@@ -1020,6 +1030,7 @@ final class DashboardStore {
 
     private let repository: any SnapshotRepository
     private let preferences: UserDefaults
+    private let usageRefreshFailed: @MainActor () -> Bool
     private var remoteSnapshot: DashboardSnapshot?
     private var settledFailedSources: [String] = []
     private(set) var dismissedStaleSources: Set<String>
@@ -1067,7 +1078,8 @@ final class DashboardStore {
         widgetTask?.cancel()
         guard var merged = snapshot, !merged.isDemo else {
             // 仅在所有来源都被显式移除（未配网关且无手机本地来源）时清理旧小组件快照；临时断线保留上次成功值。
-            if !ConnectionSettings.configured && vpnBalances.isEmpty && !DirectChatSettings.isConfigured && remoteSnapshot == nil {
+            if !ConnectionSettings.configured && !T3Settings.isConfigured && vpnBalances.isEmpty
+                && !DirectChatSettings.isConfigured && remoteSnapshot == nil {
                 widgetQueue.async {
                     SharedStorage.clearSnapshot()
                     WidgetCenter.shared.reloadAllTimelines()
@@ -1123,14 +1135,24 @@ final class DashboardStore {
     private(set) var errorMessage: String?
     private(set) var cacheWarningMessage: String?
 
+    // 仅在没有可展示内容时显示整页错误。已有数据时沿用各来源的过期提示，其他来源照常同步。
+    var refreshFailureMessage: String? {
+        if let errorMessage { return errorMessage }
+        return usageRefreshFailed() ? "暂时无法读取 T3 用量，请检查连接后重试。" : nil
+    }
+
     /// 每次下拉刷新结束加一，界面据此给出成功或失败的触感反馈；自动刷新不计入。
     private(set) var manualRefreshCount = 0
+    private(set) var manualRefreshFailed = false
 
-    init(repository: any SnapshotRepository, preferences: UserDefaults? = nil) {
+    init(repository: any SnapshotRepository, preferences: UserDefaults? = nil,
+         usageRefreshFailed: (@MainActor () -> Bool)? = nil) {
         self.repository = repository
         #if !WIDGET_EXTENSION && !TOKENBOARD_SNAPSHOT_CHECKS
+        self.usageRefreshFailed = usageRefreshFailed ?? { repository is RemoteSnapshotRepository && T3UsageStore.shared.refreshFailed }
         let resolvedPreferences = preferences ?? SharedStorage.preferences
         #else
+        self.usageRefreshFailed = usageRefreshFailed ?? { false }
         let resolvedPreferences = preferences ?? .standard
         #endif
         self.preferences = resolvedPreferences
@@ -1201,6 +1223,7 @@ final class DashboardStore {
         manualRefreshPending = true
         defer { manualRefreshPending = false }
         await load(force: true)
+        manualRefreshFailed = refreshFailureMessage != nil
         manualRefreshCount += 1
     }
 

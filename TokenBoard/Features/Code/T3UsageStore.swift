@@ -448,6 +448,11 @@ final class T3UsageStore {
         return environment.isEmpty ? T3Settings.baseURLText : environment
     }
 
+    // 仅报告当前主机本轮读取的结果。缓存变旧可以提示刷新，但不代表最近一次请求失败。
+    var refreshFailed: Bool {
+        failed && !activeHost.isEmpty && activeHost == Self.host
+    }
+
     private var file: URL {
         directory.appending(path: "t3-usage-" + usageDigest(activeHost) + ".json")
     }
@@ -510,7 +515,10 @@ final class T3UsageStore {
             activeHost = Self.host
             restore()
         }
-        guard !activeHost.isEmpty, T3Settings.isConfigured else { return }
+        guard !activeHost.isEmpty, T3Settings.isConfigured else {
+            failed = false
+            return
+        }
         if let refreshTask {
             if force && !forcing { forceRequested = true }
             await refreshTask.value
@@ -686,7 +694,10 @@ final class T3UsageStore {
                                    statusMessage: windows.isEmpty ? "额度窗口已过期，等待更新" : value.statusMessage)
         }
         var output: [ProviderAccount] = []
-        for account in (local + incoming).map(valid) {
+        for (index, value) in (local + incoming).enumerated() {
+            var account = valid(value)
+            // 同名服务可能同时存在于网关和 T3，来源随最终入选的整条额度记录保留。
+            account.quotaSource = index < local.count ? (value.quotaSource ?? .gateway) : .t3
             guard let index = output.firstIndex(where: { $0.id == account.id }) else {
                 output.append(account)
                 continue
@@ -709,23 +720,27 @@ final class T3UsageStore {
         guard remote?.isDemo != true else { return remote }
         let current = activeHost == Self.host && !activeHost.isEmpty
         let accounts = Self.mergedAccounts(remote?.accounts ?? [], current ? providerAccounts : [], now: now)
+        // 没有账本时保留已读到的额度、直连用量和余额，避免把部分成功误判为整页失败。
+        var result: DashboardSnapshot
+        var stale = current && failed
         if current, let ledger {
-            var result = ledger.merge(remote, accounts: accounts)
-            if failed || now.timeIntervalSince(ledger.asOf) > 300 {
-                result.staleSources = (result.staleSources ?? []) + ["t3"]
-            }
-            return result
-        }
-        guard let base = remote else {
+            result = ledger.merge(remote, accounts: accounts)
+            stale = stale || ledger.incomplete || now.timeIntervalSince(ledger.asOf) > 300
+        } else if let base = remote {
+            result = base.accounts == accounts ? base : DashboardSnapshot(
+                generatedAt: base.generatedAt, isDemo: base.isDemo, accounts: accounts,
+                balances: base.balances, usage: base.usage, dailyActivity: base.dailyActivity,
+                isStale: base.isStale, kiroUsage: base.kiroUsage, matchKeys: base.matchKeys,
+                monthlyActivity: base.monthlyActivity, timeZone: base.timeZone,
+                refreshingSources: base.refreshingSources, staleSources: base.staleSources)
+        } else {
             guard !accounts.isEmpty else { return nil }
-            return DashboardSnapshot(generatedAt: accounts.compactMap(\.observedAt).max() ?? now,
-                                     isDemo: false, accounts: accounts, balances: [], usage: [])
+            result = DashboardSnapshot(generatedAt: accounts.compactMap(\.observedAt).max() ?? now,
+                                       isDemo: false, accounts: accounts, balances: [], usage: [])
         }
-        guard base.accounts != accounts else { return base }
-        return DashboardSnapshot(generatedAt: base.generatedAt, isDemo: base.isDemo, accounts: accounts,
-                                 balances: base.balances, usage: base.usage, dailyActivity: base.dailyActivity,
-                                 isStale: base.isStale, kiroUsage: base.kiroUsage, matchKeys: base.matchKeys,
-                                 monthlyActivity: base.monthlyActivity, timeZone: base.timeZone,
-                                 refreshingSources: base.refreshingSources, staleSources: base.staleSources)
+        if stale, result.staleSources?.contains(Self.providerID) != true {
+            result.staleSources = (result.staleSources ?? []) + [Self.providerID]
+        }
+        return result
     }
 }

@@ -601,6 +601,24 @@ struct T3TransportChecks {
         let bool = try json(#"{"id":"thinking","type":"boolean"}"#)
         precondition(T3ModelWire.replaceReasoning(requested: "medium", descriptor: bool, options: []) == nil)
         precondition(T3ModelWire.replaceReasoning(requested: "off", descriptor: bool, options: [])?.first?.t3Bool("value") == false)
+
+        // Codex 9 档推理强度精确匹配（ultra/persistent/minimal/xhigh/max 互不冲突）及非思考选项替换
+        let codexReasoning = try json(#"{"id":"reasoningEffort","type":"select","options":[{"id":"none"},{"id":"minimal"},{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"},{"id":"ultra"},{"id":"persistent"}]}"#)
+        let ultra = T3ModelWire.replaceReasoning(requested: "ultra", descriptor: codexReasoning, options: [])!
+        precondition(ultra.first?.t3String("value") == "ultra")
+        let persistent = T3ModelWire.replaceReasoning(requested: "persistent", descriptor: codexReasoning, options: ultra)!
+        precondition(persistent.first?.t3String("value") == "persistent")
+        let minimal = T3ModelWire.replaceReasoning(requested: "minimal", descriptor: codexReasoning, options: persistent)!
+        precondition(minimal.first?.t3String("value") == "minimal")
+        let xhigh = T3ModelWire.replaceReasoning(requested: "xhigh", descriptor: codexReasoning, options: minimal)!
+        precondition(xhigh.first?.t3String("value") == "xhigh")
+        let serviceTierDesc = try json(#"{"id":"serviceTier","type":"select","options":[{"id":"default"},{"id":"fast"},{"id":"ultrafast"}]}"#)
+        let withTier = T3ModelWire.replaceOption(id: "serviceTier", value: .string("ultrafast"), descriptor: serviceTierDesc, options: ultra)!
+        precondition(withTier.contains { $0.t3String("id") == "reasoningEffort" && $0.t3String("value") == "ultra" })
+        precondition(withTier.contains { $0.t3String("id") == "serviceTier" && $0.t3String("value") == "ultrafast" })
+        let ultracodeDesc = try json(#"{"id":"ultracode","type":"boolean"}"#)
+        let withBool = T3ModelWire.replaceOption(id: "ultracode", value: .bool(true), descriptor: ultracodeDesc, options: withTier)!
+        precondition(withBool.contains { $0.t3String("id") == "ultracode" && $0.t3Bool("value") == true })
     }
 
     private static func approvalReplyPolicy() throws {

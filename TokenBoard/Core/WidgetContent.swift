@@ -1,3 +1,6 @@
+#if TOKENBOARD_SNAPSHOT_CHECKS
+import Foundation
+#else
 import SwiftUI
 import WidgetKit
 
@@ -11,6 +14,7 @@ struct TokenEntry: TimelineEntry {
     let hideAmounts: Bool
     let appearance: String
 }
+#endif
 
 struct WidgetServiceTarget {
     let accountID: String
@@ -100,6 +104,92 @@ struct WidgetServiceTarget {
     }
 }
 
+/// 只比较小组件绑定的账户及子额度，其他服务的更新不能替它刷新时间。
+struct WidgetRefresh {
+    let cached: DashboardSnapshot?
+    private let quota: WidgetServiceTarget?
+    private let balanceID: String?
+    private let sourceID: String?
+    private let appOnly: Bool
+
+    init(serviceID: String?, cached: DashboardSnapshot?) {
+        self.cached = cached
+        quota = WidgetServiceTarget.parseQuota(serviceID)
+        balanceID = WidgetServiceTarget.parseBalanceID(serviceID)
+        if let quota {
+            sourceID = "quota:" + quota.accountID
+            let source = cached?.accounts.first { $0.id == quota.accountID }?.quotaSource
+            // 旧快照缺少来源时兼容旧网关，只跳过能确认属于 T3 的多实例。
+            appOnly = source.map { $0 == .t3 } ?? quota.accountID.contains("@")
+        } else if let balanceID {
+            sourceID = "balance:" + balanceID
+            appOnly = balanceID == "chat-direct" || balanceID.hasPrefix("vpnlocal-")
+        } else {
+            sourceID = nil
+            appOnly = true
+        }
+    }
+
+    private struct Reading {
+        let date: Date
+        let hasValue: Bool
+        let stale: Bool
+    }
+
+    private func reading(_ snapshot: DashboardSnapshot?, now: Date) -> Reading? {
+        guard let snapshot, let sourceID else { return nil }
+        let stale = !appOnly && (snapshot.isStale == true
+            || snapshot.staleSources?.contains(sourceID) == true
+            || snapshot.refreshingSources?.contains(sourceID) == true)
+        if let quota, let account = snapshot.accounts.first(where: { $0.id == quota.accountID }) {
+            let windows = account.windows(forTrack: quota.trackKey)
+            // 无权限、上游异常等状态也有自己的观测时间。其他子额度不能替代所选子额度。
+            guard !windows.isEmpty || (account.windows.isEmpty && account.normalizedStatusMessage != nil) else { return nil }
+            let valid = windows.contains { ($0.resetAt ?? .distantFuture) > now }
+            return Reading(date: account.observedAt ?? snapshot.generatedAt, hasValue: valid,
+                           stale: stale || !valid || account.isUpstreamIssue || account.normalizedStatusMessage != nil)
+        }
+        if let balanceID, let balance = snapshot.balances.first(where: { $0.id == balanceID }) {
+            let value = balance.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let valid = balance.remainingAmount != nil || (!value.isEmpty && value != "—")
+            return Reading(date: balance.observedAt ?? snapshot.generatedAt, hasValue: valid, stale: stale || !valid)
+        }
+        return nil
+    }
+
+    func shouldFetch(now: Date = .now) -> Bool {
+        guard !appOnly else { return false }
+        guard let saved = reading(cached, now: now) else { return true }
+        return saved.stale || now.timeIntervalSince(saved.date) >= 90
+    }
+
+    func resolve(remote: DashboardSnapshot?, attempted: Bool, now: Date) -> (snapshot: DashboardSnapshot?, offline: Bool) {
+        let saved = reading(cached, now: now)
+        if attempted, !appOnly {
+            guard let incoming = reading(remote, now: now),
+                  incoming.date >= (saved?.date ?? .distantPast),
+                  incoming.hasValue || saved?.hasValue != true else { return (cached, true) }
+            return (remote, incoming.stale || now.timeIntervalSince(incoming.date) > 30 * 60)
+        }
+        guard let saved else { return (cached, !appOnly && cached?.isStale == true) }
+        return (cached, saved.stale || now.timeIntervalSince(saved.date) > 30 * 60)
+    }
+
+    func schedule(snapshot: DashboardSnapshot?, offline: Bool, now: Date) -> (resets: [Date], reloadAt: Date) {
+        let next = now.addingTimeInterval(offline ? 10 * 60 : 30 * 60)
+        guard let quota, let account = snapshot?.accounts.first(where: { $0.id == quota.accountID }) else {
+            return ([], next)
+        }
+        // 即使下一次联网刷新要等五分钟，也预先安排期间每次额度重置时的本地展示。
+        let dates = Set(account.windows(forTrack: quota.trackKey).compactMap(\.resetAt))
+            .filter { $0 > now && $0 < next }.sorted()
+        guard let first = dates.first else { return ([], next) }
+        let reloadAt = max(now.addingTimeInterval(5 * 60), first.addingTimeInterval(5))
+        return (dates.filter { $0 <= reloadAt }, reloadAt)
+    }
+}
+
+#if !TOKENBOARD_SNAPSHOT_CHECKS
 struct TokenWidgetView: View {
     let entry: TokenEntry
     private var colorScheme: ColorScheme? {
@@ -648,4 +738,5 @@ private extension View {
         }
     }
 }
+#endif
 

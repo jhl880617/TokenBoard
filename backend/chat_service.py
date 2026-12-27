@@ -574,6 +574,7 @@ class ChatStore:
         session_id: str | None = None,
         first_message: tuple[str, str] | None = None,
         first_details: dict | None = None,
+        initial_history: list[tuple[str, str, str]] | None = None,
     ) -> dict:
         clean_title = " ".join(title.split()) if isinstance(title, str) else ""
         if not clean_title:
@@ -586,12 +587,21 @@ class ChatStore:
                     "INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
                     (sid, clean_title, now, now),
                 )
+                # 同一事务保存续聊副本和新问题。断线重试由 new_session_id 去重。
+                if initial_history:
+                    conn.executemany(
+                        "INSERT INTO messages (id, session_id, role, content, thinking, details_json, created_at, seq) "
+                        "VALUES (?, ?, ?, ?, '', '{}', ?, ?)",
+                        [(mid, sid, role, text, now, seq) for seq, (mid, role, text)
+                         in enumerate(initial_history, start=1)],
+                    )
                 if first_message is not None:
                     message_id, content = first_message
                     conn.execute(
                         "INSERT INTO messages (id, session_id, role, content, thinking, details_json, created_at, seq) "
-                        "VALUES (?, ?, 'user', ?, '', ?, ?, 1)",
-                        (message_id, sid, content, json.dumps(first_details or {}, ensure_ascii=False), now),
+                        "VALUES (?, ?, 'user', ?, '', ?, ?, ?)",
+                        (message_id, sid, content, json.dumps(first_details or {}, ensure_ascii=False), now,
+                         len(initial_history or ()) + 1),
                     )
                 conn.commit()
         return {"id": sid, "title": clean_title, "createdAt": now, "updatedAt": now}
@@ -793,7 +803,7 @@ class ChatStore:
                 conn.commit()
 
 
-def _sanitize_history(history: list | None) -> list[dict]:
+def _sanitize_history(history: list | None, *, include_ids: bool = False) -> list[dict]:
     if not isinstance(history, list):
         return []
     cleaned = []
@@ -802,8 +812,11 @@ def _sanitize_history(history: list | None) -> list[dict]:
             continue
         role = item.get("role")
         content = item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content:
-            cleaned.append({"role": role, "content": content})
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            entry = {"role": role, "content": content}
+            if include_ids and isinstance(item.get("id"), str) and 0 < len(item["id"]) <= 128:
+                entry["id"] = item["id"]
+            cleaned.append(entry)
     return cleaned
 
 
@@ -1818,11 +1831,20 @@ class ChatRunManager:
                     sid, title = session["id"], session["title"]
                 else:
                     user_message_id = str(uuid.uuid4())
+                    initial_history = []
+                    if new_session_id and history:
+                        copied_ids = {}
+                        for entry in _sanitize_history(history, include_ids=True):
+                            mid = str(uuid.uuid4())
+                            initial_history.append((mid, entry["role"], entry["content"]))
+                            if "id" in entry:
+                                copied_ids[entry["id"]] = mid
                     session = store.create_session(
                         title=_auto_title(message, normalized_attachments),
                         session_id=new_session_id,
                         first_message=(user_message_id, message),
                         first_details=user_details,
+                        initial_history=initial_history,
                     )
                     sid, title = session["id"], session["title"]
             if setup_error is None and retry_message_id is None:

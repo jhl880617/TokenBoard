@@ -68,9 +68,6 @@ struct ClaudeChatView: View {
     private static let attachmentLimit = 8 * 1024 * 1024
     private static let attachmentCountLimit = 5
     private static let inlineTextLimit = 64 * 1024
-    private let toolbarHeight: CGFloat = 48
-    private let toolbarTopPadding: CGFloat = -2
-    private let toolbarBottomPadding: CGFloat = 8
 
     private static func nextGreeting(excluding previous: String? = nil) -> String {
         let hour = Calendar.current.component(.hour, from: Date())
@@ -279,6 +276,14 @@ struct ClaudeChatView: View {
                                 primaryAction: { store.retryLoadingConversation() }
                             )
                             .padding(.horizontal, 20)
+                        } else if store.isChannelContinuation {
+                            ClaudeEmptyStateView(
+                                icon: .chat,
+                                title: "手机上还没有这条对话的记录",
+                                message: "请先切回原通道载入对话，再跨通道续聊。",
+                                style: .plain
+                            )
+                            .padding(.horizontal, 20)
                         } else if store.activeSessionId != nil {
                             ClaudeEmptyStateView(
                                 icon: .chat,
@@ -317,6 +322,20 @@ struct ClaudeChatView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if store.isChannelContinuation && !store.messages.isEmpty {
+                Label {
+                    Text(store.channelContinuationNotice)
+                } icon: {
+                    Image(systemName: "arrow.triangle.branch")
+                }
+                .font(BoardFont.sans(13))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 22)
+                .padding(.bottom, 8)
             }
 
             if hasChatAttachments {
@@ -857,7 +876,6 @@ struct ClaudeChatView: View {
                         }
                     }
                 }
-                .padding(.top, 10)
                 if editingMessage != nil {
                     Text("编辑此消息将从此处重新开始对话。")
                         .font(BoardFont.sans(12))
@@ -901,10 +919,7 @@ struct ClaudeChatView: View {
             }
             chatLanded = true
         }
-        .contentMargins(
-            .top, topInset + toolbarHeight + toolbarTopPadding + toolbarBottomPadding,
-            for: .scrollContent
-        )
+        .contentMargins(.top, ClaudeTranscriptLayout.contentTop(topInset: topInset), for: .scrollContent)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             let bottom = geometry.contentSize.height + geometry.contentInsets.bottom
             return bottom - geometry.visibleRect.maxY > 40

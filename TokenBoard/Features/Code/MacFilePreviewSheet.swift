@@ -113,6 +113,7 @@ struct MacFilePreviewSheet: View {
                 },
                 leadingLabel: history.isEmpty ? "关闭" : "返回",
                 leadingGlyph: history.isEmpty ? .close : .back,
+                showsTrailing: hasHeaderTrailingControls,
                 trailing: {
                     headerTrailingControls
                 }
@@ -128,6 +129,10 @@ struct MacFilePreviewSheet: View {
         } message: {
             Text("请确认仍在原会话，或移除一些已有引用后再试。")
         }
+    }
+
+    private var hasHeaderTrailingControls: Bool {
+        isShowingFindableText || canToggleSource || canQuickLook || canSaveToPhotos
     }
 
     @ViewBuilder
@@ -506,7 +511,7 @@ struct MacFilePreviewSheet: View {
     }
 
     /// 优先直接解码；若为超大尺寸 PNG（例如 300 DPI 印刷大图）导致整图解码失败，自动按 4096px 上限生成高清缩略图。
-    private static func decodeImage(from data: Data) -> UIImage? {
+    private nonisolated static func decodeImage(from data: Data) -> UIImage? {
         if let direct = UIImage(data: data) {
             return direct
         }

@@ -91,6 +91,7 @@ enum ClaudeChatClient {
     struct HistoryEntry: Encodable, Sendable {
         let role: String
         let content: String
+        var id: String? = nil
     }
 
     struct AttachmentPayload: Encodable, Sendable {
@@ -381,10 +382,12 @@ enum ClaudeChatClient {
         toolAccessMode: String? = nil,
         projectInstructions: String? = nil
     ) async throws -> ClaudeChatCompletionStart {
+        // 旧网关会忽略普通会话中的 history，使用独立路径避免在缺少上下文时生成回复。
+        let continuing = !incognito && newSessionId != nil && history?.isEmpty == false
         let basePath = switch (editingMessageId, retryMessageId) {
         case (.some, _): "api/v1/chat/completions/edit"
         case (_, .some): "api/v1/chat/completions/retry"
-        default: "api/v1/chat/completions"
+        default: continuing ? "api/v1/chat/completions/continue" : "api/v1/chat/completions"
         }
         let body = CompletionRequestBody(
             sessionId: sessionId,
@@ -435,6 +438,9 @@ enum ClaudeChatClient {
             throw ClaudeChatServiceError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
+            if continuing, http.statusCode == 404 {
+                throw ClaudeChatServiceError.serverError("当前网关不支持续聊，请更新 Mac 上的 tbcode 后重试。")
+            }
             if editingMessageId != nil, http.statusCode == 404 {
                 throw ClaudeChatServiceError.serverError("当前后端版本还不支持编辑消息。")
             }
@@ -792,54 +798,5 @@ enum ClaudeChatClient {
         }
         return String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-}
-
-/// 本地 JSON 缓存（Application Support/claude_chat_cache.json），保证冷启动秒开最近会话。
-enum ClaudeChatLocalCache {
-    private static let ioQueue = DispatchQueue(label: "com.tokenboard.chat.cache-io", qos: .utility)
-
-    private static var cacheURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("claude_chat_cache.json")
-    }
-
-    static func load() -> ClaudeChatCachePayload {
-        ioQueue.sync {
-            guard let data = try? Data(contentsOf: cacheURL) else {
-                return ClaudeChatCachePayload()
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return (try? decoder.decode(ClaudeChatCachePayload.self, from: data)) ?? ClaudeChatCachePayload()
-        }
-    }
-
-    private nonisolated(unsafe) static var pendingSaveWork: DispatchWorkItem?
-
-    static func save(_ payload: ClaudeChatCachePayload) {
-        let url = cacheURL
-        ioQueue.async {
-            pendingSaveWork?.cancel()
-            let work = DispatchWorkItem {
-                let folder = url.deletingLastPathComponent()
-                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                guard let data = try? encoder.encode(payload) else { return }
-                try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            }
-            pendingSaveWork = work
-            ioQueue.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
-        }
-    }
-
-    static func clear() {
-        let url = cacheURL
-        ioQueue.async {
-            pendingSaveWork?.cancel()
-            pendingSaveWork = nil
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 }

@@ -1,4 +1,5 @@
 import QuickLook
+import Observation
 import SwiftUI
 import UIKit
 
@@ -41,7 +42,7 @@ struct CodeSessionView: View {
     @State private var awayFromBottom = false
     @State private var transcriptLanded = false
     @State private var visibleGroupLimit: Int
-    @State private var hasUserExpandedHistory = false
+    @State private var historyWindow: CodeTranscriptWindow?
     @State private var scrollRuntime = ScrollRuntimeState()
     @State private var copiedItemID: String?
     @State private var selectingText: IdentifiableCodeText?
@@ -52,6 +53,8 @@ struct CodeSessionView: View {
     @State private var previewPath: IdentifiableMacFilePath?
     @State private var showsSearchBar = false
     @State private var searchQuery = ""
+    @State private var searchResults = CodeTranscriptSearch()
+    @State private var isSearching = false
     @State private var searchMatchIndex = 0
     @FocusState private var isSearchFocused: Bool
 
@@ -59,6 +62,7 @@ struct CodeSessionView: View {
         var hasMeasuredGeometry = false
         var needsBottomPin = false
         var lastStreamScrollAt: Date = .distantPast
+        var navigationRevision = 0
     }
 
     private struct TranscriptScrollMetrics: Equatable {
@@ -103,35 +107,37 @@ struct CodeSessionView: View {
     }
 
     private var pinsBottomOnSizeChanges: Bool {
-        !debugScrollToTop && followsLatest && !isReadingWithGesture && !store.isLoadingOlderHistory
+        (autoScrollEnabled || !transcriptLanded) && !debugScrollToTop && followsLatest
+            && historyWindow == nil && !isReadingWithGesture && !store.isLoadingOlderHistory
+    }
+
+    private var visibleGroupRange: Range<Int> {
+        let groups = store.timelineGroups
+        return historyWindow?.range(in: groups) ?? (max(0, groups.count - visibleGroupLimit)..<groups.count)
+    }
+
+    private var hasHiddenNewer: Bool {
+        historyWindow != nil && visibleGroupRange.upperBound < store.timelineGroups.count
+    }
+
+    /// 停止跟随后固定当前第一组，避免新消息挤走读到一半的内容。
+    private func holdVisibleHistory() {
+        guard historyWindow == nil else { return }
+        historyWindow = CodeTranscriptWindow(in: store.timelineGroups, startingAt: visibleGroupRange.lowerBound, fillPage: false)
+    }
+
+    private func resumeLatestWindow() {
+        guard historyWindow != nil else { return }
+        visibleGroupLimit = max(visibleGroupLimit, visibleGroupRange.count)
+        historyWindow = nil
     }
 
     private var trimmedSearchQuery: String {
-        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var matchedSearchGroupIDs: [String] {
-        guard showsSearchBar, !trimmedSearchQuery.isEmpty else { return [] }
-        let needle = trimmedSearchQuery
-        return store.timelineGroups.compactMap { group in
-            let hit = group.items.contains { item in
-                if item.text.localizedCaseInsensitiveContains(needle) { return true }
-                if let tool = item.toolCall {
-                    if tool.name.localizedCaseInsensitiveContains(needle) { return true }
-                    if tool.summary.localizedCaseInsensitiveContains(needle) { return true }
-                    if tool.output.localizedCaseInsensitiveContains(needle) { return true }
-                }
-                return false
-            }
-            return hit ? group.id : nil
-        }
+        showsSearchBar ? searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     private var activeSearchGroupID: String? {
-        let matches = matchedSearchGroupIDs
-        guard !matches.isEmpty else { return nil }
-        let clamped = min(max(0, searchMatchIndex), matches.count - 1)
-        return matches[clamped]
+        searchResults.hits.indices.contains(searchMatchIndex) ? searchResults.hits[searchMatchIndex].id : nil
     }
 
     @ViewBuilder
@@ -152,9 +158,9 @@ struct CodeSessionView: View {
                 selectingText: $selectingText,
                 sharingText: $sharingText,
                 showsScheduledTasks: $showsScheduledTasks,
-                visibleGroupLimit: visibleGroupLimit,
+                visibleGroupRange: visibleGroupRange,
                 activeSearchGroupID: activeSearchGroupID,
-                matchedSearchGroupIDs: Set(matchedSearchGroupIDs),
+                matchedSearchGroupIDs: searchResults.ids,
                 onOpenThread: { targetId in
                     isComposerFocused = false
                     if let onOpenSession {
@@ -163,32 +169,10 @@ struct CodeSessionView: View {
                         Task { await store.openSession(targetId) }
                     }
                 },
-                onLoadOlderHistory: { anchorGroupID, hasHiddenLocalGroups in
-                    hasUserExpandedHistory = true
-                    isReadingWithGesture = false
-                    followsLatest = false
-                    if hasHiddenLocalGroups {
-                        visibleGroupLimit += 8
-                        if let anchorGroupID {
-                            Task {
-                                await Task.yield()
-                                proxy.scrollTo(anchorGroupID, anchor: .top)
-                            }
-                        }
-                    } else {
-                        visibleGroupLimit += 12
-                        Task {
-                            await store.loadOlderHistory()
-                            if let anchorGroupID, !Task.isCancelled {
-                                await Task.yield()
-                                proxy.scrollTo(anchorGroupID, anchor: .top)
-                            }
-                        }
-                    }
-                }
+                onLoadOlderHistory: { pageHistory(older: true, proxy: proxy) },
+                onLoadNewerHistory: { pageHistory(older: false, proxy: proxy) }
             )
             .padding(.horizontal, 18)
-            .padding(.top, 8)
             // 落地前先不画有内容的时间线：否则长对话含表格排版时会先看到半空再被拉到底。
             .opacity(transcriptLanded || store.timelineGroups.isEmpty ? 1 : 0)
         }
@@ -199,13 +183,16 @@ struct CodeSessionView: View {
         .defaultScrollAnchor(pinsBottomOnSizeChanges ? .bottom : nil, for: .sizeChanges)
         .defaultScrollAnchor(.top, for: .alignment)
         .onAppear {
-            followsLatest = !debugScrollToTop
+            followsLatest = !debugScrollToTop && historyWindow == nil
             isReadingWithGesture = false
-            if store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty && !hasUserExpandedHistory {
+            if store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty && historyWindow == nil {
                 visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             }
         }
-        .contentMargins(.top, topInset + 48 + (showsSearchBar ? 54 : 0), for: .scrollContent)
+        .contentMargins(
+            .top, ClaudeTranscriptLayout.contentTop(topInset: topInset, showsSearchBar: showsSearchBar),
+            for: .scrollContent
+        )
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(
             TapGesture().onEnded {
@@ -227,7 +214,7 @@ struct CodeSessionView: View {
                 awayFromBottom = newValue.awayFromBottom
             }
             if isReadingWithGesture {
-                let nextFollows = !newValue.awayFromBottom
+                let nextFollows = !newValue.awayFromBottom && !hasHiddenNewer
                 if followsLatest != nextFollows { followsLatest = nextFollows }
             } else if oldValue.contentBottomBucket != newValue.contentBottomBucket,
                       newValue.needsBottomPin,
@@ -238,23 +225,41 @@ struct CodeSessionView: View {
         .onScrollPhaseChange { _, phase in
             switch phase {
             case .interacting, .decelerating:
+                if !isReadingWithGesture {
+                    scrollRuntime.navigationRevision &+= 1
+                    holdVisibleHistory()
+                }
                 isReadingWithGesture = true
                 followsLatest = false
             case .idle:
-                if isReadingWithGesture { followsLatest = !awayFromBottom }
+                if isReadingWithGesture {
+                    followsLatest = !awayFromBottom && !hasHiddenNewer
+                    if followsLatest && autoScrollEnabled { resumeLatestWindow() }
+                }
                 isReadingWithGesture = false
             default: break
             }
         }
+        .onChange(of: autoScrollEnabled) { _, enabled in
+            if !enabled {
+                transcriptPosition = ScrollPosition()
+                holdVisibleHistory()
+            } else if !awayFromBottom && !hasHiddenNewer && !isReadingWithGesture {
+                followsLatest = true
+                resumeLatestWindow()
+            }
+        }
         .onChange(of: isComposerFocused) { _, focused in
             // 键盘弹出时视口变矮，不补一次贴底就会停在半空（甚至整页空）。
-            guard focused, !debugScrollToTop else { return }
-            followsLatest = true
-            Task { await pinToBottom(proxy) }
+            guard focused, autoScrollEnabled, pinsBottomOnSizeChanges else { return }
+            Task {
+                guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
+                await pinToBottom(proxy)
+            }
         }
         .onChange(of: store.timelineGroups.isEmpty) { wasEmpty, isEmpty in
             if wasEmpty && !isEmpty {
-                if !hasUserExpandedHistory {
+                if historyWindow == nil {
                     visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
                 }
                 if !debugScrollToTop && followsLatest && !isReadingWithGesture {
@@ -270,14 +275,17 @@ struct CodeSessionView: View {
         .onChange(of: store.timelineGroups.first?.id) { oldID, newID in
             // 顶部补拉历史或缓存升级为完整时间线时，若用户仍在底部，立即无动画锁底，避免视口被顶飞到最旧消息。
             guard oldID != nil, newID != nil, oldID != newID else { return }
-            guard followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
+            if historyWindow != nil {
+                historyWindow = CodeTranscriptWindow(in: store.timelineGroups, startingAt: visibleGroupRange.lowerBound, fillPage: false)
+            }
+            guard pinsBottomOnSizeChanges else { return }
             if scrollRuntime.needsBottomPin {
                 scrollToBottomImmediately(proxy)
             }
         }
         .onChange(of: store.timelineGroups.last?.id) { oldID, newID in
             guard newID != nil, oldID != newID else { return }
-            guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
+            guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
             if transcriptLanded && oldID != nil && session?.running == true {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
@@ -287,14 +295,14 @@ struct CodeSessionView: View {
             }
         }
         .onChange(of: store.streamScrollTick) { _, _ in
-            guard autoScrollEnabled, followsLatest, !isReadingWithGesture, !debugScrollToTop, !store.isLoadingOlderHistory else { return }
+            guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
             let now = Date()
             guard now.timeIntervalSince(scrollRuntime.lastStreamScrollAt) >= 0.09 else { return }
             scrollRuntime.lastStreamScrollAt = now
             scrollToBottomImmediately(proxy)
         }
         .onChange(of: sessionID) { _, _ in
-            hasUserExpandedHistory = false
+            historyWindow = nil
             visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             transcriptPosition = ScrollPosition()
             scrollRuntime.hasMeasuredGeometry = false
@@ -308,15 +316,8 @@ struct CodeSessionView: View {
             searchMatchIndex = 0
             isSearchFocused = false
         }
-        .onChange(of: searchQuery) { _, _ in
-            let matches = matchedSearchGroupIDs
-            guard !matches.isEmpty else {
-                searchMatchIndex = 0
-                return
-            }
-            // 默认命中最新一条匹配项，方便从当前位置往上追溯。
-            searchMatchIndex = matches.count - 1
-            jumpToSearchMatch(at: searchMatchIndex, matches: matches, proxy: proxy)
+        .task(id: [sessionID, trimmedSearchQuery]) {
+            await observeSearch(needle: trimmedSearchQuery, proxy: proxy)
         }
         .padding(.top, -topInset)
         // 顺序很重要：先上移，再挂遮罩和背景，这样遮罩铺满对话区且无硬切边，顶部栏保持清晰可返回。
@@ -335,7 +336,7 @@ struct CodeSessionView: View {
         .overlay(alignment: .top) {
             if showsSearchBar {
                 transcriptSearchBar(proxy: proxy)
-                    .padding(.top, topInset + 54)
+                    .padding(.top, ClaudeTranscriptLayout.toolbarHeight)
                     .padding(.horizontal, 16)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -363,6 +364,8 @@ struct CodeSessionView: View {
                     showsModelPicker = true
                 },
                 onSubmitted: {
+                    guard autoScrollEnabled else { return }
+                    if historyWindow != nil { showLatest(proxy, animated: false) }
                     isReadingWithGesture = false
                     followsLatest = true
                 }
@@ -376,18 +379,19 @@ struct CodeSessionView: View {
         .task(id: sessionID) {
             // 1.2s 还没落地就直接显示，不能因为一次异常永久白屏。
             try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
             revealTranscriptImmediately()
         }
         .coordinateSpace(name: "claude-chat")
         .overlay {
-            if awayFromBottom && footerTop > 31 {
+            if (awayFromBottom || hasHiddenNewer) && footerTop > 31 {
                 GeometryReader { geometry in
                     jumpToLatestButton(proxy).position(x: geometry.size.width / 2, y: footerTop - 31)
                 }
             }
         }
         .task(id: sessionID) {
-            hasUserExpandedHistory = false
+            historyWindow = nil
             let hasCache = store.prepareSessionCache(sessionID)
             let targetLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             if visibleGroupLimit != targetLimit {
@@ -398,16 +402,18 @@ struct CodeSessionView: View {
             isReadingWithGesture = false
             if hasCache && !debugScrollToTop {
                 await settleToBottom(proxy)
+                guard !Task.isCancelled else { return }
                 revealTranscriptImmediately()
             }
             await store.openSession(sessionID)
-            if !hasUserExpandedHistory {
+            guard !Task.isCancelled else { return }
+            if historyWindow == nil {
                 let updatedLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
                 if visibleGroupLimit != updatedLimit {
                     visibleGroupLimit = updatedLimit
                 }
             }
-            if !debugScrollToTop && followsLatest && !isReadingWithGesture {
+            if pinsBottomOnSizeChanges {
                 if !transcriptLanded || awayFromBottom {
                     await settleToBottom(proxy)
                 } else if scrollRuntime.needsBottomPin {
@@ -440,13 +446,14 @@ struct CodeSessionView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
-            if transcriptPosition.edge != .bottom {
+            if autoScrollEnabled && transcriptPosition.edge != .bottom {
                 transcriptPosition.scrollTo(edge: .bottom)
             }
         }
     }
 
     private func revealTranscriptImmediately() {
+        if !autoScrollEnabled { holdVisibleHistory() }
         guard !transcriptLanded else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -457,7 +464,8 @@ struct CodeSessionView: View {
 
     @ViewBuilder
     private func transcriptSearchBar(proxy: ScrollViewProxy) -> some View {
-        let matches = matchedSearchGroupIDs
+        let buttonSize = ClaudeTranscriptLayout.searchButtonSize
+        let matches = searchResults.hits
         let hasMatches = !matches.isEmpty
         let displayIndex = hasMatches ? (min(max(0, searchMatchIndex), matches.count - 1) + 1) : 0
 
@@ -469,10 +477,11 @@ struct CodeSessionView: View {
                 .frame(width: 15, height: 15)
                 .foregroundStyle(ClaudePalette.secondaryInk)
 
-            TextField("查找会话内容…", text: $searchQuery)
+            TextField("查找已加载的内容…", text: $searchQuery)
                 .font(BoardFont.sans(14))
                 .foregroundStyle(ClaudePalette.ink)
                 .focused($isSearchFocused)
+                .onAppear { isSearchFocused = true }
                 .submitLabel(.search)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -483,14 +492,16 @@ struct CodeSessionView: View {
                     jumpToSearchMatch(at: next, matches: matches, proxy: proxy)
                 }
 
-            if !trimmedSearchQuery.isEmpty {
+            if isSearching {
+                ProgressView().controlSize(.mini)
+            } else if !trimmedSearchQuery.isEmpty {
                 Text("\(displayIndex)/\(matches.count)")
                     .font(BoardFont.mono(11.5))
                     .foregroundStyle(hasMatches ? ClaudePalette.secondaryInk : ClaudePalette.tertiaryInk)
                     .monospacedDigit()
             }
 
-            HStack(spacing: 2) {
+            HStack(spacing: 0) {
                 Button {
                     guard hasMatches else { return }
                     ClaudeHaptics.impact()
@@ -500,7 +511,7 @@ struct CodeSessionView: View {
                 } label: {
                     ClaudeGlyph.up.sized(13)
                         .foregroundStyle(hasMatches ? ClaudePalette.ink : ClaudePalette.tertiaryInk)
-                        .frame(width: 28, height: 28)
+                        .frame(width: buttonSize, height: buttonSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -516,7 +527,7 @@ struct CodeSessionView: View {
                 } label: {
                     ClaudeGlyph.down.sized(13)
                         .foregroundStyle(hasMatches ? ClaudePalette.ink : ClaudePalette.tertiaryInk)
-                        .frame(width: 28, height: 28)
+                        .frame(width: buttonSize, height: buttonSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -539,15 +550,13 @@ struct CodeSessionView: View {
                     .scaledToFit()
                     .frame(width: 14, height: 14)
                     .foregroundStyle(ClaudePalette.secondaryInk)
-                    .frame(width: 28, height: 28)
+                    .frame(width: buttonSize, height: buttonSize)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭查找")
         }
         .padding(.leading, 12)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay {
             Capsule()
@@ -556,23 +565,80 @@ struct CodeSessionView: View {
         .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
     }
 
-    private func jumpToSearchMatch(at index: Int, matches: [String], proxy: ScrollViewProxy) {
+    private func observeSearch(needle: String, proxy: ScrollViewProxy) async {
+        searchResults = CodeTranscriptSearch()
+        searchMatchIndex = 0
+        isSearching = !needle.isEmpty
+        guard !needle.isEmpty else { return }
+        // 串行合并连续的流式变更，避免每个增量都取消还没完成的首次检索。
+        let changes = Observations { [store] in store.timelineGroups.count }
+        let navigation = scrollRuntime.navigationRevision
+        var previous = CodeTranscriptSearch()
+        do {
+            for await _ in changes {
+                try await Task.sleep(for: .milliseconds(140))
+                guard store.activeSession?.id == sessionID else { continue }
+                let revision = store.searchHistoryRevision
+                let result = try await previous.updated(for: needle, groups: store.timelineGroups, historyRevision: revision)
+                guard !Task.isCancelled, trimmedSearchQuery == needle, store.activeSession?.id == sessionID else { return }
+                guard revision == store.searchHistoryRevision else { continue }
+                previous = result
+                let first = isSearching
+                isSearching = false
+                guard result.hits != searchResults.hits else { continue }
+                let selectedID = activeSearchGroupID
+                searchResults = result
+                searchMatchIndex = result.hits.firstIndex { $0.id == selectedID } ?? max(0, result.hits.count - 1)
+                if first && !isReadingWithGesture && navigation == scrollRuntime.navigationRevision {
+                    jumpToSearchMatch(at: searchMatchIndex, matches: result.hits, proxy: proxy)
+                }
+            }
+        } catch { /* 关闭查找、切换会话或输入新关键词时取消旧检索。 */ }
+    }
+
+    private func jumpToSearchMatch(at index: Int, matches: [CodeTranscriptSearch.Hit], proxy: ScrollViewProxy) {
         guard matches.indices.contains(index) else { return }
-        let targetID = matches[index]
+        let target = matches[index]
+        let groups = store.timelineGroups
+        let hint = target.offset
+        let offset = groups.indices.contains(hint) && groups[hint].id == target.id
+            ? hint : groups.firstIndex { $0.id == target.id }
+        guard let offset else { return }
+        scrollRuntime.navigationRevision &+= 1
+        let navigation = scrollRuntime.navigationRevision
+        transcriptPosition = ScrollPosition()
         followsLatest = false
         isReadingWithGesture = false
-        if let groupIdx = store.timelineGroups.firstIndex(where: { $0.id == targetID }) {
-            let requiredLimit = store.timelineGroups.count - groupIdx
-            if requiredLimit > visibleGroupLimit {
-                hasUserExpandedHistory = true
-                visibleGroupLimit = requiredLimit
-            }
-        }
+        historyWindow = CodeTranscriptWindow(in: groups, startingAt: offset - CodeTranscriptWindow.step)
         Task {
             await Task.yield()
+            guard store.activeSession?.id == sessionID, scrollRuntime.navigationRevision == navigation,
+                  activeSearchGroupID == target.id, showsSearchBar else { return }
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                proxy.scrollTo(targetID, anchor: .center)
+                proxy.scrollTo(target.id, anchor: .center)
             }
+        }
+    }
+
+    private func pageHistory(older: Bool, proxy: ScrollViewProxy) {
+        let range = visibleGroupRange
+        let anchor = older ? range.first : range.last
+        guard let anchor else { return }
+        let anchorID = store.timelineGroups[anchor].id
+        scrollRuntime.navigationRevision &+= 1
+        let navigation = scrollRuntime.navigationRevision
+        transcriptPosition = ScrollPosition()
+        followsLatest = false
+        isReadingWithGesture = false
+        Task {
+            if older && range.lowerBound == 0 { await store.loadOlderHistory() }
+            guard !Task.isCancelled, store.activeSession?.id == sessionID, scrollRuntime.navigationRevision == navigation,
+                  !isReadingWithGesture, let offset = store.timelineGroups.firstIndex(where: { $0.id == anchorID }) else { return }
+            let first = offset - CodeTranscriptWindow.step + (older ? 0 : 1)
+            historyWindow = CodeTranscriptWindow(in: store.timelineGroups, startingAt: first)
+            await Task.yield()
+            guard scrollRuntime.navigationRevision == navigation, store.activeSession?.id == sessionID else { return }
+            proxy.scrollTo(anchorID, anchor: older ? .top : .bottom)
         }
     }
 
@@ -709,17 +775,23 @@ struct CodeSessionView: View {
             CodeModelSelectionSheet(
                 store: store,
                 modelID: session?.model,
-                thinking: optionalThinkingLevel,
+                thinking: rawThinkingLevel,
+                modelOptions: session?.modelOptions ?? [:],
                 requiresImages: modelPickerRequiresImages,
                 projectID: session?.projectId,
                 engine: session?.engine,
                 runtimeMode: session?.runtimeMode,
                 availableRuntimeModes: session?.readOnly == true ? [] : store.availableRuntimeModes,
+                interactionMode: session?.interactionMode,
+                availableInteractionModes: session?.readOnly == true ? [] : store.availableInteractionModes,
                 onSelectRuntimeMode: { mode in
                     Task { await store.updateRuntimeMode(mode) }
+                },
+                onSelectInteractionMode: { mode in
+                    Task { await store.updateInteractionMode(mode) }
                 }
-            ) { modelID, level in
-                updateSessionConfig(model: modelID, thinking: level ?? "")
+            ) { modelID, level, options in
+                updateSessionConfig(model: modelID, thinking: level ?? "", modelOptions: options)
             }
         }
         .sheet(isPresented: $showsCustomSnooze) {
@@ -995,6 +1067,16 @@ struct CodeSessionView: View {
 
     @ViewBuilder
     private var sessionMenu: some View {
+        Button {
+            ClaudeHaptics.impact()
+            isComposerFocused = false
+            showsSearchBar = true
+            isSearchFocused = true
+        } label: {
+            Label("在会话中查找", image: "ClaudeIconSearch")
+        }
+        .disabled(store.timelineGroups.isEmpty)
+
         // MARK: T3 稍后处理 & 搞定
         if session?.readOnly != true {
             Section {
@@ -1174,28 +1256,40 @@ struct CodeSessionView: View {
         store.model(session?.model, engine: session?.engine)
     }
 
-    private var optionalThinkingLevel: CodeThinkingLevel? {
-        .optionalFromServer(session?.thinkingLevel ?? currentModel?.defaultThinking)
+    private var rawThinkingLevel: String? {
+        session?.thinkingLevel ?? currentModel?.defaultThinking
     }
 
     private var composerThinkingLabel: String {
-        if let model = currentModel {
-            let supported = CodeThinkingLevel.supportedCases(for: model)
-            guard !supported.isEmpty else { return optionalThinkingLevel?.title ?? "" }
-            if let level = optionalThinkingLevel, supported.contains(level) {
-                return level.title
+        let base: String = {
+            if let model = currentModel {
+                if let label = model.reasoningDisplayLabel(for: rawThinkingLevel) {
+                    return label
+                }
+                return model.reasoningChoices.isEmpty ? "" : "默认"
             }
-            return "默认"
+            if let raw = rawThinkingLevel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return CodeThinkingDisplay.label(id: raw)
+            }
+            return ""
+        }()
+        if session?.interactionMode == "plan" {
+            return base.isEmpty ? "Plan" : "\(base) · Plan"
         }
-        return optionalThinkingLevel?.title ?? ""
+        return base
     }
 
-    private func updateSessionConfig(model: String? = nil, thinking: String? = nil, title: String? = nil) {
+    private func updateSessionConfig(
+        model: String? = nil,
+        thinking: String? = nil,
+        modelOptions: [String: CodeJSONValue]? = nil,
+        title: String? = nil
+    ) {
         guard !isUpdatingConfig, store.activeSession?.id == sessionID else { return }
         isUpdatingConfig = true
         Task {
             defer { isUpdatingConfig = false }
-            await store.updateConfig(model: model, thinkingLevel: thinking, title: title)
+            await store.updateConfig(model: model, thinkingLevel: thinking, modelOptions: modelOptions, title: title)
         }
     }
 
@@ -1218,12 +1312,27 @@ struct CodeSessionView: View {
             && store.activeSession?.id == sessionID
     }
 
+    private func showLatest(_ proxy: ScrollViewProxy, animated: Bool) {
+        scrollRuntime.navigationRevision &+= 1
+        let changedWindow = historyWindow != nil
+        if changedWindow {
+            historyWindow = nil
+            visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
+        }
+        isReadingWithGesture = false
+        followsLatest = true
+        Task {
+            if changedWindow { await Task.yield() }
+            guard store.activeSession?.id == sessionID, followsLatest, !isReadingWithGesture else { return }
+            await pinToBottom(proxy, animated: animated && !changedWindow)
+            if !autoScrollEnabled && store.activeSession?.id == sessionID { holdVisibleHistory() }
+        }
+    }
+
     private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
         ClaudeCircleIconButton(accessibilityLabel: "回到底部", size: 38, hitSize: 48) {
             ClaudeHaptics.impact()
-            isReadingWithGesture = false
-            followsLatest = true
-            Task { await pinToBottom(proxy, animated: true) }
+            showLatest(proxy, animated: true)
         } label: {
             ClaudeGlyph.down.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
         }

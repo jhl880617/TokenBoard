@@ -178,9 +178,120 @@ struct T3ModelPreferencesChecks {
 
         shellCacheFixture(config)
         try checkHTMLRenderMapping()
+        try checkDynamicOptionDescriptorsAndProjectOverrides()
         try checkFullT3AlignmentMapping()
         print("配置重连、删除实例、能力引用、双实例、零值、空额度、未知审批、任务定义、子代理与限额自动继续检查通过")
         print("模型隐藏、旧会话、实例隔离、排序、项目默认值、引擎可用性、自定义、收藏与配置更新检查通过")
+    }
+
+    static func checkDynamicOptionDescriptorsAndProjectOverrides() throws {
+        func decode(_ raw: String) throws -> CodeJSONValue {
+            try JSONDecoder().decode(CodeJSONValue.self, from: Data(raw.utf8))
+        }
+        let codexConfig = try decode(#"""
+        {
+          "settings": {
+            "defaultRuntimeMode": "approval-required",
+            "defaultModelSelection": {
+              "instanceId": "codex",
+              "model": "gpt-5.3-codex-alias",
+              "options": [
+                {"id": "reasoningEffort", "value": "ultra"},
+                {"id": "serviceTier", "value": "ultrafast"}
+              ]
+            },
+            "projectSettingsOverrides": {
+              "proj-fast": {
+                "defaultRuntimeMode": "full-access"
+              }
+            }
+          },
+          "providers": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "enabled": true,
+              "status": "ready",
+              "models": [
+                {
+                  "slug": "gpt-5.3-codex",
+                  "name": "GPT-5.3 Codex",
+                  "aliases": ["gpt-5.3-codex-alias"],
+                  "isDefault": true,
+                  "capabilities": {
+                    "optionDescriptors": [
+                      {
+                        "id": "reasoningEffort",
+                        "label": "Reasoning",
+                        "type": "select",
+                        "role": "reasoning",
+                        "currentValue": "ultra",
+                        "options": [
+                          {"id": "none", "label": "None"},
+                          {"id": "minimal", "label": "Minimal"},
+                          {"id": "low", "label": "Low"},
+                          {"id": "medium", "label": "Medium", "isDefault": true},
+                          {"id": "high", "label": "High"},
+                          {"id": "xhigh", "label": "Extra High"},
+                          {"id": "max", "label": "Max"},
+                          {"id": "ultra", "label": "Ultra"},
+                          {"id": "persistent", "label": "Persistent"}
+                        ]
+                      },
+                      {
+                        "id": "serviceTier",
+                        "label": "Service Tier",
+                        "type": "select",
+                        "currentValue": "default",
+                        "options": [
+                          {"id": "default", "label": "Standard", "isDefault": true},
+                          {"id": "fast", "label": "Fast"},
+                          {"id": "ultrafast", "label": "Ultrafast"}
+                        ]
+                      },
+                      {
+                        "id": "cyberAccessProgram",
+                        "label": "Cyber Access",
+                        "type": "select",
+                        "options": [
+                          {"id": "standard", "label": "Standard"},
+                          {"id": "daybreakBlue", "label": "Daybreak Blue"}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#)
+        let catalog = T3Mapping.modelCatalog(config: codexConfig)
+        guard let model = catalog.visible("codex").first else {
+            fatalError("Expected codex model in catalog")
+        }
+        // 9 档 Codex 思考强度完整保留，不合并 minimal/low 或 xhigh/max，不丢失 ultra/persistent
+        precondition(model.reasoningChoices.map(\.id) == ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+        precondition(model.defaultThinking == "ultra")
+        precondition(model.reasoningDisplayLabel(for: "ultra") == "Ultra")
+        precondition(model.reasoningDisplayLabel(for: "persistent") == "Persistent")
+        precondition(model.reasoningDisplayLabel(for: "minimal") == "极低")
+        precondition(model.reasoningDisplayLabel(for: "low") == "低")
+        precondition(model.reasoningDisplayLabel(for: "xhigh") == "超高")
+        precondition(model.reasoningDisplayLabel(for: "max") == "最大")
+        precondition(model.extraOptionDescriptors.map(\.id) == ["serviceTier", "cyberAccessProgram"])
+        // aliases 匹配与项目级 defaultRuntimeMode
+        precondition(model.matchesModelID("gpt-5.3-codex-alias"))
+        precondition(model.matchesModelID("codex/gpt-5.3-codex-alias"))
+        let defaultSelection = catalog.selection(for: nil)
+        precondition(defaultSelection?.t3String("model") == "gpt-5.3-codex-alias")
+        precondition(T3Mapping.thinkingLevel(selection: defaultSelection, reasoningOptionId: "reasoningEffort") == "ultra")
+        let extraOpts = T3Mapping.modelOptions(selection: defaultSelection, reasoningOptionId: "reasoningEffort")
+        precondition(extraOpts?["serviceTier"]?.stringValue == "ultrafast")
+        precondition(extraOpts?["reasoningEffort"] == nil)
+        precondition(catalog.runtimeMode(for: nil) == "approval-required")
+        precondition(catalog.runtimeMode(for: "proj-fast") == "full-access")
+        print("动态 optionDescriptors（Codex 9 档思考强度/ultra/persistent/serviceTier）、aliases 与项目 runtimeMode 检查通过")
     }
 
     static func checkFullT3AlignmentMapping() throws {
@@ -212,7 +323,13 @@ struct T3ModelPreferencesChecks {
         let viewedTool = try map(#"{"id":"dt-view","type":"dynamic_tool","toolName":"read_file","status":"completed","viewedImagePath":"/tmp/a.png","output":{"content":[{"type":"image","data":"AQID","mimeType":"image/png"}]}}"#)
         precondition(viewedTool.viewedImages?.first?.path == "/tmp/a.png")
         precondition(viewedTool.toolCall?.outputImages?.first?.dataBase64 == "AQID")
-        precondition(CodeTimelineItem.visibleResponseItemIDs(in: [viewedTool], isRunning: false).contains("dt-view"))
+        // 工具图片仅在活动详情展开，翻页后仍需保留原路径和输出，主对话不重复挂载图片。
+        let imageGroups = CodeTimelineGroup.build(from: [viewedTool])
+        precondition(imageGroups.count == 1 && imageGroups[0].isResponse)
+        precondition(!imageGroups[0].visibleCompletedIDs.contains(viewedTool.id))
+        precondition(!CodeTimelineItem.visibleResponseItemIDs(in: [viewedTool], isRunning: true).contains(viewedTool.id))
+        precondition(imageGroups[0].items.first?.viewedImages?.first?.path == "/tmp/a.png")
+        precondition(imageGroups[0].tools.first?.outputImages?.first?.dataBase64 == "AQID")
 
         // P0-5: 省略标记保留（含 reasoning textOmitted、file_change diffOmitted、dynamic_tool outputOmitted）
         let omittedReason = try map(#"{"id":"r-omit","type":"reasoning","status":"completed","text":"","textOmitted":true}"#)

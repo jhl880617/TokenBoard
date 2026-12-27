@@ -131,7 +131,7 @@ class RefreshChecks(unittest.TestCase):
         other = Mock(return_value={"id": "b", "remainingAmount": 1})
         store = server.SnapshotSource(None, config_dir=self.source.config_dir)
         with patch.object(store.source_store, "fetchers", return_value={"a": fetch, "b": other}) as jobs:
-            first = store.read()
+            first = store.read_balances_only()
             self.assertEqual(first["matchKeys"], [good["matchKey"]])
             self.assertNotIn("matchKey", first["balances"][0])
             second = store.read(force=True)
@@ -144,7 +144,7 @@ class RefreshChecks(unittest.TestCase):
             self.assertNotIn("staleSources", final)
             jobs.return_value = {"b": other}
             store.invalidate_sources_cache()
-            cleared = store.read()
+            cleared = store.read_balances_only()
             self.assertEqual([b["id"] for b in cleared["balances"]], ["b"])
             self.assertNotIn("matchKeys", cleared)
 
@@ -220,6 +220,114 @@ class RefreshChecks(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(2)
+
+    def test_unknown_balance_does_not_take_the_first_response_before_real_zero(self):
+        missing = {"id": "missing", "remainingAmount": None, "caption": "暂时未知"}
+        zero = {"id": "fast", "remainingAmount": 0}
+        slow = {"id": "slow", "remainingAmount": 7}
+        batches = [
+            ({"balance:missing": missing}, ["balance:fast", "balance:slow"], ["balance:missing"]),
+            ({"balance:missing": missing, "balance:fast": zero}, ["balance:slow"], ["balance:missing"]),
+            ({"balance:missing": missing, "balance:fast": zero, "balance:slow": slow}, [], ["balance:missing"]),
+        ]
+        with patch.object(self.source._sources, "collect", return_value=iter(batches)):
+            first = self.source.read_partial()
+            final = self.source.read_settled()
+        self.assertEqual(first["balances"], [missing, zero])
+        self.assertEqual(first["refreshingSources"], ["balance:slow"])
+        self.assertEqual(final["balances"], [missing, zero, slow])
+        self.assertEqual(final["staleSources"], ["balance:missing"])
+
+    def test_balances_only_partial_and_widget_share_normal_and_forced_rounds(self):
+        source = server.SnapshotSource(config_dir=self.source.config_dir)
+        release = threading.Event()
+        match = {"normalizedHost": "sample", "keyHashPrefix": "demo"}
+        fast = Mock(return_value={"id": "fast", "remainingAmount": 0, "matchKey": match})
+
+        def delayed(value):
+            def fetch():
+                release.wait(2)
+                return value
+            return Mock(side_effect=fetch)
+
+        slow = delayed({"id": "slow", "remainingAmount": 7})
+        invalid = delayed({"id": "missing", "remainingAmount": None, "caption": "暂时未知"})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(source, "sample"))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def load(query, partial=None):
+            url = f"http://127.0.0.1:{httpd.server_port}/api/v1/snapshot?{query}"
+            headers = {"Authorization": "Bearer sample", "X-TokenBoard-Stale-OK": "1"}
+            if partial is not None:
+                headers["X-TokenBoard-Partial"] = partial
+            with urlopen(Request(url, headers=headers), timeout=3) as response:
+                return json.load(response)
+
+        try:
+            with patch.object(source.source_store, "fetchers", return_value={"fast": fast, "slow": slow, "missing": invalid}), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                for count, force in ((1, "0"), (2, "1")):
+                    release.clear()
+                    first = load("balances_only=1&force=" + force, "1")
+                    self.assertEqual(first["refreshingSources"], ["balance:slow", "balance:missing"])
+                    self.assertEqual(first["balances"][0], {"id": "fast", "remainingAmount": 0})
+                    self.assertEqual(first["matchKeys"], [match])
+                    self.assertEqual(first["accounts"], [])
+                    self.assertEqual(first["usage"], [])
+                    # 小组件必须等待同一轮结果，不能自行启动第二组采集。
+                    joined = threading.Event()
+                    complete = source._active.complete
+                    original = complete.result
+
+                    def join(*args, **kwargs):
+                        joined.set()
+                        return original(*args, **kwargs)
+
+                    with patch.object(complete, "result", side_effect=join):
+                        widget = pool.submit(load, "widget=1", "0")
+                        try:
+                            self.assertTrue(joined.wait(1))
+                        finally:
+                            release.set()
+                        widget_snapshot = widget.result(timeout=2)
+                    # 已超过普通读取缓存和失败退避期，晚到的补拉仍应复用原轮。
+                    with patch("native_server.time.monotonic", return_value=time.monotonic() + 10):
+                        final = load("balances_only=1", "0")
+                    self.assertNotIn("refreshingSources", final)
+                    self.assertEqual(final["balances"][1]["remainingAmount"], 7)
+                    self.assertIsNone(final["balances"][2]["remainingAmount"])
+                    self.assertEqual(final["staleSources"], ["balance:missing"])
+                    self.assertEqual(final["matchKeys"], [match])
+                    self.assertNotIn("matchKeys", widget_snapshot)
+                    self.assertEqual(widget_snapshot["balances"], final["balances"])
+                    self.assertEqual(load("widget=1", "0"), widget_snapshot)
+                    self.assertEqual(load("balances_only=1"), final)
+                    self.assertEqual([job.call_count for job in (fast, slow, invalid)], [count] * 3)
+        finally:
+            release.set()
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(2)
+
+    def test_balances_only_timeout_preserves_previous_zero_and_filters_unrelated_status(self):
+        release = threading.Event()
+        good = {"id": "a", "remainingAmount": 0, "observedAt": "2026-12-13T12:00:00Z", "caption": "账户余额"}
+        self.jobs = {
+            "balance:a": Source(lambda: good, 60, 1),
+            "quota:fast": Source(lambda: account("fast", 0.3), 60, 1),
+            "quota:failed": Source(Mock(side_effect=TimeoutError), 60, 1),
+        }
+        self.assertEqual(self.source.read()["balances"], [good])
+        self.jobs["balance:a"] = Source(lambda: (release.wait(2), {**good, "remainingAmount": 5})[1], 60, 0.1)
+        try:
+            failed = self.source.read_balances_only(force=True)
+            self.assertEqual(failed["accounts"], [])
+            self.assertEqual(failed["staleSources"], ["balance:a"])
+            self.assertEqual(failed["balances"], [{**good, "caption": "账户余额 · 上次成功"}])
+            self.assertEqual(self.source.read()["staleSources"], ["balance:a", "quota:failed"])
+        finally:
+            release.set()
 
     def test_independent_widget_refresh_collects_after_ttl_and_keeps_source_status(self):
         clock = [100.0]

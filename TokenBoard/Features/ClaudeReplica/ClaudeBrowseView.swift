@@ -299,9 +299,15 @@ struct ClaudeBrowseView: View {
                             .padding(.horizontal, 24)
                             .padding(.top, 6)
                             .padding(.bottom, 16)
-                        emptyState(icon: .projects, title: emptyTitle(showArchivedProjects ? "暂无已归档的项目" : "暂无项目"))
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 80)
+                        if store.isRestoringCache {
+                            if store.showsSessionSkeleton {
+                                ClaudeListSkeleton().padding(.horizontal, 28)
+                            }
+                        } else {
+                            emptyState(icon: .projects, title: emptyTitle(showArchivedProjects ? "暂无已归档的项目" : "暂无项目"))
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 80)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

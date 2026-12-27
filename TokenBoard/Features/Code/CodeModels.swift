@@ -188,6 +188,30 @@ enum T3ModelWire {
         return output
     }
 
+    static func replaceOption(
+        id: String, value: CodeJSONValue?, descriptor: CodeJSONValue?, options: [CodeJSONValue]
+    ) -> [CodeJSONValue]? {
+        var output = options.filter { $0.t3String("id") != id }
+        guard let value, value != .null else { return output }
+        guard let descriptor else { return nil }
+        switch descriptor.t3String("type") {
+        case "boolean":
+            guard let flag = value.boolValue else { return nil }
+            output.append(.object(["id": .string(id), "value": .bool(flag)]))
+            return output
+        case "select", nil:
+            guard let text = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                return output
+            }
+            let allowed = descriptor.t3Array("options").compactMap { $0.t3String("id") }
+            guard allowed.isEmpty || allowed.contains(text) else { return nil }
+            output.append(.object(["id": .string(id), "value": .string(text)]))
+            return output
+        default:
+            return nil
+        }
+    }
+
     static func resolve(engine: String, model: String?, availableInstances: Set<String>,
                         modelIsSlug: Bool = false) -> (instanceID: String, slug: String?) {
         guard let model, !model.isEmpty else { return (engine, nil) }
@@ -205,6 +229,7 @@ struct CodeAppliedThreadConfiguration: Sendable {
     var instanceID: String?
     var model: String?
     var thinkingLevel: String?
+    var modelOptions: [String: CodeJSONValue]? = nil
     var title: String?
 }
 
@@ -369,6 +394,8 @@ struct CodeSessionSummary: Codable, Identifiable, Hashable, Sendable {
     var messageCount: Int
     var model: String?
     var thinkingLevel: String?
+    /// 非思考类的模型选项值（如 Codex `serviceTier`/`cyberAccessProgram`、Claude `ultracode`/`contextWindow`）。
+    var modelOptions: [String: CodeJSONValue]? = nil
     var running: Bool
     var awaitingApproval: Bool
     var activeClients: Int
@@ -1531,6 +1558,47 @@ struct CodeStashedPrompt: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct CodeModelOptionChoice: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    var isDefault: Bool? = nil
+}
+
+struct CodeModelOptionDescriptor: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let type: String
+    var role: String? = nil
+    var options: [CodeModelOptionChoice]? = nil
+    var currentValue: CodeJSONValue? = nil
+
+    var isReasoning: Bool {
+        role == "reasoning" || T3ModelWire.reasoningOptionID(id)
+    }
+}
+
+enum CodeThinkingDisplay {
+    static func label(id: String, serverLabel: String? = nil) -> String {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "off", "none", "disabled", "false": return "关闭"
+        case "minimal": return "极低"
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh", "extra_high", "very_high": return "超高"
+        case "max": return "最大"
+        case "ultra": return "Ultra"
+        case "ultrathink": return "Ultrathink"
+        case "persistent": return "Persistent"
+        case "true": return "开启"
+        default:
+            let clean = serverLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return clean.isEmpty ? id : clean
+        }
+    }
+}
+
 struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {
     let provider: String?
     let id: String
@@ -1543,12 +1611,79 @@ struct CodeModelOption: Codable, Identifiable, Hashable, Sendable {
     var defaultThinking: String? = nil
     var isHidden = false
     var isDefault = false
+    var aliases: [String]? = nil
+    var optionDescriptors: [CodeModelOptionDescriptor]? = nil
 
     var fullId: String {
         if let provider, !provider.isEmpty {
             return "\(provider)/\(id)"
         }
         return id
+    }
+
+    func matchesModelID(_ candidate: String) -> Bool {
+        if fullId == candidate || id == candidate { return true }
+        if let aliases, aliases.contains(candidate) { return true }
+        if let provider, !provider.isEmpty, candidate.hasPrefix("\(provider)/") {
+            let suffix = String(candidate.dropFirst(provider.count + 1))
+            if id == suffix || (aliases?.contains(suffix) == true) { return true }
+        }
+        return false
+    }
+
+    var reasoningDescriptor: CodeModelOptionDescriptor? {
+        guard let descriptors = optionDescriptors, !descriptors.isEmpty else { return nil }
+        return descriptors.first(where: { $0.role == "reasoning" }) ?? descriptors.first(where: \.isReasoning)
+    }
+
+    var extraOptionDescriptors: [CodeModelOptionDescriptor] {
+        (optionDescriptors ?? []).filter {
+            !$0.isReasoning && ($0.type == "boolean" || !($0.options ?? []).isEmpty)
+        }
+    }
+
+    var reasoningChoices: [CodeModelOptionChoice] {
+        if let descriptor = reasoningDescriptor {
+            if descriptor.type == "boolean" {
+                return [
+                    CodeModelOptionChoice(id: "off", label: "关闭"),
+                    CodeModelOptionChoice(id: "max", label: "开启"),
+                ]
+            }
+            if let opts = descriptor.options, !opts.isEmpty {
+                return opts
+            }
+        }
+        return CodeThinkingLevel.supportedCases(for: self).map { level in
+            let resolved = level.resolvedForModel(self) ?? level.rawValue
+            return CodeModelOptionChoice(id: resolved, label: level.title)
+        }
+    }
+
+    func resolvedReasoningOptionID(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let choices = reasoningChoices
+        guard !choices.isEmpty else { return nil }
+        if let exact = choices.first(where: { $0.id.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact.id
+        }
+        if let canonical = T3ModelWire.canonicalReasoning(raw),
+           let matched = choices.first(where: { T3ModelWire.canonicalReasoning($0.id) == canonical }) {
+            return matched.id
+        }
+        return nil
+    }
+
+    func reasoningDisplayLabel(for raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let exact = reasoningChoices.first(where: { $0.id.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return CodeThinkingDisplay.label(id: exact.id, serverLabel: exact.label)
+        }
+        if let canonical = T3ModelWire.canonicalReasoning(raw),
+           let matched = reasoningChoices.first(where: { T3ModelWire.canonicalReasoning($0.id) == canonical }) {
+            return CodeThinkingDisplay.label(id: matched.id, serverLabel: matched.label)
+        }
+        return CodeThinkingDisplay.label(id: raw, serverLabel: nil)
     }
 
     var displayName: String {
@@ -1676,6 +1811,8 @@ struct CodeModelCatalog: Equatable, Sendable {
     var defaultSelection: CodeJSONValue?
     var projectDefaults: [String: CodeJSONValue] = [:]
     var projectEngines: [String: [String: Bool]] = [:]
+    var projectRuntimeModes: [String: String] = [:]
+    var defaultRuntimeMode: String? = nil
 
     func readyEngines(_ engines: [CodeEngineStatus], project: String?) -> [CodeEngineStatus] {
         let overrides = project.flatMap { projectEngines[$0] }
@@ -1685,20 +1822,27 @@ struct CodeModelCatalog: Equatable, Sendable {
         }
     }
 
+    func runtimeMode(for project: String?) -> String? {
+        if let project, let mode = projectRuntimeModes[project], !mode.isEmpty {
+            return mode
+        }
+        return defaultRuntimeMode
+    }
+
     func selection(for project: String?) -> CodeJSONValue? {
         // 项目显式指定 null 表示自动选择，不再继承全局默认。
         let choice = project.flatMap { projectDefaults[$0] } ?? defaultSelection
         guard let choice, let engine = choice.t3String("instanceId"),
               project.flatMap({ projectEngines[$0]?[engine] }) != false,
               let slug = choice.t3String("model"),
-              visible(engine).contains(where: { $0.id == slug }) else { return nil }
+              visible(engine).contains(where: { $0.matchesModelID(slug) }) else { return nil }
         return choice
     }
 
     func visible(_ engine: String?, retaining current: String? = nil) -> [CodeModelOption] {
-        models.filter {
-            (engine == nil || $0.provider == engine) &&
-            (!$0.isHidden || $0.fullId == current || ($0.provider == engine && $0.id == current))
+        models.filter { model in
+            (engine == nil || model.provider == engine) &&
+            (!model.isHidden || (current.map { model.matchesModelID($0) } ?? false))
         }
     }
 
