@@ -191,7 +191,7 @@ struct CodeSessionTranscriptContent: View {
                 .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .disabled(store.isLoadingOlderHistory)
             .padding(.vertical, -5)
             Spacer()
@@ -271,11 +271,11 @@ struct CodeSessionTranscriptContent: View {
                         onCopy: { item in
                             UIPasteboard.general.string = item.text
                             ClaudeHaptics.impact()
-                            withAnimation(.snappy) { copiedItemID = item.id }
+                            withAnimation(ClaudeMotion.quick) { copiedItemID = item.id }
                             Task {
                                 try? await Task.sleep(for: .seconds(1.5))
                                 if copiedItemID == item.id {
-                                    withAnimation(.snappy) { copiedItemID = nil }
+                                    withAnimation(ClaudeMotion.quick) { copiedItemID = nil }
                                 }
                             }
                         },
@@ -393,7 +393,7 @@ struct CodeSessionTranscriptContent: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
                         ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                             if expanded {
                                 expandedAutomationIDs.remove(item.id)
                             } else {
@@ -479,7 +479,7 @@ struct CodeSessionTranscriptContent: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
                         ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                             if expanded {
                                 expandedAutomationIDs.remove(item.id)
                             } else {

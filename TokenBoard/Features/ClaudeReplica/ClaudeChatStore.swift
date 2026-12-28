@@ -1618,6 +1618,13 @@ final class ClaudeChatStore {
         pendingDeltaAssistantID = assistantId
         if !text.isEmpty { pendingDeltaText += text }
         if !thinking.isEmpty { pendingDeltaThinking += thinking }
+        // 首字到达立即落盘并触发轻触觉，消除 35ms 首字延迟。
+        if !text.isEmpty,
+           let idx = messages.firstIndex(where: { $0.id == assistantId }),
+           messages[idx].content.isEmpty {
+            flushPendingChatDeltas()
+            return
+        }
         guard deltaFlushTask == nil else { return }
         deltaFlushTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(35))
@@ -1641,8 +1648,12 @@ final class ClaudeChatStore {
                 messages[idx].thinking += thinkingDelta
             }
             if !textDelta.isEmpty {
+                let isFirstContentToken = messages[idx].content.isEmpty
                 recordThinkingDuration(at: idx)
                 messages[idx].content += textDelta
+                if isFirstContentToken {
+                    ClaudeHaptics.streamTick()
+                }
             }
         }
     }
@@ -1660,6 +1671,9 @@ final class ClaudeChatStore {
         if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
             recordThinkingDuration(at: idx)
             messages[idx].isStreaming = false
+            if !messages[idx].content.isEmpty && messages[idx].errorMessage == nil {
+                ClaudeHaptics.streamTick()
+            }
         }
         guard !incognito, let sid = activeSessionId else { return }
         messagesCache[sid] = messages

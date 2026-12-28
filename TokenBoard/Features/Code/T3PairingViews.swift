@@ -473,6 +473,7 @@ struct T3ConnectionCard: View {
                 onChanged()
             }
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -482,6 +483,7 @@ struct T3ConnectionCard: View {
                 onChanged()
             }
             .presentationDetents([.medium])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -534,7 +536,7 @@ struct T3ConnectionCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 ClaudeHaptics.impact()
-                withAnimation(.easeInOut(duration: 0.2)) { showsRoutes.toggle() }
+                withAnimation(ClaudeMotion.snappy) { showsRoutes.toggle() }
             } label: {
                 HStack(spacing: 12) {
                     ClaudeGlyph.sliders.sized(rowIconSize)
@@ -636,7 +638,7 @@ struct T3ConnectionCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 ClaudeHaptics.impact()
-                withAnimation(.easeInOut(duration: 0.18)) { showsScopes.toggle() }
+                withAnimation(ClaudeMotion.snappy) { showsScopes.toggle() }
             } label: {
                 HStack(spacing: 12) {
                     ClaudeGlyph.lockOpen.sized(rowIconSize)

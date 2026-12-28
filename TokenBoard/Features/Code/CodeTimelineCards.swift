@@ -46,7 +46,7 @@ struct CodeThreadEventCard: View {
                 Spacer(minLength: 4)
                 if let detail = event.detail, !detail.isEmpty {
                     Button {
-                        withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
+                        withAnimation(ClaudeMotion.snappy) { isExpanded.toggle() }
                     } label: {
                         Text(isExpanded ? "收起" : "详情")
                             .font(BoardFont.sans(12, weight: .medium))
@@ -184,7 +184,7 @@ struct CodeThreadEventCard: View {
                     .lineLimit(isExpanded ? nil : 3)
                 if summary.count > 120 {
                     Button(isExpanded ? "收起摘要" : "展开摘要") {
-                        withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
+                        withAnimation(ClaudeMotion.snappy) { isExpanded.toggle() }
                     }
                     .font(BoardFont.sans(12, weight: .medium))
                     .foregroundStyle(BoardTheme.accent)
@@ -329,7 +329,7 @@ struct CodeThreadEventCard: View {
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 ClaudeHaptics.selection()
-                withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
+                withAnimation(ClaudeMotion.snappy) { isExpanded.toggle() }
                 if isExpanded && (event.filesOmitted == true || (event.files?.isEmpty ?? true)) {
                     Task {
                         isWorking = true

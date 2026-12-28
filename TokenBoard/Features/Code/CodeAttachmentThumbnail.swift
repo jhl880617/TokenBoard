@@ -320,9 +320,12 @@ struct FullscreenImageViewer: View {
     @State private var quickLookURL: URL?
     @State private var isSavingPhoto = false
     @State private var saveToast: (message: String, isError: Bool)?
+    @State private var hasAppeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var backdropOpacity: Double {
-        max(0, 1.0 - Double(dismissProgress) * 1.15)
+        guard hasAppeared else { return 0 }
+        return max(0, 1.0 - Double(dismissProgress) * 1.15)
     }
 
     var body: some View {
@@ -335,7 +338,7 @@ struct FullscreenImageViewer: View {
             NativeZoomableImageView(
                 image: image,
                 onSingleTap: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(ClaudeMotion.resolve(ClaudeMotion.quick, reduceMotion: reduceMotion)) {
                         showsChrome.toggle()
                     }
                 },
@@ -344,6 +347,8 @@ struct FullscreenImageViewer: View {
                 },
                 onSwipeDismiss: onDismiss
             )
+            .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.94)
+            .opacity(hasAppeared ? 1 : 0)
             .ignoresSafeArea()
 
             if showsChrome && dismissProgress < 0.03 {
@@ -351,7 +356,7 @@ struct FullscreenImageViewer: View {
                     HStack(spacing: 10) {
                         Button {
                             guard !isSavingPhoto else { return }
-                            ClaudeHaptics.impact()
+                            ClaudeHaptics.soft()
                             saveToPhotos()
                         } label: {
                             Group {
@@ -365,36 +370,36 @@ struct FullscreenImageViewer: View {
                                 }
                             }
                             .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial.opacity(0.85), in: Circle())
+                            .glassEffect(.regular.interactive(), in: .circle)
                             .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("保存到照片")
 
                         Button {
-                            ClaudeHaptics.impact()
+                            ClaudeHaptics.soft()
                             showsShareSheet = true
                         } label: {
                             ClaudeGlyph.share.sized(17)
                                 .foregroundStyle(.white)
                                 .frame(width: 40, height: 40)
-                                .background(.ultraThinMaterial.opacity(0.85), in: Circle())
+                                .glassEffect(.regular.interactive(), in: .circle)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("分享或保存图片")
 
                         Button {
-                            ClaudeHaptics.impact()
+                            ClaudeHaptics.soft()
                             quickLookURL = QuickLookPreviewCache.write(image: image, title: title)
                         } label: {
                             ClaudeGlyph.compose.sized(17)
                                 .foregroundStyle(.white)
                                 .frame(width: 40, height: 40)
-                                .background(.ultraThinMaterial.opacity(0.85), in: Circle())
+                                .glassEffect(.regular.interactive(), in: .circle)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("系统快速查看与标记")
 
                         if let title, !title.isEmpty {
@@ -408,16 +413,16 @@ struct FullscreenImageViewer: View {
                         Spacer(minLength: 0)
 
                         Button {
-                            ClaudeHaptics.impact()
+                            ClaudeHaptics.soft()
                             onDismiss()
                         } label: {
                             ClaudeGlyph.close.sized(16)
                                 .foregroundStyle(.white)
                                 .frame(width: 40, height: 40)
-                                .background(.ultraThinMaterial.opacity(0.85), in: Circle())
+                                .glassEffect(.regular.interactive(), in: .circle)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("关闭预览")
                     }
                     .padding(.horizontal, 16)
@@ -448,7 +453,7 @@ struct FullscreenImageViewer: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(.ultraThinMaterial.opacity(0.85), in: Capsule(style: .continuous))
+                    .glassEffect(.regular, in: .capsule)
                     .padding(.bottom, 34)
                 }
                 .transition(.opacity)
@@ -456,6 +461,11 @@ struct FullscreenImageViewer: View {
         }
         .presentationBackground(.clear)
         .statusBarHidden(!showsChrome)
+        .onAppear {
+            withAnimation(ClaudeMotion.resolve(ClaudeMotion.standard, reduceMotion: reduceMotion)) {
+                hasAppeared = true
+            }
+        }
         .background {
             Color.clear
                 .quickLookPreview($quickLookURL)
@@ -463,6 +473,7 @@ struct FullscreenImageViewer: View {
         .sheet(isPresented: $showsShareSheet) {
             ImageShareActivitySheet(image: image)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
     }
 
@@ -482,12 +493,12 @@ struct FullscreenImageViewer: View {
     }
 
     private func showToast(_ message: String, isError: Bool) {
-        withAnimation(.snappy(duration: 0.22)) {
+        withAnimation(ClaudeMotion.snappy) {
             saveToast = (message, isError)
         }
         Task {
             try? await Task.sleep(for: .seconds(2.0))
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(ClaudeMotion.quick) {
                 if saveToast?.message == message { saveToast = nil }
             }
         }

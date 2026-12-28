@@ -128,7 +128,7 @@ struct CodeApprovalCardView: View {
                             .frame(minHeight: 40)
                             .background(ClaudePalette.composerPlusFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                     }
                     if request.options.isEmpty {
                         Text("审批选项不可用，请在 T3 中处理。")
@@ -271,7 +271,7 @@ struct CodeApprovalCardView: View {
                 .frame(maxWidth: .infinity, minHeight: height)
                 .background(tint ?? ClaudePalette.composerPlusFill, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
     }
 
     private func textButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -285,6 +285,6 @@ struct CodeApprovalCardView: View {
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
     }
 }

@@ -91,7 +91,7 @@ struct ClaudeBrowseView: View {
                     }
                     if let project { projectActionsBar(for: project) }
                 }
-                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: searching)
+                .animation(reduceMotion ? nil : ClaudeMotion.smooth, value: searching)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !(page == .projects && searching) {
@@ -193,7 +193,7 @@ struct ClaudeBrowseView: View {
                     if searching {
                         dismissSearch()
                     } else {
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+                        withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) {
                             searching = true
                         }
                     }
@@ -560,7 +560,7 @@ struct ClaudeBrowseView: View {
 
     private func dismissSearch() {
         searchFocused = false
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+        withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) {
             searching = false
             query = ""
         }
@@ -605,7 +605,7 @@ struct ClaudeExpandableSearchActions: View {
             HStack(spacing: 0) {
                 Button {
                     ClaudeHaptics.impact()
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { searching = true }
+                    withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) { searching = true }
                     focused = true
                 } label: {
                     ClaudeGlyph.search.sized(searching ? 12 : 15)
@@ -729,7 +729,7 @@ struct ClaudeProjectMenu: View {
     private func toggleArchive() {
         store.toggleProjectArchive(project.id)
         if store.mode.projectID == project.id {
-            withAnimation(.smooth(duration: 0.26)) {
+            withAnimation(ClaudeMotion.smooth) {
                 store.mode = .projects
             }
         }
@@ -824,7 +824,7 @@ struct ClaudeProjectEditorSheet: View {
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         fieldLabel("您想实现什么目标？")
-                        let shape = RoundedRectangle(cornerRadius: 22)
+                        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
                         TextEditor(text: $details)
                             .font(BoardFont.sans(14))
                             .tint(ClaudePalette.ink)
@@ -948,6 +948,7 @@ private struct ClaudeProjectInstructionsSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
@@ -1003,7 +1004,7 @@ private struct ClaudeProjectFilesSheet: View {
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack(spacing: 12) {
                                         Button {
-                                            withAnimation(.snappy(duration: 0.2)) {
+                                            withAnimation(ClaudeMotion.snappy) {
                                                 expandedFileID = expanded ? nil : file.id
                                             }
                                         } label: {
@@ -1115,6 +1116,7 @@ private struct ClaudeProjectFilesSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
@@ -1254,6 +1256,7 @@ private struct ClaudeProjectMemorySheet: View {
             .appTitledHeader("项目记忆", leadingLabel: "关闭项目记忆") { EmptyView() }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }
@@ -1308,7 +1311,7 @@ struct ClaudeListSkeleton: View {
 struct ClaudeTranscriptSkeleton: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            RoundedRectangle(cornerRadius: 20)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .frame(width: 226, height: 48)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             Capsule().frame(height: 10)

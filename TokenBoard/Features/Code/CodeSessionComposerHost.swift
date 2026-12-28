@@ -166,14 +166,6 @@ struct CodeSessionComposerHost: View {
                 composerBar
             }
         }
-        .background(
-            LinearGradient(
-                colors: [ClaudePalette.canvas, ClaudePalette.canvas.opacity(0)],
-                startPoint: .bottom,
-                endPoint: .top
-            )
-            .ignoresSafeArea(edges: .bottom)
-        )
         .onAppear { draft = store.draft(for: sessionID) }
         .onChange(of: sessionID) { _, _ in
             speechDictation.stop()
@@ -208,6 +200,7 @@ struct CodeSessionComposerHost: View {
                 }
             )
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -787,12 +780,7 @@ struct CodeSessionComposerHost: View {
         .padding(.leading, 12)
         .padding(.trailing, 8)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.6)
-        }
-        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous))
     }
 
     private func submit(_ text: String, attachments: [CodeAttachmentUpload], fileQuotes: [CodeFileQuote], mode: String) {

@@ -16,7 +16,6 @@ struct ClaudeReplicaRootView: View {
     @State private var isClosingSidebarForNavigation = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @State private var handledStartupFocus = false
-    @State private var isPushing = false
     @State private var debugPreviewPath: String?
     @State private var returnMotion = ClaudeReturnMotion()
     @State private var recentFilter: ClaudeSessionFilter = .all
@@ -157,6 +156,7 @@ struct ClaudeReplicaRootView: View {
                                 })
                 .environment(\.colorScheme, colorScheme)
                 .presentationDragIndicator(.hidden)
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .onAppear { connectionStage = .current }
         .onChange(of: dashboardStore.hasRemoteSnapshot) { _, _ in connectionStage = .current }
@@ -168,9 +168,7 @@ struct ClaudeReplicaRootView: View {
                 }
             }
                 .environment(\.colorScheme, colorScheme)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.hidden)
-                .presentationBackground(ClaudePalette.canvas)
+                .tokenBoardSheet(detents: [.medium, .large], dragIndicator: .hidden, background: ClaudePalette.canvas)
         }
     }
 
@@ -214,7 +212,7 @@ struct ClaudeReplicaRootView: View {
             Button("删除", role: .destructive) {
                 store.deleteProject(project.id)
                 if store.mode.projectID == project.id {
-                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.26)) {
+                    withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) {
                         store.mode = .projects
                     }
                 }
@@ -524,7 +522,8 @@ struct ClaudeReplicaRootView: View {
                     codeStore.prepareSessionCache(newID)
                     pushPage { store.mode = .codeSession(newID) }
                 },
-                topInset: topInset
+                topInset: topInset,
+                waitForPushTransition: { await returnMotion.waitForPushIfNeeded() }
             )
         case .usage:
             DashboardView(
@@ -769,18 +768,20 @@ struct ClaudeReplicaRootView: View {
 
     private func dismissDockMenu(_ action: @escaping () -> Void) {
         ClaudeHaptics.impact()
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+        withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
             dockMenuTab = nil
         }
         action()
     }
 
     private func pushPage(_ action: () -> Void) {
-        guard !isPushing, !returnMotion.isSettling else { return }
-        isPushing = true
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.3), completionCriteria: .removed) {
+        guard !returnMotion.isPushing, !returnMotion.isSettling else { return }
+        returnMotion.beginPush()
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.3), completionCriteria: .logicallyComplete) {
             action()
-        } completion: { isPushing = false }
+        } completion: {
+            returnMotion.endPush()
+        }
     }
 
     private var returnDestination: ClaudeReplicaMode? {
@@ -927,7 +928,6 @@ struct ClaudeReplicaRootView: View {
                                 width: viewportWidth,
                                 store: store,
                                 isConversation: usesSharedConversationControls,
-                                isPushing: isPushing,
                                 filter: $recentFilter,
                                 isSelecting: $selectingRecent
                             )
@@ -939,8 +939,8 @@ struct ClaudeReplicaRootView: View {
                     .background {
                         if store.mode.codeSessionID != nil {
                             ClaudeCodePagePan(
-                                enabled: !store.isSidebarOpen && !isPushing,
-                                canBegin: { !returnMotion.isSettling },
+                                enabled: !store.isSidebarOpen,
+                                canBegin: { !returnMotion.isSettling && !returnMotion.isPushing },
                                 update: pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth).update
                             )
                         }
@@ -995,7 +995,7 @@ struct ClaudeReplicaRootView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: usageDockVisibility.hasActiveSubpage)
+                .animation(reduceMotion ? nil : ClaudeMotion.snappy, value: usageDockVisibility.hasActiveSubpage)
                 .environment(\.boardBottomBarHeight, (!hidesOccludedDuplicateChat && showsDock(for: rootPage)) ? dockBarVisualHeight : 0)
                 .frame(width: viewportWidth)
                 .frame(maxHeight: .infinity)
@@ -1026,7 +1026,6 @@ struct ClaudeReplicaRootView: View {
                         isSidebarOpen: store.isSidebarOpen,
                         isFront: front,
                         isBehindFront: behindFront,
-                        isPushing: isPushing,
                         parallax: behindFront && chatFromRecent && entry.mode == .recent,
                         topInset: insets.top,
                         bottomInset: insets.bottom
@@ -1041,8 +1040,8 @@ struct ClaudeReplicaRootView: View {
 
     private func pagePan(viewportWidth: CGFloat, sidebarWidth: CGFloat) -> ClaudePagePan {
         ClaudePagePan(
-            enabled: store.mode.codeSessionID == nil && !store.isSidebarOpen && !isPushing,
-            canBegin: { !returnMotion.isSettling }
+            enabled: store.mode.codeSessionID == nil && !store.isSidebarOpen,
+            canBegin: { !returnMotion.isSettling && !returnMotion.isPushing }
         ) { translation, projected, phase in
             guard !returnMotion.isSettling else { return }
             if let destination = returnDestination {
@@ -1076,7 +1075,8 @@ struct ClaudeReplicaRootView: View {
     private func settleReturn(to destination: ClaudeReplicaMode?, width: CGFloat, projectedOffset: CGFloat? = nil) {
         guard !returnMotion.isSettling else { return }
         let offset = returnMotion.offset
-        let target: CGFloat = destination == nil ? 0 : width
+        // 目标略超视口宽度（覆盖左侧 14pt 轮廓阴影外延），避免回弹末段右边残留一条边再突兀消失。
+        let target: CGFloat = destination == nil ? 0 : width + 24
         let remaining = target - offset
         let animation: Animation?
         if reduceMotion || abs(remaining) < 1 {
@@ -1089,14 +1089,16 @@ struct ClaudeReplicaRootView: View {
             // 承接松手瞬间的手指速度，避免零初速度缓动造成的“松手顿一下”。
             let velocity = projectedOffset.map { ($0 - offset) / 0.15 } ?? 0
             let relativeVelocity = Double(max(0, min(6, velocity / remaining)))
-            animation = .interpolatingSpring(mass: 1, stiffness: 360, damping: 38, initialVelocity: relativeVelocity)
+            animation = .interpolatingSpring(mass: 1, stiffness: 420, damping: 41, initialVelocity: relativeVelocity)
         }
         returnMotion.isSettling = true
         if destination != nil { isComposerFocused = false }
         withAnimation(animation, completionCriteria: .logicallyComplete) {
             returnMotion.offset = target
         } completion: {
-            withAnimation(nil) {
+            var finish = Transaction()
+            finish.disablesAnimations = true
+            withTransaction(finish) {
                 if let destination {
                     if destination.codeSessionID != nil, !codeSessionReturnStack.isEmpty {
                         codeSessionReturnStack.removeLast()
@@ -1200,9 +1202,42 @@ private struct ClaudeSidebarPaneTransform: ViewModifier {
 private final class ClaudeReturnMotion {
     var offset: CGFloat = 0
     var isSettling: Bool = false
+    var isPushing: Bool = false
+    @ObservationIgnored private var pushWaiters: [CheckedContinuation<Void, Never>] = []
 
     func progress(in width: CGFloat) -> CGFloat {
         min(1, offset / max(1, width))
+    }
+
+    @MainActor
+    func beginPush() {
+        isPushing = true
+    }
+
+    @MainActor
+    func endPush() {
+        var finish = Transaction()
+        finish.disablesAnimations = true
+        withTransaction(finish) {
+            isPushing = false
+        }
+        let waiters = pushWaiters
+        pushWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    @MainActor
+    func waitForPushIfNeeded() async {
+        guard isPushing else { return }
+        await withCheckedContinuation { continuation in
+            if !isPushing {
+                continuation.resume()
+            } else {
+                pushWaiters.append(continuation)
+            }
+        }
     }
 }
 
@@ -1222,7 +1257,7 @@ private struct ClaudeRootReturnBackdrop: ViewModifier {
     let parallax: Bool
 
     func body(content: Content) -> some View {
-        let progress = motion.progress(in: width)
+        let progress = isBehindFront ? motion.progress(in: width) : 0
         content
             .overlay {
                 if isBehindFront {
@@ -1242,7 +1277,6 @@ private struct ClaudeReturnTransform: ViewModifier {
     let isSidebarOpen: Bool
     let isFront: Bool
     let isBehindFront: Bool
-    var isPushing: Bool = false
     let parallax: Bool
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
@@ -1251,9 +1285,11 @@ private struct ClaudeReturnTransform: ViewModifier {
         let progress = motion.progress(in: width)
         let sidebarProgress = isFront ? sidebarMotion.progress(isOpen: isSidebarOpen) : 0
         let isSettling = motion.isSettling
+        let isPushing = motion.isPushing
         let active = isFront && (isPushing || isSettling || motion.offset > 0.5 || sidebarProgress > 0.001)
+        let exitFade: CGFloat = isFront ? max(0, min(1, (1 - progress) / 0.14)) : 1
         let shadowStrength: CGFloat = isFront
-            ? (isPushing || isSettling ? 1 : (motion.offset > 0.5 ? min(1, motion.offset / 22) : 0))
+            ? (isPushing ? 1 : (isSettling ? exitFade : (motion.offset > 0.5 ? min(1, motion.offset / 22) * exitFade : 0)))
             : 0
         let shadowOpacity = isFront ? Double(active ? max(0.12 * sidebarProgress, 0.22 * shadowStrength) : 0) : 0
         let offsetX: CGFloat = if isFront {
@@ -1289,26 +1325,32 @@ private struct ClaudePaneCornerMask: ViewModifier {
     let topInset: CGFloat
     let bottomInset: CGFloat
 
+    private static let maxShadowOpacity: Double = 0.12
+
     func body(content: Content) -> some View {
-        let outline = RoundedRectangle(
+        let maskOutline = RoundedRectangle(
             cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
             style: .continuous
         )
+        let shadowOutline = RoundedRectangle(
+            cornerRadius: ClaudePalette.paneCornerRadius,
+            style: .continuous
+        )
+        let normalizedOpacity = active ? min(1, max(0, shadowOpacity / Self.maxShadowOpacity)) : 0
         content
             .mask {
-                outline
+                maskOutline
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
             }
             .background {
-                if active && shadowOpacity > 0.001 {
-                    outline
-                        .fill(ClaudePalette.canvas)
-                        .shadow(color: .black.opacity(shadowOpacity), radius: 10, x: -4)
-                        .padding(.top, -topInset)
-                        .padding(.bottom, -bottomInset)
-                        .allowsHitTesting(false)
-                }
+                shadowOutline
+                    .fill(ClaudePalette.canvas)
+                    .shadow(color: .black.opacity(Self.maxShadowOpacity), radius: 10, x: -4)
+                    .padding(.top, -topInset)
+                    .padding(.bottom, -bottomInset)
+                    .opacity(normalizedOpacity)
+                    .allowsHitTesting(false)
             }
     }
 }
@@ -1320,24 +1362,31 @@ private struct ClaudeReturnCornerMask: ViewModifier {
     let topInset: CGFloat
     let bottomInset: CGFloat
 
+    private static let maxShadowOpacity: Double = 0.22
+
     func body(content: Content) -> some View {
-        let outline = RoundedRectangle(
+        let maskOutline = RoundedRectangle(
             cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
             style: .continuous
         )
+        let shadowOutline = RoundedRectangle(
+            cornerRadius: ClaudePalette.paneCornerRadius,
+            style: .continuous
+        )
+        let normalizedOpacity = active ? min(1, max(0, shadowOpacity / Self.maxShadowOpacity)) : 0
         content
             .mask {
-                outline
+                maskOutline
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
             }
             .background {
-                outline
+                shadowOutline
                     .fill(ClaudePalette.canvas)
-                    .shadow(color: .black.opacity(active ? shadowOpacity : 0), radius: 10, x: -4)
+                    .shadow(color: .black.opacity(Self.maxShadowOpacity), radius: 10, x: -4)
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
-                    .opacity(active && shadowOpacity > 0.001 ? 1 : 0)
+                    .opacity(normalizedOpacity)
                     .allowsHitTesting(false)
             }
     }
@@ -1348,7 +1397,6 @@ private struct ClaudeReturnAccessory: View {
     let width: CGFloat
     let store: ClaudeChatStore
     let isConversation: Bool
-    let isPushing: Bool
     @Binding var filter: ClaudeSessionFilter
     @Binding var isSelecting: Bool
 
@@ -1361,7 +1409,7 @@ private struct ClaudeReturnAccessory: View {
             isSelecting: $isSelecting
         )
         .offset(x: isConversation ? 0 : motion.offset)
-        .allowsHitTesting(!(isPushing || motion.isSettling) && motion.offset == 0)
+        .allowsHitTesting(!(motion.isPushing || motion.isSettling) && motion.offset == 0)
     }
 }
 

@@ -117,13 +117,10 @@ struct CodeHTMLRenderCard: View {
                             .foregroundStyle(ClaudePalette.ink)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(ClaudePalette.border.opacity(0.55), lineWidth: 0.5)
-                            }
+                            .glassEffect(.regular.interactive(), in: .capsule)
                             .padding(.bottom, 12)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                     }
                 }
 
@@ -136,12 +133,9 @@ struct CodeHTMLRenderCard: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(ClaudePalette.ink)
                         .frame(width: 34, height: 34)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay {
-                            Circle().strokeBorder(ClaudePalette.border.opacity(0.5), lineWidth: 0.5)
-                        }
+                        .glassEffect(.regular.interactive(), in: .circle)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .padding(10)
                 .accessibilityLabel("全屏查看 \(htmlRender.displayTitle)")
             }
@@ -187,7 +181,7 @@ struct CodeHTMLRenderCard: View {
                     },
                     onReady: {
                         if !isWebReady {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(ClaudeMotion.quick) {
                                 isWebReady = true
                             }
                         }
@@ -223,7 +217,7 @@ struct CodeHTMLRenderCard: View {
                 }
                 .font(BoardFont.sans(13, weight: .medium))
                 .foregroundStyle(BoardTheme.accent)
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
             }
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

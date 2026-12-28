@@ -78,6 +78,7 @@ struct BalanceSourcesSheet: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -153,7 +154,7 @@ struct BalanceSourcesSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(BoardTheme.accent, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .padding(.top, 20)
                 }
 
@@ -308,7 +309,7 @@ struct BalanceSourcesSheet: View {
                     .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .accessibilityLabel("删除 \(source.name)")
         }
         .padding(.horizontal, 18)
@@ -353,7 +354,7 @@ struct BalanceSourcesSheet: View {
                     .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .accessibilityLabel("删除 \(item.name)")
         }
         .padding(.horizontal, 18)
@@ -551,7 +552,7 @@ private struct BalanceSourceEditorSheet: View {
                                             .background(selected ? ClaudePalette.warmSand : ClaudePalette.surface, in: Capsule())
                                             .overlay { Capsule().strokeBorder(selected ? ClaudePalette.ink.opacity(0.24) : ClaudePalette.border, lineWidth: 1) }
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.claudePress)
                                 }
                             }
                         }
@@ -593,7 +594,7 @@ private struct BalanceSourceEditorSheet: View {
                                         .background(ClaudePalette.surface, in: Circle())
                                         .overlay { Circle().strokeBorder(ClaudePalette.border, lineWidth: 1) }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.claudePress)
                                 .accessibilityLabel("扫码读取订阅链接")
                             }
                             Text("链接只保存在本机钥匙串，由手机直连机场读取流量，不再经过 Mac。")
@@ -617,7 +618,7 @@ private struct BalanceSourceEditorSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(BoardTheme.accent.opacity(0.12), in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .disabled(isProbing)
 
                     if let probeResult {

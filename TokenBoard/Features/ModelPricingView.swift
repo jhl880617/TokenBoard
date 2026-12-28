@@ -251,6 +251,7 @@ struct ModelPricingView: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

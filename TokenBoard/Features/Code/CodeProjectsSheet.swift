@@ -65,6 +65,7 @@ struct CodeProjectsSheet: View {
             CodeAddProjectSheet(store: store)
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }

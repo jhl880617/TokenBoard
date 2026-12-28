@@ -93,6 +93,7 @@ struct TokenBoardOnboardingView: View {
             CodeLinkPairingSheet { _ in handleGatewayPaired() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -102,6 +103,7 @@ struct TokenBoardOnboardingView: View {
             }
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -222,7 +224,7 @@ struct TokenBoardOnboardingView: View {
                             .frame(maxWidth: 300, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .padding(.top, 6)
 
                     Text("配对 Mac 可同时开启用量、Chat 与 Code；仅连 T3 也可独立使用 Code 与原生用量。")
@@ -305,7 +307,7 @@ struct TokenBoardOnboardingView: View {
             .frame(minHeight: 44)
             .background(ClaudePalette.composerPlusFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
     }
 
     // MARK: - Step 2 · Prepare services
@@ -445,7 +447,7 @@ struct TokenBoardOnboardingView: View {
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .background(canEnter ? BoardTheme.accent : ClaudePalette.disabledSendFill, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .disabled(!canEnter)
                 .padding(.top, 26)
 
@@ -457,7 +459,7 @@ struct TokenBoardOnboardingView: View {
                         .foregroundStyle(ClaudePalette.secondaryInk)
                         .frame(maxWidth: .infinity, minHeight: 40)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .disabled(saving)
                 .padding(.top, 6)
 
@@ -551,7 +553,7 @@ struct TokenBoardOnboardingView: View {
                                     )
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                     }
                 }
                 .padding(.vertical, 2)
@@ -617,7 +619,7 @@ struct TokenBoardOnboardingView: View {
                 .frame(minHeight: 62)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .claudeCard()
         } else {
             VStack(spacing: 0) {
@@ -648,7 +650,7 @@ struct TokenBoardOnboardingView: View {
                         .frame(minHeight: 58)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     if index + 1 < visibleModels.count {
                         ClaudeDivider(leading: 20, trailing: 20)
                     }
@@ -739,7 +741,7 @@ struct TokenBoardOnboardingView: View {
                         }
                         .frame(width: 70, height: 70)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .accessibilityLabel("选择头像 \(preset.emoji)")
                 }
 
@@ -761,7 +763,7 @@ struct TokenBoardOnboardingView: View {
                     }
                     .frame(width: 70, height: 70)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .accessibilityLabel("从照片库选择头像")
             }
         }
@@ -782,7 +784,7 @@ struct TokenBoardOnboardingView: View {
         guard !didPrepare else { return }
         guard ConnectionSettings.configured else { return }
         didPrepare = true
-        withAnimation(.easeInOut(duration: 0.24)) {
+        withAnimation(ClaudeMotion.snappy) {
             step = .preparing
         }
         gatewayState = .done
@@ -811,7 +813,7 @@ struct TokenBoardOnboardingView: View {
 
         await loadChatSetup()
         try? await Task.sleep(for: .milliseconds(480))
-        withAnimation(.easeInOut(duration: 0.26)) {
+        withAnimation(ClaudeMotion.snappy) {
             step = .chat
         }
         #if DEBUG

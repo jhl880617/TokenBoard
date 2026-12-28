@@ -216,6 +216,7 @@ struct DashboardView: View {
         .sheet(isPresented: $showsT3Pairing) {
             T3PairingSheet { onPaired?() }
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -389,7 +390,7 @@ struct ConnectionNoticeBanner: View {
             }
         }
         .foregroundStyle(ClaudePalette.secondaryInk)
-        .background(ClaudePalette.warmSand.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+        .background(ClaudePalette.warmSand.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private var text: some View {

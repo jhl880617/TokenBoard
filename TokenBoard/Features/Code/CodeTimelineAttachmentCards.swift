@@ -191,6 +191,7 @@ private struct CodeAttachmentMediaPlayerCard: View {
             if let mediaFileURL {
                 FileShareActivitySheet(url: mediaFileURL)
                     .presentationDetents([.medium, .large])
+                    .presentationCornerRadius(ClaudeRadius.sheet)
             }
         }
     }
@@ -201,18 +202,18 @@ private struct CodeAttachmentMediaPlayerCard: View {
             do {
                 try await PhotoLibrarySaver.saveVideo(at: url)
                 ClaudeHaptics.success()
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(ClaudeMotion.snappy) {
                     saveToast = ("已保存到照片", false)
                 }
             } catch {
                 ClaudeHaptics.error()
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(ClaudeMotion.snappy) {
                     saveToast = (error.localizedDescription, true)
                 }
             }
             isSavingVideo = false
             try? await Task.sleep(for: .seconds(2.2))
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(ClaudeMotion.quick) {
                 saveToast = nil
             }
         }
@@ -293,7 +294,7 @@ private struct CodeFileAttachmentChip: View {
                     guard let id = attachment.id else { return }
                     ClaudeHaptics.selection()
                     if isPastedText {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(ClaudeMotion.snappy) {
                             isExpandedPastedText.toggle()
                         }
                         if isExpandedPastedText && pastedTextContent == nil {

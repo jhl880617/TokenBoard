@@ -1680,7 +1680,7 @@ final class CodeStore {
         return true
     }
 
-    func openSession(_ id: String) async {
+    func openSession(_ id: String, beforeCommit: (@MainActor () async -> Void)? = nil) async {
         #if DEBUG
         if isDebugDemoMode, let demo = sessions.first(where: { $0.id == id }) {
             activeSession = demo
@@ -1744,6 +1744,7 @@ final class CodeStore {
                     let groups = await Task.detached(priority: .userInitiated) {
                         Self.buildAndPrewarmGroups(items: diskItems, fileRoot: fileRoot, prewarmTailGroups: 8)
                     }.value
+                    await beforeCommit?()
                     guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
                     setTimeline(diskItems, prebuiltGroups: groups)
                     hasMoreHistory = disk.hasMoreHistory
@@ -1775,6 +1776,7 @@ final class CodeStore {
             } else {
                 nil
             }
+            await beforeCommit?()
             guard !Task.isCancelled, sessionLoadGeneration == gen else { return }
             activeRouteLabel = route
             applyDetail(detail, prebuiltGroups: prebuiltGroups, retainTimeline: retainsCachedHistory)

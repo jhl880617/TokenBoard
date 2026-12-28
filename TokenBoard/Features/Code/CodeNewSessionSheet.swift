@@ -451,6 +451,7 @@ struct CodeModelSelectionSheet: View {
             modelOptions = modelOptions.filter { validIDs.contains($0.key) }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
         .presentationBackground(ClaudePalette.groupedBackground)

@@ -139,7 +139,7 @@ struct ClaudeChatView: View {
             try? await Task.sleep(for: .seconds(1))
             if !Task.isCancelled { finishOutgoingBubble(id) }
         }
-        .animation(.snappy(duration: 0.2), value: store.errorBanner)
+        .animation(ClaudeMotion.snappy, value: store.errorBanner)
         .onChange(of: scenePhase) { _, phase in
             if phase == .active && store.messages.isEmpty {
                 greetingText = Self.nextGreeting(excluding: greetingText)
@@ -166,6 +166,7 @@ struct ClaudeChatView: View {
         .sheet(item: $responseDetails) { route in
             ClaudeResponseDetailsSheet(store: store, route: route)
                 .presentationDetents(route.kind.detents)
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -179,6 +180,7 @@ struct ClaudeChatView: View {
         .sheet(isPresented: $showsThinkingSheet) {
             ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
                 .presentationDetents([.height(385)])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
         }
@@ -670,7 +672,7 @@ struct ClaudeChatView: View {
                     guard outgoingTarget != nil else { return }
                     try? await Task.sleep(for: .milliseconds(16))
                     guard !Task.isCancelled, self.outgoing?.id == outgoing.id, outgoingTarget != nil else { return }
-                    withAnimation(.smooth(duration: 0.32), completionCriteria: .removed) {
+                    withAnimation(ClaudeMotion.smooth, completionCriteria: .removed) {
                         outgoingInFlight = true
                     } completion: {
                         finishOutgoingBubble(outgoing.id)
@@ -722,7 +724,7 @@ struct ClaudeChatView: View {
                         accessibilityLabel: store.isIncognito ? "关闭无痕模式" : "开启无痕模式"
                     ) {
                         ClaudeHaptics.impact()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(ClaudeMotion.snappy) {
                             store.toggleIncognito()
                         }
                     } label: {
@@ -856,6 +858,7 @@ struct ClaudeChatView: View {
                     outgoingTarget = frame
                 } : nil
             )
+            .equatable()
             .opacity(outgoing != nil && message.id == lastAssistantId ? 0 : 1)
             .id(message.id)
         }
@@ -957,7 +960,7 @@ struct ClaudeChatView: View {
         )
         .onChange(of: store.messages.count) { _, _ in
             guard autoScrollEnabled, store.isStreaming, editingMessage == nil, followsLatest, !isReadingWithGesture else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                 transcriptPosition.scrollTo(edge: .bottom)
             }
         }
@@ -1163,7 +1166,7 @@ struct ClaudeUserBubble: View {
 
                     Button {
                         ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                             isExpanded.toggle()
                         }
                     } label: {
@@ -1272,7 +1275,7 @@ private struct CollapsibleUserTextLayout: Layout {
     }
 }
 
-struct ClaudeMessageRow: View {
+struct ClaudeMessageRow: View, Equatable {
     let message: ClaudeChatMessage
     let isLastAssistant: Bool
     var isPreview = false
@@ -1288,6 +1291,16 @@ struct ClaudeMessageRow: View {
 
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func == (lhs: ClaudeMessageRow, rhs: ClaudeMessageRow) -> Bool {
+        lhs.message == rhs.message &&
+        lhs.isLastAssistant == rhs.isLastAssistant &&
+        lhs.isPreview == rhs.isPreview &&
+        lhs.bodySize == rhs.bodySize &&
+        lhs.fontScale == rhs.fontScale &&
+        (lhs.onEdit != nil) == (rhs.onEdit != nil) &&
+        (lhs.outgoingFrame != nil) == (rhs.outgoingFrame != nil)
+    }
 
     var body: some View {
         if message.role == .user {
@@ -1332,8 +1345,10 @@ struct ClaudeMessageRow: View {
 
                 if !isPreview && !message.isStreaming && !message.content.isEmpty {
                     actionRow
+                        .transition(.opacity.combined(with: .offset(y: 4)))
                 }
             }
+            .animation(ClaudeMotion.resolve(ClaudeMotion.gentle, reduceMotion: reduceMotion), value: message.isStreaming)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -1415,11 +1430,11 @@ struct ClaudeMessageRow: View {
         return HStack(spacing: 16) {
             Button {
                 UIPasteboard.general.string = message.content
-                ClaudeHaptics.impact()
-                withAnimation(.snappy) { copied = true }
+                ClaudeHaptics.soft()
+                withAnimation(ClaudeMotion.quick) { copied = true }
                 Task {
                     try? await Task.sleep(for: .seconds(1.5))
-                    withAnimation(.snappy) { copied = false }
+                    withAnimation(ClaudeMotion.quick) { copied = false }
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -1433,7 +1448,7 @@ struct ClaudeMessageRow: View {
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePressIcon)
             .accessibilityLabel("复制回复")
 
             if isLastAssistant {
@@ -1443,12 +1458,12 @@ struct ClaudeMessageRow: View {
                         .padding(.vertical, 4)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePressIcon)
                 .accessibilityLabel("重新生成")
             }
             if !sources.isEmpty {
                 Button {
-                    ClaudeHaptics.impact()
+                    ClaudeHaptics.soft()
                     onDetails(.sources)
                 } label: {
                     HStack(spacing: 4) {
@@ -1465,7 +1480,7 @@ struct ClaudeMessageRow: View {
                     .frame(minHeight: 28)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
             }
         }
         .padding(.top, 2)
@@ -1552,7 +1567,7 @@ struct ClaudeActivityRow: View {
             .foregroundStyle(ClaudePalette.secondaryInk)
             .frame(minHeight: 32)
             .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: title)
+            .animation(reduceMotion ? nil : ClaudeMotion.snappy, value: title)
         }
         .buttonStyle(.plain)
         .accessibilityHint(isRunning ? "打开思考摘要" : "打开思考过程")
@@ -1591,7 +1606,7 @@ private struct ClaudeResponseDetailsSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
                         .background(ClaudePalette.surface, in: .rect(cornerRadius: 22))
-                        .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(ClaudePalette.border, lineWidth: 0.5) }
+                        .overlay { RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(ClaudePalette.border, lineWidth: 0.5) }
                 }
                 if !message.sourceLinks.isEmpty {
                     sectionLabel("输出")
@@ -1637,7 +1652,7 @@ private struct ClaudeResponseDetailsSheet: View {
                 summaryRow("思考中…", continuing: false, waiting: true)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: items)
+        .animation(reduceMotion ? nil : ClaudeMotion.snappy, value: items)
     }
 
     private func summaryRow(_ text: String, continuing: Bool, waiting: Bool) -> some View {
@@ -1905,6 +1920,7 @@ private struct ClaudeIncognitoInfoSheet: View {
             }
         }
         .presentationDetents([.height(370)])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)
     }

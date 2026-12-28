@@ -111,7 +111,7 @@ struct CodeDiffSheet: View {
                             .background(isSelected ? BoardTheme.accent.opacity(0.08) : Color.clear)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                         if index + 1 < diff.files.count {
                             ClaudeDivider(leading: 14, trailing: 14)
                         }

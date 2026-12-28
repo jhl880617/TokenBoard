@@ -10,6 +10,7 @@ struct CodeSessionView: View {
     var onOpenSession: ((String) -> Void)? = nil
     /// 页面容器忽略了顶部安全区（与聊天页一致），内容要自己让出状态栏与顶栏。
     var topInset: CGFloat = 0
+    var waitForPushTransition: (@MainActor () async -> Void)? = nil
 
     @AppStorage(ClaudeFeaturePreference.autoScrollKey) private var autoScrollEnabled = true
     @AppStorage(ClaudeConversationFontSize.preferenceKey) private var conversationFontSizeRaw = ClaudeConversationFontSize.standard.rawValue
@@ -76,13 +77,15 @@ struct CodeSessionView: View {
         sessionID: String,
         goBack: @escaping () -> Void,
         onOpenSession: ((String) -> Void)? = nil,
-        topInset: CGFloat = 0
+        topInset: CGFloat = 0,
+        waitForPushTransition: (@MainActor () async -> Void)? = nil
     ) {
         self.store = store
         self.sessionID = sessionID
         self.goBack = goBack
         self.onOpenSession = onOpenSession
         self.topInset = topInset
+        self.waitForPushTransition = waitForPushTransition
         let initialLimit = (store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty)
             ? CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             : 6
@@ -287,7 +290,7 @@ struct CodeSessionView: View {
             guard newID != nil, oldID != newID else { return }
             guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
             if transcriptLanded && oldID != nil && session?.running == true {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
                 }
             } else if scrollRuntime.needsBottomPin || !transcriptLanded {
@@ -324,7 +327,7 @@ struct CodeSessionView: View {
         .overlay {
             if store.isRunningGitAction {
                 CodeActionScrim()
-                    .animation(.easeInOut(duration: 0.2), value: store.isRunningGitAction)
+                    .animation(ClaudeMotion.snappy, value: store.isRunningGitAction)
             }
         }
         .overlay(alignment: .top) {
@@ -404,8 +407,10 @@ struct CodeSessionView: View {
                 await settleToBottom(proxy)
                 guard !Task.isCancelled else { return }
                 revealTranscriptImmediately()
+                await waitForPushTransition?()
+                guard !Task.isCancelled else { return }
             }
-            await store.openSession(sessionID)
+            await store.openSession(sessionID, beforeCommit: hasCache ? nil : waitForPushTransition)
             guard !Task.isCancelled else { return }
             if historyWindow == nil {
                 let updatedLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
@@ -538,7 +543,7 @@ struct CodeSessionView: View {
             Button {
                 ClaudeHaptics.impact()
                 isSearchFocused = false
-                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                     showsSearchBar = false
                     searchQuery = ""
                     searchMatchIndex = 0
@@ -557,12 +562,7 @@ struct CodeSessionView: View {
             .accessibilityLabel("关闭查找")
         }
         .padding(.leading, 12)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(ClaudePalette.border.opacity(0.6), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 
     private func observeSearch(needle: String, proxy: ScrollViewProxy) async {
@@ -614,7 +614,7 @@ struct CodeSessionView: View {
             await Task.yield()
             guard store.activeSession?.id == sessionID, scrollRuntime.navigationRevision == navigation,
                   activeSearchGroupID == target.id, showsSearchBar else { return }
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                 proxy.scrollTo(target.id, anchor: .center)
             }
         }
@@ -664,7 +664,7 @@ struct CodeSessionView: View {
         followsLatest = true
         isReadingWithGesture = false
         if animated && !reduceMotion {
-            withAnimation(.easeOut(duration: 0.24)) {
+            withAnimation(ClaudeMotion.quick) {
                 proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
             }
             try? await Task.sleep(nanoseconds: 260_000_000)
@@ -768,6 +768,7 @@ struct CodeSessionView: View {
                 }
             }
             .presentationDetents(ClaudeResponseDetailsKind.thinking.detents)
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -843,6 +844,7 @@ struct CodeSessionView: View {
                 initialCwd: session?.cwd
             ) { createdSessionID = $0 }
             .presentationDetents([.large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.canvas)
         }
@@ -866,6 +868,7 @@ struct CodeSessionView: View {
                 }
             )
             .presentationDetents([.medium, .large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.visible)
             .presentationBackground(ClaudePalette.canvas)
         }

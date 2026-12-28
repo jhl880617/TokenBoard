@@ -62,7 +62,7 @@ struct CodeActionLoadingOverlay: View {
                 .padding(.horizontal, 20)
         }
         .allowsHitTesting(showsScrim && isBusy)
-        .animation(.easeInOut(duration: 0.2), value: isBusy)
+        .animation(ClaudeMotion.snappy, value: isBusy)
     }
 }
 
@@ -254,6 +254,7 @@ struct CodeGitControlsSheet: View {
             Text("支持 GitHub PR 链接或 #编号。")
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.visible)
         .presentationBackground(ClaudePalette.groupedBackground)
     }
@@ -281,7 +282,7 @@ struct CodeGitControlsSheet: View {
                     .background(ClaudePalette.surface, in: Circle())
                     .overlay(Circle().stroke(ClaudePalette.border, lineWidth: 0.75))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .accessibilityLabel("关闭 Git 控件")
         }
         .padding(.horizontal, 2)
@@ -322,7 +323,7 @@ struct CodeGitControlsSheet: View {
             .padding(.vertical, 13)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
         .disabled(!enabled)
     }
 
@@ -382,7 +383,7 @@ struct CodeGitBranchesView: View {
                             ClaudeGlyph.cancelCircle.sized(ClaudeGlyph.Size.text)
                                 .foregroundStyle(ClaudePalette.tertiaryInk)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -482,7 +483,7 @@ struct CodeGitBranchesView: View {
                                 .padding(.vertical, 11)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.claudePress)
                             if index + 1 < filteredRefs.count {
                                 ClaudeDivider(leading: 14, trailing: 14)
                             }
@@ -544,7 +545,7 @@ struct CodeGitBranchesView: View {
             .background(ClaudePalette.surface, in: Capsule())
             .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
         .disabled(busyMessage != nil)
     }
 

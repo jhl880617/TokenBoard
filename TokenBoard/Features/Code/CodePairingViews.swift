@@ -58,7 +58,7 @@ struct CodeLinkPairingSheet: View {
                                     .stroke(ClaudePalette.border, lineWidth: 0.5)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
 
                     Button {
                         submit()
@@ -72,7 +72,7 @@ struct CodeLinkPairingSheet: View {
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .disabled(!hasDraft)
                 }
 
@@ -211,7 +211,7 @@ struct CodeQRScannerSheet: View {
                         .glassEffect(.regular.interactive(), in: .capsule)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .padding(.bottom, 34)
             }
         }
@@ -231,7 +231,7 @@ struct CodeQRScannerSheet: View {
                         .glassEffect(.regular.interactive(), in: .circle)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .accessibilityLabel("关闭扫码")
 
                 Spacer()
@@ -248,7 +248,7 @@ struct CodeQRScannerSheet: View {
                             .glassEffect(.regular.interactive(), in: .circle)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
                 }
             }
@@ -289,7 +289,7 @@ struct CodeQRScannerSheet: View {
                         .frame(width: 220, height: 46)
                         .background(BoardTheme.accent, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
 
                 if showsSettingsButton, let url = URL(string: UIApplication.openSettingsURLString) {
                     Button("前往系统设置开启权限") {
@@ -389,7 +389,7 @@ struct GenericQRScannerSheet: View {
                             .glassEffect(.regular.interactive(), in: .circle)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.claudePress)
                     .accessibilityLabel("关闭扫码")
 
                     Spacer()
@@ -406,7 +406,7 @@ struct GenericQRScannerSheet: View {
                                 .glassEffect(.regular.interactive(), in: .circle)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.claudePress)
                         .accessibilityLabel(torchOn ? "关闭手电筒" : "打开手电筒")
                     }
                 }
@@ -568,7 +568,7 @@ struct CodePairingActions: View {
                 .frame(maxWidth: .infinity, minHeight: 50)
                 .background(BoardTheme.accent, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
 
             Button {
                 ClaudeHaptics.impact()
@@ -587,7 +587,7 @@ struct CodePairingActions: View {
                     Capsule().strokeBorder(ClaudePalette.border, lineWidth: 0.6)
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
         }
     }
 }

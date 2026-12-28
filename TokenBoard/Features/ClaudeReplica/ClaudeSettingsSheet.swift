@@ -397,7 +397,7 @@ private struct ClaudeAppearancePreview: View {
         .frame(height: 72)
         .clipShape(.rect(cornerRadius: 14))
         .overlay {
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(selected ? BoardTheme.accent : ClaudePalette.separator, lineWidth: selected ? 2 : 0.5)
         }
         .accessibilityHidden(true)
@@ -924,7 +924,7 @@ private struct ClaudeDockTabsPage: View {
         let target = index + offset
         guard order.indices.contains(index), order.indices.contains(target) else { return }
         ClaudeHaptics.impact()
-        withAnimation(.snappy(duration: 0.18)) {
+        withAnimation(ClaudeMotion.snappy) {
             order.swapAt(index, target)
         }
         orderRaw = order.map(\.rawValue).joined(separator: ",")
@@ -1015,6 +1015,7 @@ struct ClaudeConnectorsPage: View {
             CodeLinkPairingSheet(onPaired: applyImportedPairing)
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -1040,7 +1041,7 @@ struct ClaudeConnectorsPage: View {
             VStack(spacing: 0) {
                 Button {
                     ClaudeHaptics.impact()
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(ClaudeMotion.snappy) {
                         showsAdvancedRoutes.toggle()
                     }
                 } label: {
@@ -1830,7 +1831,7 @@ private struct ClaudeStoragePage: View {
                         }
                     }
                     .frame(height: 10)
-                    .animation(.smooth(duration: 0.28), value: usageRatio)
+                    .animation(ClaudeMotion.smooth, value: usageRatio)
                 }
                 .padding(.horizontal, 6)
 

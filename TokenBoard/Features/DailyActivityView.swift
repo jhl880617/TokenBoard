@@ -356,6 +356,7 @@ struct MonthlyUsageView: View {
             )
             .environment(\.colorScheme, colorScheme)
             .presentationDetents([.large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }

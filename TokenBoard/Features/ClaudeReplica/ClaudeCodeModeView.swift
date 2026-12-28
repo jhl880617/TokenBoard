@@ -348,6 +348,7 @@ struct ClaudeCodeModeView: View {
             CodeLinkPairingSheet { _ in handleGatewayPaired() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -355,6 +356,7 @@ struct ClaudeCodeModeView: View {
             T3PairingSheet { codeStore.notifyConfigurationChanged() }
                 .environment(\.colorScheme, colorScheme)
                 .presentationDetents([.medium, .large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -479,18 +481,21 @@ struct ClaudeCodeModeView: View {
         .sheet(isPresented: $showsArchived) {
             CodeArchivedSheet(store: codeStore)
                 .presentationDetents([.large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsScheduledTasks) {
             CodeScheduledTasksSheet(store: codeStore)
                 .presentationDetents([.large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
         .sheet(isPresented: $showsWorkflows) {
             CodeWorkflowsSheet(store: codeStore)
                 .presentationDetents([.large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -502,6 +507,7 @@ struct ClaudeCodeModeView: View {
         .sheet(isPresented: $showsProjects) {
             CodeProjectsSheet(store: codeStore)
                 .presentationDetents([.large])
+                .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -516,6 +522,7 @@ struct ClaudeCodeModeView: View {
                 initialProjectID: projectFilter
             ) { createdSessionID = $0 }
             .presentationDetents([.large])
+            .presentationCornerRadius(ClaudeRadius.sheet)
             .presentationDragIndicator(.hidden)
             .presentationBackground(ClaudePalette.groupedBackground)
         }
@@ -1024,7 +1031,7 @@ struct ClaudeCodeModeView: View {
     private func emptyProjectsToggleChip(expanded: Bool, hiddenCount: Int) -> some View {
         Button {
             ClaudeHaptics.impact()
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                 showsEmptyProjects.toggle()
             }
         } label: {
@@ -1061,7 +1068,7 @@ struct ClaudeCodeModeView: View {
         return Button {
             guard !selected else { return }
             ClaudeHaptics.impact()
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                 projectFilter = id
             }
         } label: {
@@ -1224,7 +1231,7 @@ struct ClaudeCodeModeView: View {
         Button {
             guard group.collapsible, batchID == nil else { return }
             ClaudeHaptics.impact()
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(ClaudeMotion.snappy) {
                 if expanded {
                     if selectingSessions { selectedSessions.subtract(group.sessions.map(\.id)) }
                     if group.id == "pinned" {
@@ -1766,7 +1773,7 @@ struct ClaudeCodeModeView: View {
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                     if actionToast == message {
                         actionToast = nil
                     }

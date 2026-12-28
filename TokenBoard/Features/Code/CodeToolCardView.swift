@@ -22,7 +22,7 @@ struct CodeToolCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 ClaudeHaptics.impact()
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(ClaudeMotion.snappy) {
                     expanded.toggle()
                 }
             } label: {

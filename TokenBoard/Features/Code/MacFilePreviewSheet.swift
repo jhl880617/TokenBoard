@@ -146,7 +146,7 @@ struct MacFilePreviewSheet: View {
             if canToggleSource {
                 Button {
                     ClaudeHaptics.selection()
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    withAnimation(ClaudeMotion.snappy) {
                         showsRawSource.toggle()
                     }
                 } label: {
@@ -196,12 +196,12 @@ struct MacFilePreviewSheet: View {
     }
 
     private func showSaveToast(_ message: String, isError: Bool) {
-        withAnimation(.snappy(duration: 0.22)) {
+        withAnimation(ClaudeMotion.snappy) {
             saveToast = (message, isError)
         }
         Task {
             try? await Task.sleep(for: .seconds(2.0))
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(ClaudeMotion.quick) {
                 if saveToast?.message == message { saveToast = nil }
             }
         }

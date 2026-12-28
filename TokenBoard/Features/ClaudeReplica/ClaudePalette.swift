@@ -56,11 +56,44 @@ enum ClaudePalette {
     }
 }
 
-/// 全 App 统一物理弹簧动效参数（消除零散定长 easeInOut 带来的网页感）。
+/// 全 App 统一圆角阶梯（全部配合 `style: .continuous` 使用，消除零散圆角魔数）。
+enum ClaudeRadius {
+    /// 微型角标、行内缩略图
+    static let xs: CGFloat = 8
+    /// 代码块、行内提示卡、横幅、菜单项
+    static let sm: CGFloat = 12
+    /// 分组行、次级卡片、表单控件
+    static let md: CGFloat = 16
+    /// 重点卡片、项目卡、会话列表卡
+    static let lg: CGFloat = 22
+    /// 顶层 `boardCard` / `claudeCard` 容器
+    static let card: CGFloat = 26
+    /// 底部悬浮输入框玻璃胶囊
+    static let composer: CGFloat = 27
+    /// Sheet 弹窗统一顶部圆角
+    static let sheet: CGFloat = 28
+    /// 屏幕边缘推拉手势遮罩圆角（严格保持 56pt）
+    static let pane: CGFloat = 56
+}
+
+/// 全 App 统一物理弹簧动效参数（消除零散定长 easeInOut 带来的网页感，支持可打断与速度继承）。
 enum ClaudeMotion {
+    /// 轻快微交互：按压反馈、复制成功、角标/图标切换
     static let quick = Animation.spring(response: 0.24, dampingFraction: 0.86)
+    /// 干脆折叠/切换：工具卡展开、搜索条显隐、胶囊切换、错误条
+    static let snappy = Animation.spring(response: 0.22, dampingFraction: 0.88)
+    /// 标准布局过渡：输入框展开、页面/模式切换、内容重组
     static let standard = Animation.spring(response: 0.32, dampingFraction: 0.86)
+    /// 柔和容器过渡：大面板、进度条、Sheet 内容、模态切换
+    static let smooth = Animation.spring(response: 0.36, dampingFraction: 0.90)
+    /// 手势跟随释放：侧栏抽屉、边缘返回、下拉关闭
     static let interactive = Animation.interactiveSpring(response: 0.30, dampingFraction: 0.84)
+    /// 极轻内容浮现：流式正文完成操作栏、辅助提示淡入
+    static let gentle = Animation.spring(response: 0.28, dampingFraction: 0.94)
+
+    static func resolve(_ animation: Animation, reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : animation
+    }
 }
 
 /// 轻量化物理按压反馈（替代无反馈的 `.plain`，保留液态玻璃原生手感）。
@@ -72,19 +105,42 @@ struct ClaudePressButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? 0.84 : 1)
-            .animation(reduceMotion ? nil : ClaudeMotion.quick, value: configuration.isPressed)
+            .animation(ClaudeMotion.resolve(ClaudeMotion.quick, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }
 
-/// 分组设置行原生按压高亮（对标 iOS 26 / Claude 设置页的即时触控高亮反馈，不缩放卡片）。
+/// 分组设置行 / 列表行原生按压高亮（对标 iOS 26 / Claude 列表行的即时触控高亮反馈，不缩放卡片）。
 struct ClaudeSettingsRowButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var cornerRadius: CGFloat = 0
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(configuration.isPressed ? ClaudePalette.ink.opacity(0.065) : Color.clear)
+            .background {
+                let fill = configuration.isPressed ? ClaudePalette.ink.opacity(0.065) : Color.clear
+                if cornerRadius > 0 {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill)
+                } else {
+                    fill
+                }
+            }
             .animation(
-                configuration.isPressed ? .linear(duration: 0.04) : .easeOut(duration: 0.16),
+                reduceMotion ? nil : (configuration.isPressed ? .linear(duration: 0.04) : ClaudeMotion.quick),
                 value: configuration.isPressed
             )
+    }
+}
+
+extension ButtonStyle where Self == ClaudePressButtonStyle {
+    static var claudePress: ClaudePressButtonStyle { ClaudePressButtonStyle(scale: 0.96) }
+    static var claudePressSubtle: ClaudePressButtonStyle { ClaudePressButtonStyle(scale: 0.98) }
+    static var claudePressIcon: ClaudePressButtonStyle { ClaudePressButtonStyle(scale: 0.92) }
+}
+
+extension ButtonStyle where Self == ClaudeSettingsRowButtonStyle {
+    static var claudeRow: ClaudeSettingsRowButtonStyle { ClaudeSettingsRowButtonStyle() }
+    static func claudeRow(cornerRadius: CGFloat) -> ClaudeSettingsRowButtonStyle {
+        ClaudeSettingsRowButtonStyle(cornerRadius: cornerRadius)
     }
 }
 
@@ -135,8 +191,21 @@ enum ClaudeProjectColor: String, CaseIterable, Identifiable, Codable, Sendable {
 enum ClaudeHaptics {
     static let preferenceKey = "chatHapticsEnabled"
 
+    private static let softGenerator = UIImpactFeedbackGenerator(style: .soft)
+    private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let notificationGenerator = UINotificationFeedbackGenerator()
+
     private static var enabled: Bool {
         UserDefaults.standard.object(forKey: preferenceKey) as? Bool ?? true
+    }
+
+    static func prepare() {
+        guard enabled else { return }
+        lightGenerator.prepare()
+        softGenerator.prepare()
+        selectionGenerator.prepare()
     }
 
     static func impact() {
@@ -146,22 +215,53 @@ enum ClaudeHaptics {
             print("tokenboard.haptic.impact")
         }
         #endif
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        lightGenerator.impactOccurred()
+        lightGenerator.prepare()
+    }
+
+    /// 极轻触感：展开折叠、复制、轻辅助操作。
+    static func soft(intensity: CGFloat = 0.65) {
+        guard enabled else { return }
+        softGenerator.impactOccurred(intensity: intensity)
+        softGenerator.prepare()
+    }
+
+    /// 中等确认触感：发送消息、主按钮确认、审批提交。
+    static func medium(intensity: CGFloat = 0.85) {
+        guard enabled else { return }
+        mediumGenerator.impactOccurred(intensity: intensity)
+        mediumGenerator.prepare()
+    }
+
+    /// 流式输出节拍触感：首 token 到达与回复完成时的微弱呼吸震动。
+    static func streamTick() {
+        guard enabled else { return }
+        softGenerator.impactOccurred(intensity: 0.42)
+        softGenerator.prepare()
     }
 
     static func selection() {
         guard enabled else { return }
-        UISelectionFeedbackGenerator().selectionChanged()
+        selectionGenerator.selectionChanged()
+        selectionGenerator.prepare()
     }
 
     static func success() {
         guard enabled else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        notificationGenerator.notificationOccurred(.success)
+        notificationGenerator.prepare()
+    }
+
+    static func warning() {
+        guard enabled else { return }
+        notificationGenerator.notificationOccurred(.warning)
+        notificationGenerator.prepare()
     }
 
     static func error() {
         guard enabled else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        notificationGenerator.notificationOccurred(.error)
+        notificationGenerator.prepare()
     }
 }
 
@@ -299,6 +399,19 @@ extension View {
     func claudeCard(padded: Bool = false) -> some View {
         frame(maxWidth: .infinity)
             .modifier(CardSurface(padded: padded))
+    }
+
+    /// 全 App 统一的 Sheet 呈现规格：一致的连续圆角、背景色与拖拽指示条策略。
+    func tokenBoardSheet(
+        detents: Set<PresentationDetent> = [.medium, .large],
+        dragIndicator: Visibility = .hidden,
+        background: Color = ClaudePalette.canvas
+    ) -> some View {
+        self
+            .presentationDetents(detents)
+            .presentationDragIndicator(dragIndicator)
+            .presentationCornerRadius(ClaudeRadius.sheet)
+            .presentationBackground(background)
     }
 
     @ViewBuilder
@@ -552,8 +665,8 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
                 let selected = selection == option
                 Button {
                     guard selection != option else { return }
-                    ClaudeHaptics.impact()
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                    ClaudeHaptics.selection()
+                    withAnimation(ClaudeMotion.resolve(ClaudeMotion.snappy, reduceMotion: reduceMotion)) {
                         selection = option
                     }
                 } label: {
@@ -1023,7 +1136,7 @@ struct ClaudeTopHeaderBackdrop: View {
 }
 
 struct ClaudeResponseActionIcon: View {
-    enum Action {
+    enum Action: Hashable {
         case copy
         case checked
         case regenerate
@@ -1031,12 +1144,14 @@ struct ClaudeResponseActionIcon: View {
 
     let action: Action
     var size: CGFloat = 15
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
+        ZStack {
             switch action {
             case .copy:
                 ClaudeGlyph.copy.image.resizable().scaledToFit()
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
             case .checked:
                 Path { path in
                     path.move(to: CGPoint(x: size * 0.2, y: size * 0.51))
@@ -1044,11 +1159,14 @@ struct ClaudeResponseActionIcon: View {
                     path.addLine(to: CGPoint(x: size * 0.81, y: size * 0.29))
                 }
                 .stroke(style: line)
+                .transition(.scale(scale: 0.72).combined(with: .opacity))
             case .regenerate:
                 ClaudeGlyph.regenerate.image.resizable().scaledToFit()
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
             }
         }
         .frame(width: size, height: size)
+        .animation(ClaudeMotion.resolve(ClaudeMotion.quick, reduceMotion: reduceMotion), value: action)
         .accessibilityHidden(true)
     }
 

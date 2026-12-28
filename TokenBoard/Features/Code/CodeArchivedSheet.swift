@@ -83,7 +83,7 @@ struct CodeArchivedSheet: View {
                     .font(BoardFont.sans(13, weight: .medium))
                     .foregroundStyle(BoardTheme.accent)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.claudePress)
             .disabled(restoring != nil)
         }
         .padding(.horizontal, 9)

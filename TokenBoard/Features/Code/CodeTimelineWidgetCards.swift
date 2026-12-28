@@ -324,7 +324,7 @@ struct CodeNoticeRichRow: View {
                 Button {
                     guard item.compactionSummary != nil else { return }
                     ClaudeHaptics.selection()
-                    withAnimation(.snappy(duration: 0.2)) { showsSummary.toggle() }
+                    withAnimation(ClaudeMotion.snappy) { showsSummary.toggle() }
                 } label: {
                     HStack(spacing: 8) {
                         ClaudeDivider()

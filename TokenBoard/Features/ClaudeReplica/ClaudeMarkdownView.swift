@@ -269,8 +269,8 @@ private struct ClaudeCodeBlockCard: View {
                 .lineLimit(1)
                 Spacer()
                 Button {
-                    ClaudeHaptics.impact()
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                    ClaudeHaptics.soft()
+                    withAnimation(ClaudeMotion.resolve(ClaudeMotion.snappy, reduceMotion: reduceMotion)) {
                         wrapLines.toggle()
                     }
                 } label: {
@@ -285,16 +285,16 @@ private struct ClaudeCodeBlockCard: View {
                         )
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
                 .accessibilityLabel(wrapLines ? "切换为横向滚动" : "切换为自动换行")
 
                 Button {
                     UIPasteboard.general.string = code
-                    ClaudeHaptics.impact()
-                    withAnimation(.snappy) { copied = true }
+                    ClaudeHaptics.soft()
+                    withAnimation(ClaudeMotion.quick) { copied = true }
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
-                        withAnimation(.snappy) { copied = false }
+                        withAnimation(ClaudeMotion.quick) { copied = false }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -307,7 +307,7 @@ private struct ClaudeCodeBlockCard: View {
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.claudePress)
             }
             .padding(.leading, 12)
             .padding(.trailing, 8)
@@ -351,7 +351,7 @@ private struct ClaudeCodeBlockCard: View {
                     .frame(height: 0.5)
                 Button {
                     ClaudeHaptics.impact()
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                         isExpanded.toggle()
                     }
                 } label: {
@@ -1499,7 +1499,7 @@ private struct ClaudeDetailsBlockCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 ClaudeHaptics.selection()
-                withAnimation(.easeInOut(duration: 0.18)) {
+                withAnimation(ClaudeMotion.snappy) {
                     isExpanded.toggle()
                 }
             } label: {

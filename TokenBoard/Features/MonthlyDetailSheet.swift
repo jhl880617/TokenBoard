@@ -245,7 +245,7 @@ struct MonthlyDetailSheet: View {
         Button {
             guard let target else { return }
             ClaudeHaptics.impact()
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+            withAnimation(reduceMotion ? nil : ClaudeMotion.snappy) {
                 currentMonthID = target.id
             }
         } label: {
