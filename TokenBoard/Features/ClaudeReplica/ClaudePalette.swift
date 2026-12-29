@@ -1113,7 +1113,7 @@ struct ClaudeGhostIcon: View {
 /// 顶栏叠在安全区内，对话滚动区则从屏幕顶端开始。安全区高度只在滚动区和遮罩中计入一次。
 enum ClaudeTranscriptLayout {
     static let toolbarHeight: CGFloat = 54
-    static let fadeEnd: CGFloat = 96
+    static let fadeEnd: CGFloat = 68
     static let searchButtonSize: CGFloat = 44
 
     static func contentTop(topInset: CGFloat, showsSearchBar: Bool = false) -> CGFloat {

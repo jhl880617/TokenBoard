@@ -47,10 +47,10 @@ struct ClaudeProgressiveHeaderBlur: View {
                 LinearGradient(
                     stops: [
                         .init(color: ClaudePalette.canvas.opacity(1.0), location: 0.0),
-                        .init(color: ClaudePalette.canvas.opacity(0.98), location: 0.56),
-                        .init(color: ClaudePalette.canvas.opacity(0.90), location: 0.72),
-                        .init(color: ClaudePalette.canvas.opacity(0.56), location: 0.84),
-                        .init(color: ClaudePalette.canvas.opacity(0.20), location: 0.93),
+                        .init(color: ClaudePalette.canvas.opacity(1.0), location: 0.50),
+                        .init(color: ClaudePalette.canvas.opacity(0.94), location: 0.72),
+                        .init(color: ClaudePalette.canvas.opacity(0.52), location: 0.86),
+                        .init(color: ClaudePalette.canvas.opacity(0.16), location: 0.94),
                         .init(color: ClaudePalette.canvas.opacity(0.0), location: 1.0)
                     ],
                     startPoint: .top,
