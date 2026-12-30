@@ -59,7 +59,6 @@ struct ClaudeChatView: View {
     @State private var greetingText = ClaudeChatView.nextGreeting()
     @State private var pendingAttachments: [ClaudeChatAttachment] = []
     @State private var isImportingPhotos = false
-    @State private var attachmentRequest: ComposerAttachmentSource?
     @State private var showsCamera = false
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
@@ -103,6 +102,7 @@ struct ClaudeChatView: View {
                 Color.clear
                     .sheet(item: $previewPath) { target in
                         MacFilePreviewSheet(path: target.path)
+                            .presentationCornerRadius(ClaudeRadius.sheet)
                             .presentationDragIndicator(.visible)
                     }
             }
@@ -147,18 +147,15 @@ struct ClaudeChatView: View {
             }
         }
         .onChange(of: store.welcomeVisit) { _, _ in
-            attachmentRequest = nil
             greetingText = Self.nextGreeting(excluding: greetingText)
             cancelEditing()
             pendingAttachments.removeAll()
         }
         .onChange(of: store.isIncognito) { _, _ in
-            attachmentRequest = nil
             cancelEditing()
             pendingAttachments.removeAll()
         }
         .onChange(of: store.activeSessionId) { _, _ in
-            attachmentRequest = nil
             pendingAttachments.removeAll()
         }
         .onChange(of: store.failedEditID) { _, id in
@@ -204,6 +201,7 @@ struct ClaudeChatView: View {
                             }
                         }
                 }
+                .presentationCornerRadius(ClaudeRadius.sheet)
             }
         }
         .sheet(isPresented: $showsCamera) {
@@ -211,14 +209,6 @@ struct ClaudeChatView: View {
                 importPhoto(image)
             }
             .ignoresSafeArea()
-        }
-        .attachmentPresentation($attachmentRequest) { source in
-            guard !store.isStreaming, !isImportingPhotos else { return }
-            switch source {
-            case .camera: openCameraIfAuthorized()
-            case .photos: showsPhotoPicker = true
-            case .files: showsFileImporter = true
-            }
         }
         .photosPicker(
             isPresented: $showsPhotoPicker,
@@ -382,7 +372,8 @@ struct ClaudeChatView: View {
                 isStreaming: store.isStreaming,
                 allowsSending: store.canSubmit && !isImportingPhotos,
                 hasAttachments: hasChatAttachments,
-                additionalInputActions: editingMessage == nil ? AnyView(chatAttachmentActions) : nil,
+                additionalInputActions: editingMessage == nil ? chatAttachmentActions : nil,
+                menuSessionID: store.activeSessionId,
                 forceExpanded: debugForceExpanded || hasChatAttachments,
                 modelLabel: store.modelDisplayName,
                 thinkingLabel: store.thinkingEffort.title,
@@ -472,31 +463,23 @@ struct ClaudeChatView: View {
 
     // MARK: - Attachments
 
-    @ViewBuilder
-    private var chatAttachmentActions: some View {
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .camera
-        } label: {
-            Label("拍照", image: "CodeMenuCamera")
-        }
-        .disabled(store.isStreaming || isImportingPhotos || !UIImagePickerController.isSourceTypeAvailable(.camera))
-
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .photos
-        } label: {
-            Label("从相册选取", image: "CodeMenuPhoto")
-        }
-        .disabled(store.isStreaming || isImportingPhotos)
-
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .files
-        } label: {
-            Label("选择文件", image: "ClaudeIconFolder")
-        }
-        .disabled(store.isStreaming || isImportingPhotos)
+    private var chatAttachmentActions: [ComposerMenuItem] {
+        let enabled = !store.isStreaming && !isImportingPhotos
+        let cameraEnabled = enabled && UIImagePickerController.isSourceTypeAvailable(.camera)
+        return [
+            ComposerMenuItem(title: "拍照", image: "CodeMenuCamera", enabled: cameraEnabled) {
+                isComposerFocused = false
+                openCameraIfAuthorized()
+            },
+            ComposerMenuItem(title: "从相册选取", image: "CodeMenuPhoto", enabled: enabled) {
+                isComposerFocused = false
+                showsPhotoPicker = true
+            },
+            ComposerMenuItem(title: "选择文件", image: "ClaudeIconFolder", enabled: enabled) {
+                isComposerFocused = false
+                showsFileImporter = true
+            }
+        ]
     }
 
     private func fullPreviewImage(for item: ClaudeChatAttachment) -> UIImage? {

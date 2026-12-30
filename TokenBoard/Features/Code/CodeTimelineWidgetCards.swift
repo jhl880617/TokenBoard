@@ -111,6 +111,7 @@ struct CodeMcpAppCard: View {
                     }
                 }
             }
+            .presentationCornerRadius(ClaudeRadius.sheet)
         }
     }
 

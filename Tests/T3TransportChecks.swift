@@ -395,7 +395,21 @@ struct T3TransportChecks {
                                           attachments: [attachment], status: .sending)
         let missingJournal = try T3OutboxJournal.load(at: journal)
         precondition(missingJournal == nil)
+        // 草稿不参与重发，容器换路径后视频仍从应用持久目录读取。
+        let video = CodeAttachmentUpload(kind: "file", name: "clip.mov", mimeType: "video/quicktime",
+            dataBase64: "", previewData: Data([1, 2]), localFileURL: root.appendingPathComponent("TokenBoardDraftMedia/clip.mov"),
+            uploadState: .uploading)
+        try T3OutboxJournal.save([entry], drafts: ["other": [video], "third": [attachment]], at: journal)
+        let snapshot = try T3OutboxJournal.loadSnapshot(at: journal)!
+        precondition(snapshot.entries.count == 1 && snapshot.entries.first?.id == entry.id)
+        let restoredVideo = snapshot.drafts["other"]!.first!
+        precondition(restoredVideo.id == video.id && restoredVideo.uploadState == .idle)
+        precondition(restoredVideo.localFileURL == CodeAttachmentUpload.mediaDirectory.appendingPathComponent("clip.mov"))
+        precondition(restoredVideo.previewData == video.previewData && snapshot.drafts["third"]?.first?.uploadState == .uploaded)
+        precondition(snapshot.drafts["test-thread"] == nil)
         try T3OutboxJournal.save([entry], at: journal)
+        let legacySnapshot = try T3OutboxJournal.loadSnapshot(at: journal)!
+        precondition(legacySnapshot.drafts.isEmpty && legacySnapshot.entries.first?.id == entry.id)
         let first = FixtureSocket()
         let before = try await connect(first)
         let initial = T3MessageSubmission.payload(for: entry)!

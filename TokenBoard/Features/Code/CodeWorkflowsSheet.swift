@@ -102,6 +102,7 @@ struct CodeWorkflowsSheet: View {
                 set: { selectedRunID = $0?.value }
             )) { wrapped in
                 workflowDetailSheet(runID: wrapped.value)
+                .presentationCornerRadius(ClaudeRadius.sheet)
             }
         }
     }

@@ -696,6 +696,7 @@ struct CodeSessionView: View {
 
     var body: some View {
         chatWithPreviews
+            .statusBarHidden(false)
     }
 
     /// 半屏/全屏 sheet 与导入器。
@@ -862,9 +863,11 @@ struct CodeSessionView: View {
         }
         .sheet(isPresented: $showsDiff) {
             CodeDiffSheet(store: store)
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .sheet(isPresented: $showsScheduledTasks) {
             CodeScheduledTasksSheet(store: store)
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .sheet(isPresented: $showsSubagents) {
             CodeSubagentsSheet(
@@ -904,6 +907,7 @@ struct CodeSessionView: View {
                         }
                     }
             }
+            .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .environment(\.openURL, OpenURLAction { url in
             if let targetThreadId = ClaudePathLinker.threadID(from: url) {
@@ -937,6 +941,7 @@ struct CodeSessionView: View {
                         guard let root, store.activeSession?.cwd == root else { return false }
                         return store.addFileQuote(quote, sessionID: sessionID, version: version)
                     }
+                    .presentationCornerRadius(ClaudeRadius.sheet)
                     .presentationDragIndicator(.visible)
                 }
         }

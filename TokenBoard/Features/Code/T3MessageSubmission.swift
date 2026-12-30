@@ -59,6 +59,11 @@ enum T3MessageSubmission {
 
 /// Do not evict unacknowledged user messages as part of the disposable timeline cache.
 enum T3OutboxJournal {
+    struct Snapshot: Codable {
+        var entries: [CodePendingSubmission]
+        var drafts: [String: [CodeAttachmentUpload]]
+    }
+
     static func fileURL(scope: String) -> URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TokenBoardCodeOutbox", isDirectory: true)
@@ -66,14 +71,25 @@ enum T3OutboxJournal {
     }
 
     static func load(at url: URL) throws -> [CodePendingSubmission]? {
+        try loadSnapshot(at: url)?.entries
+    }
+
+    static func loadSnapshot(at url: URL) throws -> Snapshot? {
         do {
-            return try JSONDecoder().decode([CodePendingSubmission].self, from: Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            if let old = try? decoder.decode([CodePendingSubmission].self, from: data) {
+                return Snapshot(entries: old, drafts: [:])
+            }
+            return try decoder.decode(Snapshot.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
     }
 
-    static func save(_ entries: [CodePendingSubmission], at url: URL) throws {
+    static func save(_ entries: [CodePendingSubmission], drafts: [String: [CodeAttachmentUpload]] = [:], at url: URL) throws {
+        let data = drafts.isEmpty ? try JSONEncoder().encode(entries)
+            : try JSONEncoder().encode(Snapshot(entries: entries, drafts: drafts))
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         #if os(iOS)
@@ -81,9 +97,9 @@ enum T3OutboxJournal {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? protectedDirectory.setResourceValues(values)
-        try JSONEncoder().encode(entries).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
-        try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        try data.write(to: url, options: .atomic)
         #endif
     }
 }

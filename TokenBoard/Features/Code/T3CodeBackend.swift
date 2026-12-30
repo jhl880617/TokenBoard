@@ -128,6 +128,25 @@ struct CodeCommandOutputChunk: Sendable, Equatable {
     let running: Bool
 }
 
+private final class T3UploadProgress: NSObject, URLSessionTaskDelegate, Sendable {
+    let report: @Sendable (Int) -> Void
+    init(_ report: @escaping @Sendable (Int) -> Void) { self.report = report }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend total: Int64) {
+        guard total > 0 else { return }
+        let percent = min(100, totalBytesSent * 100 / total)
+        if percent != (totalBytesSent - bytesSent) * 100 / total { report(Int(percent)) }
+    }
+
+    // 上传地址只允许配对的同源端点，不跟随隧道登录页或跨域跳转。
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// 直接连 T3：把 CodeStore 需要的读写能力全部落到 T3 的 WebSocket 协议上。
 actor T3CodeBackend {
     static let shared = T3CodeBackend()
@@ -190,7 +209,7 @@ actor T3CodeBackend {
     private var queueReceipts: [String: (subscription: UUID, sequence: Int)] = [:]
     private var bulkTriageInProgress = false
 
-    /// 短连接 HTTP 会话：用于票据竞速、附件上传下载与历史分页，避免死连接长时间阻塞。
+    /// 短连接 HTTP 会话：用于票据竞速、附件下载与历史分页，避免死连接长时间阻塞。
     private static func makeHTTPSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 10
@@ -209,6 +228,16 @@ actor T3CodeBackend {
         configuration.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: configuration)
     }
+
+    private let uploadSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 90
+        config.timeoutIntervalForResource = 1800
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 2
+        config.allowsCellularAccess = true
+        return URLSession(configuration: config)
+    }()
 
     private var session: URLSession = T3CodeBackend.makeHTTPSession()
     private var wsSession: URLSession = T3CodeBackend.makeWebSocketSession()
@@ -4340,14 +4369,16 @@ actor T3CodeBackend {
         T3Settings.environmentId.isEmpty ? T3Settings.baseURLText : T3Settings.environmentId
     }
 
-    func uploadAttachment(_ attachment: CodeAttachmentUpload, expectedHost: String? = nil) async throws -> (attachmentId: String, sizeBytes: Int) {
+    func uploadAttachment(_ attachment: CodeAttachmentUpload, expectedHost: String? = nil,
+                          progress: @escaping @Sendable (Int) -> Void = { _ in }) async throws -> (attachmentId: String, sizeBytes: Int) {
         let host = expectedHost ?? pairedHostKey
         try await ensureConnected()
-        guard pairedHostKey == host, let source = client, let baseURL = activeBaseURL else {
+        guard pairedHostKey == host, activeHostKey == host, let baseURL = activeBaseURL else {
             throw T3CodeError.disconnected
         }
-        let uploaded = try await upload(attachment, baseURL: baseURL, expectedHost: host)
-        guard pairedHostKey == host, source === client else { throw T3CodeError.disconnected }
+        let uploaded = try await upload(attachment, baseURL: baseURL, expectedHost: host, progress: progress)
+        // 上传已得到同一主机确认，WebSocket 重连不应丢弃回执。
+        guard pairedHostKey == host else { throw T3CodeError.disconnected }
         guard let attachmentId = uploaded.t3String("id") else { throw T3CodeError.invalidResponse }
         let localSize = attachment.localFileURL.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
         let sizeBytes = uploaded.t3Int("sizeBytes") ?? localSize ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
@@ -4377,15 +4408,18 @@ actor T3CodeBackend {
         return resolved
     }
 
-    private func upload(_ attachment: CodeAttachmentUpload, baseURL: URL, expectedHost: String) async throws -> CodeJSONValue {
-        let data: Data
-        if let localURL = attachment.localFileURL, let fileData = try? Data(contentsOf: localURL) {
-            data = fileData
-        } else if let decoded = Data(base64Encoded: attachment.dataBase64) {
-            data = decoded
+    private func upload(_ attachment: CodeAttachmentUpload, baseURL: URL, expectedHost: String,
+                        progress: @escaping @Sendable (Int) -> Void) async throws -> CodeJSONValue {
+        let data: Data?
+        let size: Int
+        if let file = attachment.localFileURL {
+            size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            data = nil
         } else {
-            throw T3CodeError.invalidResponse
+            data = Data(base64Encoded: attachment.dataBase64)
+            size = data?.count ?? 0
         }
+        guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
         let isImage = attachment.kind == "image"
         let result = try await call(
             "attachments.createUploadUrl",
@@ -4393,7 +4427,7 @@ actor T3CodeBackend {
                 "type": .string(isImage ? "image" : "file"),
                 "name": .string(attachment.name),
                 "mimeType": .string(attachment.mimeType),
-                "sizeBytes": .int(data.count),
+                "sizeBytes": .int(size),
             ])
         )
         guard pairedHostKey == expectedHost, activeBaseURL == baseURL, !Task.isCancelled else {
@@ -4407,17 +4441,26 @@ actor T3CodeBackend {
         if let token = try? T3Settings.token() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = data
-        let (_, response) = try await session.data(for: request)
+        let delegate = T3UploadProgress(progress)
+        let response: URLResponse
+        if let file = attachment.localFileURL {
+            (_, response) = try await uploadSession.upload(for: request, fromFile: file, delegate: delegate)
+        } else if let data {
+            (_, response) = try await uploadSession.upload(for: request, from: data, delegate: delegate)
+        } else {
+            throw T3CodeError.invalidResponse
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "附件上传失败")
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let detail = code == 413 ? "上传通道限制了附件大小，请压缩后重试" : "附件上传失败（HTTP \(code)）"
+            throw T3CodeError.httpStatus(code, detail)
         }
         return .object([
             "type": .string(isImage ? "image" : "file"),
             "id": .string(attachmentId),
             "name": .string(attachment.name),
             "mimeType": .string(attachment.mimeType),
-            "sizeBytes": .int(data.count),
+            "sizeBytes": .int(size),
         ])
     }
 

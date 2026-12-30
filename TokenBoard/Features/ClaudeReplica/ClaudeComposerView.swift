@@ -1,24 +1,73 @@
 import SwiftUI
 import UIKit
 
-enum ComposerAttachmentSource {
-    case camera, photos, files
+struct ComposerMenuItem {
+    let title: String
+    let image: String
+    var enabled = true
+    var perform: @MainActor () -> Void
 }
 
-extension View {
-    // 等待系统菜单和键盘退出。切换会话或离开输入框时取消尚未执行的请求。
-    func attachmentPresentation(
-        _ request: Binding<ComposerAttachmentSource?>,
-        present: @escaping @MainActor (ComposerAttachmentSource) -> Void
-    ) -> some View {
-        task(id: request.wrappedValue) { @MainActor in
-            guard let source = request.wrappedValue else { return }
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard !Task.isCancelled, request.wrappedValue == source else { return }
-            request.wrappedValue = nil
-            present(source)
+// 按钮只安装一次菜单。每次展开时读取当前会话的动作，列表刷新不会重建已打开的菜单。
+private struct ComposerMenuButton: UIViewRepresentable {
+    let items: [ComposerMenuItem]
+    let enabled: Bool
+    @Binding var pressed: Bool
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(type: .custom)
+        button.accessibilityLabel = "更多输入操作"
+        button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak button] finish in
+            guard let button else { finish([]); return }
+            let actions = button.items.map { item in
+                UIAction(title: item.title, image: UIImage(named: item.image),
+                         attributes: item.enabled ? [] : .disabled) { [weak button] _ in
+                    button?.select(item.title)
+                }
+            }
+            var children: [UIMenuElement] = Array(actions.prefix(3))
+            if actions.count > 3 {
+                children.append(UIMenu(options: .displayInline, children: Array(actions.dropFirst(3))))
+            }
+            finish(children)
+        }])
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.onPress = { pressed = $0 }
+        button.items = items
+        if button.isEnabled != enabled { button.isEnabled = enabled }
+    }
+
+    final class MenuButton: UIButton {
+        var items: [ComposerMenuItem] = []
+        var onPress: ((Bool) -> Void)?
+        override var isHighlighted: Bool {
+            didSet { if oldValue != isHighlighted { onPress?(isHighlighted) } }
         }
-        .onDisappear { request.wrappedValue = nil }
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+            willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            onPress?(true)
+        }
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+            willEndFor configuration: UIContextMenuConfiguration,
+            animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            onPress?(false)
+        }
+
+        func select(_ title: String) {
+            guard window != nil, isEnabled,
+                  let item = items.first(where: { $0.title == title && $0.enabled }) else { return }
+            onPress?(false)
+            item.perform()
+        }
     }
 }
 
@@ -29,7 +78,8 @@ struct ClaudeComposerView: View {
     var hasAttachments = false
     var allowsSteering = false
     var inputDisabled = false
-    var additionalInputActions: AnyView?
+    var additionalInputActions: [ComposerMenuItem]?
+    var menuSessionID: String? = nil
     var forceExpanded: Bool = false
     var modelLabel: String = "默认模型"
     var thinkingLabel: String = ClaudeThinkingEffort.low.title
@@ -187,26 +237,28 @@ struct ClaudeComposerView: View {
 
     // MARK: - Buttons
 
+    @State private var plusPressed = false
+    @Environment(\.accessibilityReduceMotion) private var reducePlusMotion
+
     private var plusButton: some View {
-        Menu {
-            if let additionalInputActions {
-                additionalInputActions
-            }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(ClaudePalette.composerControlFill)
-                    .overlay(Circle().strokeBorder(ClaudePalette.composerControlBorder.opacity(0.65), lineWidth: 0.5))
-                ClaudePlusIcon(color: ClaudePalette.iconInk, size: ClaudeGlyph.Size.control)
-            }
-            .frame(width: controlSize, height: controlSize)
-            .frame(width: hitTargetSize, height: hitTargetSize)
-            .contentShape(Circle())
+        ZStack {
+            Circle()
+                .fill(ClaudePalette.composerControlFill)
+                .overlay(Circle().strokeBorder(ClaudePalette.composerControlBorder.opacity(0.65), lineWidth: 0.5))
+            ClaudePlusIcon(color: ClaudePalette.iconInk, size: ClaudeGlyph.Size.control)
         }
-        .buttonStyle(.plain)
-        .tint(ClaudePalette.iconInk)
-        .accessibilityLabel("更多输入操作")
-        .disabled(inputDisabled || additionalInputActions == nil)
+        .frame(width: controlSize, height: controlSize)
+        .frame(width: hitTargetSize, height: hitTargetSize)
+        .scaleEffect(plusPressed && !reducePlusMotion ? 0.86 : 1)
+        .opacity(plusPressed ? 0.72 : 1)
+        .animation(reducePlusMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: plusPressed)
+        .accessibilityHidden(true)
+        .overlay {
+            ComposerMenuButton(items: additionalInputActions ?? [],
+                               enabled: !inputDisabled && additionalInputActions != nil, pressed: $plusPressed)
+                .id(menuSessionID)
+                .frame(width: hitTargetSize, height: hitTargetSize)
+        }
     }
 
     private var sendOrStopButton: some View {

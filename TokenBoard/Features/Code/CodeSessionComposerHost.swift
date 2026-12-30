@@ -20,10 +20,12 @@ struct CodeSessionComposerHost: View {
     let onSubmitted: () -> Void
 
     @State private var draft = ""
-    @State private var pendingAttachments: [CodeAttachmentUpload] = []
+    private var pendingAttachments: [CodeAttachmentUpload] {
+        get { store.attachmentDraft(for: sessionID) }
+        nonmutating set { store.setAttachmentDraft(newValue, for: sessionID) }
+    }
     @State private var isSending = false
     @State private var isImportingPhotos = false
-    @State private var attachmentRequest: ComposerAttachmentSource?
     @State private var showsCamera = false
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
@@ -34,7 +36,6 @@ struct CodeSessionComposerHost: View {
     @State private var queuedEditDraft = ""
     @State private var showsQueuedEditAlert = false
     @State private var showsPromptStash = false
-    @State private var attachmentUploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var speechDictation = CodeSpeechDictation()
     @AppStorage(ClaudeFeaturePreference.codeVoiceDictationKey) private var voiceDictationEnabled = false
 
@@ -59,6 +60,13 @@ struct CodeSessionComposerHost: View {
         if store.isDebugDemoMode { return hasPendingOrFailedAttachments }
         #endif
         return !store.linkPhase.isConnected || hasPendingOrFailedAttachments
+    }
+
+    private var shouldQueueAttachments: Bool {
+        #if DEBUG
+        if store.isDebugDemoMode { return false }
+        #endif
+        return !pendingAttachments.isEmpty
     }
 
     private var canSubmit: Bool {
@@ -171,13 +179,14 @@ struct CodeSessionComposerHost: View {
                 composerBar
             }
         }
-        .onAppear { draft = store.draft(for: sessionID) }
-        .onChange(of: sessionID) { _, _ in
-            attachmentRequest = nil
-            speechDictation.stop()
-            cancelAllAttachmentUploads()
-            pendingAttachments.removeAll()
+        .onAppear {
             draft = store.draft(for: sessionID)
+            if store.linkPhase.isConnected { retryUnuploadedAttachments() }
+        }
+        .onChange(of: sessionID) { _, _ in
+            speechDictation.stop()
+            draft = store.draft(for: sessionID)
+            if store.linkPhase.isConnected { retryUnuploadedAttachments() }
         }
         .onChange(of: store.linkPhase) { _, phase in
             if phase.isConnected {
@@ -189,7 +198,6 @@ struct CodeSessionComposerHost: View {
         }
         .onDisappear {
             speechDictation.stop()
-            cancelAllAttachmentUploads()
             store.commitDraft(for: sessionID)
         }
         .sheet(isPresented: $showsPromptStash) {
@@ -216,14 +224,6 @@ struct CodeSessionComposerHost: View {
             }
             .ignoresSafeArea()
         }
-        .attachmentPresentation($attachmentRequest) { source in
-            guard !readOnly, !isSending, !isImportingPhotos else { return }
-            switch source {
-            case .camera: openCameraIfAuthorized()
-            case .photos: showsPhotoPicker = true
-            case .files: showsFileImporter = true
-            }
-        }
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $selectedPhotos,
@@ -234,6 +234,7 @@ struct CodeSessionComposerHost: View {
             guard !items.isEmpty else { return }
             selectedPhotos = []
             isImportingPhotos = true
+            let version = store.configurationVersion
             Task {
                 defer { isImportingPhotos = false }
                 for item in items {
@@ -244,14 +245,15 @@ struct CodeSessionComposerHost: View {
                     let isVideoItem = item.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
                     if isVideoItem {
                         if let picked = try? await item.loadTransferable(type: CodePickedVideoFile.self) {
-                            await importVideo(url: picked.url)
+                            await importVideo(url: picked.url, version: version)
                         } else {
                             attachmentError = "无法读取所选视频。"
                         }
                     } else if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                        guard store.configurationVersion == version else { return }
                         importPhoto(image)
                     } else if let picked = try? await item.loadTransferable(type: CodePickedVideoFile.self) {
-                        await importVideo(url: picked.url)
+                        await importVideo(url: picked.url, version: version)
                     } else {
                         attachmentError = "无法读取所选照片或视频。"
                     }
@@ -450,7 +452,7 @@ struct CodeSessionComposerHost: View {
                             if entry.status.isBusy {
                                 ProgressView().controlSize(.mini)
                             }
-                            Text(entry.status.label)
+                            Text(store.deliveryLabel(entry))
                                 .font(BoardFont.sans(11))
                                 .foregroundStyle(
                                     entry.status == .waitingForConnection || entry.status.isBusy
@@ -496,8 +498,7 @@ struct CodeSessionComposerHost: View {
                     return
                 }
                 draft = entry.text
-                pendingAttachments = entry.attachments
-                store.removePendingSubmission(entry.id)
+                store.restorePendingAttachments(entry.id)
                 isComposerFocused = true
                 if store.linkPhase.isConnected {
                     retryUnuploadedAttachments()
@@ -505,7 +506,7 @@ struct CodeSessionComposerHost: View {
             } label: {
                 Label("编辑回填", image: "ClaudeIconRename")
             }
-            .disabled(entry.status.isBusy)
+            .disabled(entry.status.isBusy || !pendingAttachments.isEmpty || !draft.isEmpty)
 
             Button(role: .destructive) {
                 ClaudeHaptics.impact()
@@ -698,7 +699,8 @@ struct CodeSessionComposerHost: View {
                 hasAttachments: hasContent,
                 allowsSteering: supportsSteering,
                 inputDisabled: isSending,
-                additionalInputActions: AnyView(attachmentActions),
+                additionalInputActions: attachmentActions,
+                menuSessionID: sessionID,
                 forceExpanded: hasContent,
                 modelLabel: currentModel?.displayName ?? session?.shortModelLabel ?? "默认模型",
                 thinkingLabel: thinkingLabel,
@@ -724,7 +726,7 @@ struct CodeSessionComposerHost: View {
                     ClaudeHaptics.impact()
                     submit(draft, attachments: pendingAttachments, fileQuotes: fileQuotes, mode: "queue")
                 },
-                prefersPendingQueueIcon: isPendingDeliveryMode,
+                prefersPendingQueueIcon: !store.linkPhase.isConnected,
                 voiceAccessory: voiceDictationEnabled ? AnyView(voiceInputButton) : nil
             )
         }
@@ -814,11 +816,9 @@ struct CodeSessionComposerHost: View {
         onSubmitted()
 
         // 未连接 / 断网 / 附件尚未上传完成时，直接写入本地待发件箱，连上或补传完自动发送。
-        if isPendingDeliveryMode {
-            cancelAllAttachmentUploads()
+        if isPendingDeliveryMode || shouldQueueAttachments {
             draft = ""
             store.clearDraft(for: sessionID)
-            pendingAttachments.removeAll()
             isComposerFocused = false
             store.enqueuePendingSubmission(
                 sessionID: sessionID,
@@ -837,7 +837,6 @@ struct CodeSessionComposerHost: View {
         // 塔陷几百点，和滚到底抢布局，结果就是整页空白（退出重进才恢复）。
         let keepsComposer = mode == "steer"
         if !keepsComposer {
-            cancelAllAttachmentUploads()
             draft = ""
             store.clearDraft(for: sessionID)
             pendingAttachments.removeAll()
@@ -852,7 +851,6 @@ struct CodeSessionComposerHost: View {
                 if keepsComposer {
                     store.clearDraft(for: sessionID)
                     if store.activeSession?.id == sessionID {
-                        cancelAllAttachmentUploads()
                         draft = ""
                         pendingAttachments.removeAll()
                     }
@@ -863,7 +861,6 @@ struct CodeSessionComposerHost: View {
             // 若因瞬时断网/切网发送失败，自动转入等待发送发件箱，不丢内容也不报错打回。
             if !store.linkPhase.isConnected {
                 if keepsComposer {
-                    cancelAllAttachmentUploads()
                     draft = ""
                     store.clearDraft(for: sessionID)
                     pendingAttachments.removeAll()
@@ -888,53 +885,40 @@ struct CodeSessionComposerHost: View {
         }
     }
 
-    @ViewBuilder
-    private var attachmentActions: some View {
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .camera
-        } label: {
-            Label("拍照", image: "CodeMenuCamera")
-        }
-        .disabled(readOnly || isSending || isImportingPhotos || currentModel?.supportsImages == false || !UIImagePickerController.isSourceTypeAvailable(.camera))
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .photos
-        } label: {
-            Label("照片与视频", image: "CodeMenuPhoto")
-        }
-        .disabled(readOnly || isSending || isImportingPhotos)
-        Button {
-            isComposerFocused = false
-            attachmentRequest = .files
-        } label: {
-            Label("选择文件", image: "ClaudeIconFolder")
-        }
-        .disabled(readOnly || isSending || isImportingPhotos)
+    private var attachmentActions: [ComposerMenuItem] {
+        let enabled = !readOnly && !isSending && !isImportingPhotos
+        let cameraEnabled = enabled && currentModel?.supportsImages != false && UIImagePickerController.isSourceTypeAvailable(.camera)
+        var items = [
+            ComposerMenuItem(title: "拍照", image: "CodeMenuCamera", enabled: cameraEnabled) {
+                isComposerFocused = false
+                openCameraIfAuthorized()
+            },
+            ComposerMenuItem(title: "照片与视频", image: "CodeMenuPhoto", enabled: enabled) {
+                isComposerFocused = false
+                showsPhotoPicker = true
+            },
+            ComposerMenuItem(title: "选择文件", image: "ClaudeIconFolder", enabled: enabled) {
+                isComposerFocused = false
+                showsFileImporter = true
+            }
+        ]
 
-        Divider()
-
-        let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasDraft {
-            Button {
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(ComposerMenuItem(title: "暂存当前输入", image: "CodeMenuQueue") {
                 ClaudeHaptics.impact()
                 store.stashPrompt(draft, sessionID: sessionID)
                 draft = ""
                 store.clearDraft(for: sessionID)
-            } label: {
-                Label("暂存当前输入", image: "CodeMenuQueue")
-            }
+            })
         }
-
         if !store.stashedPrompts.isEmpty {
-            Button {
+            items.append(ComposerMenuItem(title: "暂存箱（\(store.stashedPrompts.count)）", image: "ClaudeIconNote") {
                 ClaudeHaptics.impact()
                 isComposerFocused = false
                 showsPromptStash = true
-            } label: {
-                Label("暂存箱（\(store.stashedPrompts.count)）", image: "ClaudeIconNote")
-            }
+            })
         }
+        return items
     }
 
     private func fileQuoteStrip(_ quotes: [CodeFileQuote]) -> some View {
@@ -1119,14 +1103,19 @@ struct CodeSessionComposerHost: View {
                             }
                         }
 
+                        if let percent = store.uploadPercent[item.id] {
+                            Text(percent == 100 ? "确认中" : "\(percent)%")
+                                .monospacedDigit()
+                        } else if let reason = item.uploadState.failureMessage {
+                            Text(reason).lineLimit(2).frame(maxWidth: 160)
+                        } else if !store.linkPhase.isConnected && item.uploadedAttachmentId == nil {
+                            Text("等待连接")
+                        }
+
                         Button {
-                            attachmentUploadTasks[item.id]?.cancel()
-                            attachmentUploadTasks.removeValue(forKey: item.id)
                             Self.previewImageCache.removeObject(forKey: item.id.uuidString as NSString)
-                            if let localURL = item.localFileURL {
-                                try? FileManager.default.removeItem(at: localURL)
-                            }
                             pendingAttachments.removeAll { $0.id == item.id }
+                            store.discardAttachment(item)
                         } label: {
                             ClaudeGlyph.close.sized(11)
                                 .frame(width: 26, height: 26)
@@ -1168,7 +1157,7 @@ struct CodeSessionComposerHost: View {
             name: name,
             mimeType: mimeType,
             dataBase64: encoded,
-            previewData: isImage ? data : nil
+            previewData: nil
         )
         pendingAttachments.append(item)
         #if DEBUG
@@ -1185,51 +1174,13 @@ struct CodeSessionComposerHost: View {
     }
 
     private func startBackgroundUpload(for id: UUID) {
-        guard let idx = pendingAttachments.firstIndex(where: { $0.id == id }) else { return }
-        guard pendingAttachments[idx].uploadedAttachmentId == nil else {
-            pendingAttachments[idx].uploadState = .uploaded
-            return
-        }
-        attachmentUploadTasks[id]?.cancel()
-        pendingAttachments[idx].uploadState = .uploading
-        let snapshot = pendingAttachments[idx]
-        attachmentUploadTasks[id] = Task {
-            do {
-                let res = try await T3CodeBackend.shared.uploadAttachment(snapshot)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    attachmentUploadTasks.removeValue(forKey: id)
-                    if let curIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
-                        pendingAttachments[curIdx].uploadedAttachmentId = res.attachmentId
-                        pendingAttachments[curIdx].uploadedSizeBytes = res.sizeBytes
-                        pendingAttachments[curIdx].uploadState = .uploaded
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    attachmentUploadTasks.removeValue(forKey: id)
-                    if let curIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
-                        if CodeStore.isTransientNetworkError(error) {
-                            pendingAttachments[curIdx].uploadState = .idle
-                        } else {
-                            pendingAttachments[curIdx].uploadState = .failed(error.localizedDescription)
-                        }
-                    }
-                }
-            }
-        }
+        store.startAttachmentUpload(id, sessionID: sessionID)
     }
 
     private func retryUnuploadedAttachments() {
         for item in pendingAttachments where item.uploadedAttachmentId == nil && !item.uploadState.isUploading {
             startBackgroundUpload(for: item.id)
         }
-    }
-
-    private func cancelAllAttachmentUploads() {
-        for task in attachmentUploadTasks.values { task.cancel() }
-        attachmentUploadTasks.removeAll()
     }
 
     private func openCameraIfAuthorized() {
@@ -1271,7 +1222,8 @@ struct CodeSessionComposerHost: View {
         addAttachment(data: jpeg, name: "图片-\(UUID().uuidString.prefix(8)).jpg", mimeType: "image/jpeg", isImage: true)
     }
 
-    private func importVideo(url: URL, preferredName: String? = nil) async {
+    private func importVideo(url: URL, preferredName: String? = nil, version: Int) async {
+        guard store.configurationVersion == version else { return }
         guard pendingAttachments.count < Self.attachmentCountLimit else {
             attachmentError = "每条消息最多可附加 5 项。"
             return
@@ -1291,6 +1243,10 @@ struct CodeSessionComposerHost: View {
             ?? (ext == "mov" ? "video/quicktime" : "video/mp4")
         let name = preferredName ?? "视频-\(UUID().uuidString.prefix(8)).\(ext)"
         let thumbData = await Self.generateVideoThumbnail(url: url)
+        guard store.configurationVersion == version, pendingAttachments.count < Self.attachmentCountLimit else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
 
         let item = CodeAttachmentUpload(
             kind: "file",
@@ -1352,9 +1308,10 @@ struct CodeSessionComposerHost: View {
                         attachmentError = "\(url.lastPathComponent) 超过 45 MB。"
                         continue
                     }
-                    if let copiedURL = CodePickedVideoFile.copyToTemp(from: url) {
+                    if let copiedURL = CodePickedVideoFile.copyToDrafts(from: url) {
                         let fileName = url.lastPathComponent
-                        Task { await importVideo(url: copiedURL, preferredName: fileName) }
+                        let version = store.configurationVersion
+                        Task { await importVideo(url: copiedURL, preferredName: fileName, version: version) }
                     } else {
                         attachmentError = "无法读取 \(url.lastPathComponent)。"
                     }
@@ -1380,12 +1337,14 @@ struct CodeSessionComposerHost: View {
 private struct CodePickedVideoFile: Transferable {
     let url: URL
 
-    static func copyToTemp(from source: URL) -> URL? {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tb-picked-media", isDirectory: true)
+    static func copyToDrafts(from source: URL) -> URL? {
+        var dir = CodeAttachmentUpload.mediaDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         let ext = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
         let dest = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
-        try? FileManager.default.removeItem(at: dest)
         do {
             try FileManager.default.copyItem(at: source, to: dest)
             return dest
@@ -1396,7 +1355,7 @@ private struct CodePickedVideoFile: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { received in
-            guard let copied = copyToTemp(from: received.file) else {
+            guard let copied = copyToDrafts(from: received.file) else {
                 throw CocoaError(.fileReadUnknown)
             }
             return Self(url: copied)

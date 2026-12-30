@@ -576,6 +576,10 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
     let mimeType: String
     let dataBase64: String
     var previewData: Data? = nil
+    static var mediaDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TokenBoardDraftMedia", isDirectory: true)
+    }
     var localFileURL: URL? = nil
     var uploadedAttachmentId: String? = nil
     var uploadedSizeBytes: Int? = nil
@@ -616,6 +620,7 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         case mimeType
         case dataBase64
         case localFileURL
+        case previewData
         case uploadedAttachmentId
         case uploadedSizeBytes
     }
@@ -627,10 +632,16 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         mimeType = try c.decode(String.self, forKey: .mimeType)
         dataBase64 = try c.decode(String.self, forKey: .dataBase64)
-        localFileURL = try c.decodeIfPresent(URL.self, forKey: .localFileURL)
+        let savedURL = try c.decodeIfPresent(URL.self, forKey: .localFileURL)
+        // 更新安装后沙盒路径可能变化，只重定位应用自己保存的媒体。
+        if let savedURL, savedURL.deletingLastPathComponent().lastPathComponent == "TokenBoardDraftMedia" {
+            localFileURL = Self.mediaDirectory.appendingPathComponent(savedURL.lastPathComponent)
+        } else {
+            localFileURL = savedURL
+        }
         uploadedAttachmentId = try c.decodeIfPresent(String.self, forKey: .uploadedAttachmentId)
         uploadedSizeBytes = try c.decodeIfPresent(Int.self, forKey: .uploadedSizeBytes)
-        previewData = nil
+        previewData = try c.decodeIfPresent(Data.self, forKey: .previewData)
         uploadState = uploadedAttachmentId != nil ? .uploaded : .idle
     }
 }

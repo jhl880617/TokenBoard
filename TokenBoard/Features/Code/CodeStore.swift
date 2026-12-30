@@ -148,6 +148,11 @@ final class CodeStore {
     var queuedRuns: [CodeQueuedRun] = []
     /// 离线 / 未连接 / 附件未上传完时的本地待发件箱（持久化，重连后自动补发）。
     var pendingSubmissions: [CodePendingSubmission] = []
+    private var attachmentDrafts: [String: [CodeAttachmentUpload]] = [:]
+    private(set) var uploadPercent: [UUID: Int] = [:]
+    private var uploadRetries: [UUID: Int] = [:]
+    private typealias UploadReceipt = (attachmentId: String, sizeBytes: Int)
+    @ObservationIgnored private var uploads: [UUID: Task<UploadReceipt, Error>] = [:]
     /// 提示词暂存箱（Prompt Stash）。
     var stashedPrompts: [CodeStashedPrompt] = []
     private var pendingSubmissionsKey: String { "code.pendingSubmissions.v1" + "." + diskCache.scope }
@@ -338,6 +343,11 @@ final class CodeStore {
     }
 
     private func restoreLocalState() {
+        for task in uploads.values { task.cancel() }
+        uploads = [:]
+        uploadPercent = [:]
+        uploadRetries = [:]
+        attachmentDrafts = [:]
         pendingSubmissions = []
         stashedPrompts = []
         liveDrafts = UserDefaults.standard.dictionary(forKey: draftsKey) as? [String: String] ?? [:]
@@ -348,7 +358,9 @@ final class CodeStore {
             // Fall back to the old store only when there is no new journal at all.
             let older = { UserDefaults.standard.data(forKey: self.pendingSubmissionsKey)
                 .flatMap { try? JSONDecoder().decode([CodePendingSubmission].self, from: $0) } }
-            var entries = try T3OutboxJournal.load(at: file) ?? older() ?? []
+            let saved = try T3OutboxJournal.loadSnapshot(at: file)
+            attachmentDrafts = saved?.drafts ?? [:]
+            var entries = saved?.entries ?? older() ?? []
             for index in entries.indices { entries[index].restoreForDelivery() }
             pendingSubmissions = entries
         } catch {
@@ -501,7 +513,7 @@ final class CodeStore {
     }
 
     func draftPreview(for sessionID: String) -> String? {
-        draftPreviews[sessionID]
+        draftPreviews[sessionID] ?? attachmentDrafts[sessionID]?.first.map { "附件 · " + $0.name }
     }
 
     func fileQuotes(for sessionID: String) -> [CodeFileQuote] { draftQuotesBySession[sessionID] ?? [] }
@@ -2105,7 +2117,7 @@ final class CodeStore {
             return true
         case .rejected(let reason):
             guard source === diskCache else { return true }
-            removePendingSubmission(entry.id)
+            removePendingSubmission(entry.id, discardMedia: false)
             if activeSession?.id == sid { sessionError = errorPrefix + reason }
             return false
         }
@@ -2581,6 +2593,104 @@ final class CodeStore {
 
     // MARK: - 离线待发件箱（Pending Outbox）
 
+    func attachmentDraft(for sessionID: String) -> [CodeAttachmentUpload] {
+        attachmentDrafts[sessionID] ?? []
+    }
+
+    func setAttachmentDraft(_ items: [CodeAttachmentUpload], for sessionID: String) {
+        guard !items.isEmpty || attachmentDrafts[sessionID] != nil else { return }
+        attachmentDrafts[sessionID] = items.isEmpty ? nil : items
+        let write = persistPendingSubmissions()
+        let source = diskCache
+        Task {
+            if !(await write.value), source === diskCache { sessionError = "附件草稿保存失败，请检查可用空间。" }
+        }
+    }
+
+    func startAttachmentUpload(_ id: UUID, sessionID: String) {
+        guard var items = attachmentDrafts[sessionID],
+              let index = items.firstIndex(where: { $0.id == id && $0.uploadedAttachmentId == nil }),
+              uploads[id] == nil else { return }
+        items[index].uploadState = .uploading
+        attachmentDrafts[sessionID] = items
+        _ = uploadTask(items[index], sessionID: sessionID)
+    }
+
+    // 输入框和发件箱共用同一份上传回执，视图消失不取消任务。
+    private func uploadTask(_ item: CodeAttachmentUpload, sessionID: String) -> Task<UploadReceipt, Error> {
+        let id = item.id
+        if let existing = uploads[id] { return existing }
+        let source = diskCache
+        let host = Self.currentHost
+        uploadPercent[id] = 0
+        let task = Task<UploadReceipt, Error> { [self] in
+            defer {
+                if source === diskCache {
+                    uploads[id] = nil
+                    uploadPercent[id] = nil
+                }
+            }
+            do {
+                let receipt = try await T3CodeBackend.shared.uploadAttachment(item, expectedHost: host) { [weak self] percent in
+                    Task { @MainActor in
+                        guard let self, source === self.diskCache, self.uploads[id] != nil,
+                              percent > (self.uploadPercent[id] ?? 0) else { return }
+                        self.uploadPercent[id] = percent
+                    }
+                }
+                try Task.checkCancellation()
+                guard source === diskCache else { throw CancellationError() }
+                if var items = attachmentDrafts[sessionID], let index = items.firstIndex(where: { $0.id == id }) {
+                    items[index].uploadedAttachmentId = receipt.attachmentId
+                    items[index].uploadedSizeBytes = receipt.sizeBytes
+                    items[index].uploadState = .uploaded
+                    setAttachmentDraft(items, for: sessionID)
+                }
+                // 同一消息中的第二个视频可能比第一个更早完成。
+                for i in pendingSubmissions.indices {
+                    if let j = pendingSubmissions[i].attachments.firstIndex(where: { $0.id == id }) {
+                        pendingSubmissions[i].attachments[j].uploadedAttachmentId = receipt.attachmentId
+                        pendingSubmissions[i].attachments[j].uploadedSizeBytes = receipt.sizeBytes
+                        pendingSubmissions[i].attachments[j].uploadState = .uploaded
+                        persistPendingSubmissions()
+                    }
+                }
+                return receipt
+            } catch {
+                if source === diskCache, var items = attachmentDrafts[sessionID],
+                   let index = items.firstIndex(where: { $0.id == id }) {
+                    items[index].uploadState = linkPhase.isConnected ? .failed(error.localizedDescription) : .idle
+                    attachmentDrafts[sessionID] = items
+                }
+                throw error
+            }
+        }
+        uploads[id] = task
+        return task
+    }
+
+    func discardAttachment(_ item: CodeAttachmentUpload) {
+        guard !pendingSubmissions.contains(where: { $0.attachments.contains { $0.id == item.id } }),
+              !attachmentDrafts.values.contains(where: { $0.contains { $0.id == item.id } }) else { return }
+        uploads[item.id]?.cancel()
+        if let file = item.localFileURL,
+           file.deletingLastPathComponent().standardizedFileURL == CodeAttachmentUpload.mediaDirectory.standardizedFileURL {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    func deliveryLabel(_ entry: CodePendingSubmission) -> String {
+        if entry.status == .waitingForConnection && linkPhase.isConnected {
+            return uploadRetries[entry.id] == nil ? "等待发送" : "上传中断，准备重试（\(uploadRetries[entry.id] ?? 0)/3）"
+        }
+        if entry.status == .uploadingAttachments,
+           let i = entry.attachments.firstIndex(where: { $0.uploadedAttachmentId == nil }) {
+            let percent = uploadPercent[entry.attachments[i].id] ?? 0
+            return "上传附件 \(i + 1)/\(entry.attachments.count) · " + (percent == 100 ? "等待服务器确认" : "\(percent)%")
+        }
+        return entry.status.label
+    }
+
     func pendingSubmissions(for sessionID: String) -> [CodePendingSubmission] {
         pendingSubmissions.filter { $0.sessionID == sessionID }
     }
@@ -2588,13 +2698,14 @@ final class CodeStore {
     @discardableResult
     private func persistPendingSubmissions() -> Task<Bool, Never> {
         let snapshot = pendingSubmissions
+        let drafts = attachmentDrafts
         let file = T3OutboxJournal.fileURL(scope: diskCache.scope)
         let previous = pendingWriteTask
         let write = Task.detached(priority: .utility) {
             // Detached encoders can finish in reverse order; only the newest snapshot may win.
             _ = await previous?.value
             do {
-                try T3OutboxJournal.save(snapshot, at: file)
+                try T3OutboxJournal.save(snapshot, drafts: drafts, at: file)
                 return true
             } catch {
                 return false
@@ -2623,15 +2734,36 @@ final class CodeStore {
             status: status
         )
         pendingSubmissions.append(entry)
+        if !attachments.isEmpty {
+            let sent = Set(attachments.map(\.id))
+            let kept = attachmentDraft(for: sessionID).filter { !sent.contains($0.id) }
+            attachmentDrafts[sessionID] = kept.isEmpty ? nil : kept
+        }
         persistPendingSubmissions()
         if linkPhase.isConnected {
             schedulePendingFlush()
         }
     }
 
-    func removePendingSubmission(_ id: UUID) {
+    func restorePendingAttachments(_ id: UUID) {
+        guard let entry = pendingSubmissions.first(where: { $0.id == id }),
+              !entry.status.isBusy, attachmentDraft(for: entry.sessionID).isEmpty else { return }
+        attachmentDrafts[entry.sessionID] = entry.attachments.isEmpty ? nil : entry.attachments
+        removePendingSubmission(id, discardMedia: false)
+    }
+
+    func removePendingSubmission(_ id: UUID, discardMedia: Bool = true) {
+        let items = pendingSubmissions.first(where: { $0.id == id })?.attachments ?? []
         pendingSubmissions.removeAll { $0.id == id }
-        persistPendingSubmissions()
+        uploadRetries[id] = nil
+        let write = persistPendingSubmissions()
+        let source = diskCache
+        if discardMedia && !items.isEmpty {
+            Task {
+                guard await write.value, source === diskCache else { return }
+                for item in items { discardAttachment(item) }
+            }
+        }
     }
 
     func schedulePendingFlush(after delay: Duration = .zero) {
@@ -2660,6 +2792,7 @@ final class CodeStore {
         guard let idx = pendingSubmissions.firstIndex(where: { $0.id == id }),
               !pendingSubmissions[idx].status.isBusy else { return }
         // The explicit retry is the user's choice after checking whether the old client sent it.
+        uploadRetries[id] = nil
         pendingSubmissions[idx].deliveryProtocol = 1
         pendingSubmissions[idx].status = .waitingForConnection
         persistPendingSubmissions()
@@ -2702,6 +2835,16 @@ final class CodeStore {
         func failed(_ error: Error) -> PendingDelivery {
             guard source === diskCache, Self.currentHost == host,
                   let current = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+            if !Task.isCancelled, linkPhase.isConnected, pendingSubmissions[current].status == .uploadingAttachments,
+               Self.isTransientNetworkError(error) {
+                uploadRetries[id, default: 0] += 1
+                if (uploadRetries[id] ?? 0) > 3 {
+                    let reason = "上传多次中断：" + error.localizedDescription
+                    pendingSubmissions[current].status = .failed(reason)
+                    persistPendingSubmissions()
+                    return .rejected(reason)
+                }
+            }
             if Task.isCancelled || Self.isTransientNetworkError(error) {
                 pendingSubmissions[current].status = .waitingForConnection
                 persistPendingSubmissions()
@@ -2722,7 +2865,7 @@ final class CodeStore {
                 try Task.checkCancellation()
                 let attachment = pendingSubmissions[current].attachments[offset]
                 guard attachment.uploadedAttachmentId == nil else { continue }
-                let uploaded = try await T3CodeBackend.shared.uploadAttachment(attachment, expectedHost: host)
+                let uploaded = try await uploadTask(attachment, sessionID: thread).value
                 guard source === diskCache, Self.currentHost == host,
                       let updated = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
                 pendingSubmissions[updated].attachments[offset].uploadedAttachmentId = uploaded.attachmentId
@@ -2732,6 +2875,7 @@ final class CodeStore {
 
             guard source === diskCache, Self.currentHost == host,
                   let ready = pendingSubmissions.firstIndex(where: { $0.id == id }) else { return .gone }
+            uploadRetries[id] = nil
             pendingSubmissions[ready].status = .sending
             let entry = pendingSubmissions[ready]
             // Record the exact send before a mutating RPC. A crash after T3 accepted the

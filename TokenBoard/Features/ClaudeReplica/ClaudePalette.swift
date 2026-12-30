@@ -4,7 +4,7 @@ import UIKit
 
 /// Claude iOS 复刻界面实测配色与基础图形组件。
 enum ClaudePalette {
-    static let paneCornerRadius: CGFloat = 56
+    static let paneCornerRadius = ClaudeRadius.pane
     static let sidebarFadeDistance: CGFloat = 16
     static let canvas = adaptive(0xFFFFFF, 0x1C1C1B)
     static let groupedBackground = BoardTheme.background
@@ -78,7 +78,7 @@ enum ClaudeRadius {
     /// 底部悬浮输入框玻璃胶囊
     static let composer: CGFloat = 27
     /// Sheet 弹窗统一顶部圆角
-    static let sheet: CGFloat = 28
+    static let sheet = pane
     /// 屏幕边缘推拉手势遮罩圆角（严格保持 56pt）
     static let pane: CGFloat = 56
 }

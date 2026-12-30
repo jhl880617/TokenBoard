@@ -63,6 +63,7 @@ struct CodeScheduledTasksSheet: View {
         }
         .sheet(isPresented: $showingEditor) {
             ScheduleEditor(store: store, original: editing)
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .onChange(of: store.configurationVersion) { showingEditor = false }
     }
