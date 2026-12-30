@@ -39,6 +39,7 @@ struct MacFilePreviewSheet: View {
     @State private var quickLookURL: URL?
     @State private var errorText: String?
     @State private var isLoading = false
+    @State private var downloadProgress: FileDownloadProgress?
     @State private var showsQuoteError = false
     @State private var isSavingToPhotos = false
     @State private var saveToast: (message: String, isError: Bool)?
@@ -210,7 +211,8 @@ struct MacFilePreviewSheet: View {
     @ViewBuilder
     private var contentBody: some View {
         if isLoading {
-            ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
+            downloadLoadingView
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let errorText {
             ContentUnavailableView {
                 Label {
@@ -287,6 +289,67 @@ struct MacFilePreviewSheet: View {
         } else {
             Color.clear
         }
+    }
+
+    @ViewBuilder
+    private var downloadLoadingView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let progress = downloadProgress {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("正在下载")
+                        .font(BoardFont.sans(13, weight: .medium))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    Spacer(minLength: 8)
+                    if let percent = progress.percentText {
+                        Text(percent)
+                            .font(BoardFont.sans(14, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(BoardTheme.accent)
+                            .contentTransition(.numericText())
+                    }
+                }
+
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .tint(BoardTheme.accent)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(BoardTheme.accent)
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(progress.speedText)
+                        .font(BoardFont.sans(12.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(ClaudePalette.ink)
+                        .contentTransition(.numericText())
+                    Spacer(minLength: 8)
+                    Text(progress.sizeText)
+                        .font(BoardFont.sans(12.5).monospacedDigit())
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .contentTransition(.numericText())
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在连接…")
+                        .font(BoardFont.sans(13.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(maxWidth: 300)
+        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(ClaudePalette.border.opacity(0.7), lineWidth: 0.8)
+        )
+        .animation(FamilySpring.tray, value: downloadProgress != nil)
+        .padding(.horizontal, 28)
     }
 
     private func navigate(to nextPath: String) {
@@ -433,15 +496,24 @@ struct MacFilePreviewSheet: View {
         // 先查内存缓存：命中直接 0ms 首帧显示，后台静默按 ETag 校验更新，避免反复转圈。
         let targetPath = currentPath
         var hadCache = false
+        downloadProgress = nil
         if !forceRefresh, let cached = await MacFileClient.shared.cached(path: targetPath) {
             hadCache = true
             await apply(payload: cached)
         } else if !forceRefresh {
             isLoading = true
         }
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            downloadProgress = nil
+        }
         do {
-            let payload = try await MacFileClient.shared.read(path: targetPath)
+            let payload = try await MacFileClient.shared.read(path: targetPath) { progress in
+                Task { @MainActor in
+                    guard currentPath == targetPath else { return }
+                    downloadProgress = progress
+                }
+            }
             guard currentPath == targetPath else { return }
             if hadCache, let oldEtag = content?.etag, let newEtag = payload.etag, oldEtag == newEtag {
                 return

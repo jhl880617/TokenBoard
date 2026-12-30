@@ -37,6 +37,8 @@ enum ClaudePalette {
     static let heroDark = adaptive(0x141413, 0xF2F1ED)
     static let composerBorder = adaptive(0xE6E6E6, 0x45433D)
     static let composerPlusFill = adaptive(0xF4F4F4, 0x353531)
+    static let segmentedTrack = adaptive(0xEAEAEA, 0x1F1F1D)
+    static let segmentedSelection = adaptive(0xFFFFFF, 0x343431)
     static let disabledSendFill = adaptive(0xEBEBEB, 0x363633)
     static let disabledSendArrow = adaptive(0xA6A6A6, 0x787670)
     static let disabledSaveFill = adaptive(0x989896, 0x6E6E6C)
@@ -630,20 +632,23 @@ struct ClaudeProgressBar: View {
     var tint: Color = BoardTheme.accent
     var height: CGFloat = 5
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let clamped = min(1, max(0, fraction.isFinite ? fraction : 0))
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(ClaudePalette.composerPlusFill)
-                if clamped > 0 {
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: max(4, proxy.size.width * clamped))
-                }
+                Capsule()
+                    .fill(tint)
+                    .frame(width: clamped > 0 ? max(4, proxy.size.width * clamped) : 0)
+                    .opacity(clamped > 0 ? 1 : 0)
             }
         }
         .frame(height: height)
+        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: clamped)
+        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: tint)
         .accessibilityHidden(true)
     }
 }
@@ -680,7 +685,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
                         .background {
                             if selected {
                                 Capsule(style: .continuous)
-                                    .fill(ClaudePalette.surface)
+                                    .fill(ClaudePalette.segmentedSelection)
                                     .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
                                     .matchedGeometryEffect(id: "claude.segmented.pill", in: pillNamespace)
                             }
@@ -695,7 +700,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
         .padding(3)
         .background(
             Capsule(style: .continuous)
-                .fill(ClaudePalette.composerPlusFill.opacity(0.85))
+                .fill(ClaudePalette.segmentedTrack)
         )
         .accessibilityElement(children: .contain)
         .optionalAccessibilityIdentifier(identifier)

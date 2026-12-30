@@ -466,23 +466,51 @@ struct ClaudeChatView: View {
         .disabled(store.isStreaming || isImportingPhotos)
     }
 
+    private func fullPreviewImage(for item: ClaudeChatAttachment) -> UIImage? {
+        if let raw = item.dataBase64,
+           let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters),
+           let full = UIImage(data: data) {
+            return full
+        }
+        return ClaudeAttachmentImageCache.image(for: item)
+    }
+
     private var chatAttachmentStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pendingAttachments) { item in
                     HStack(spacing: 6) {
-                        if let uiImage = ClaudeAttachmentImageCache.image(for: item) {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 22, height: 22)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        if item.isImage {
+                            Button {
+                                guard let image = fullPreviewImage(for: item) else { return }
+                                ClaudeHaptics.selection()
+                                isComposerFocused = false
+                                previewImage = IdentifiablePreviewImage(image: image, title: item.name)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if let uiImage = ClaudeAttachmentImageCache.image(for: item) {
+                                        Image(uiImage: uiImage)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 22, height: 22)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    } else {
+                                        ClaudeGlyph.photo.sized(13)
+                                    }
+                                    Text(item.name)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("预览图片 \(item.name)")
                         } else {
-                            (item.isImage ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13)
+                            ClaudeGlyph.paperclip.sized(13)
+                            Text(item.name)
+                                .lineLimit(1)
+                                .frame(maxWidth: 150, alignment: .leading)
                         }
-                        Text(item.name)
-                            .lineLimit(1)
-                            .frame(maxWidth: 150, alignment: .leading)
                         Button {
                             ClaudeHaptics.impact()
                             pendingAttachments.removeAll { $0.id == item.id }

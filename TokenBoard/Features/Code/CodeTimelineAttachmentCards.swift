@@ -59,6 +59,7 @@ private struct CodeAttachmentMediaPlayerCard: View {
     @State private var player: AVPlayer?
     @State private var mediaFileURL: URL?
     @State private var isLoading = true
+    @State private var downloadProgress: FileDownloadProgress?
     @State private var errorText: String?
     @State private var isSavingVideo = false
     @State private var saveToast: (message: String, isError: Bool)?
@@ -158,14 +159,51 @@ private struct CodeAttachmentMediaPlayerCard: View {
                     }
                 }
             } else if isLoading {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在加载 \(displayName)…")
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+                VStack(alignment: .leading, spacing: 8) {
+                    if let progress = downloadProgress {
+                        HStack(spacing: 8) {
+                            Text(displayName)
+                                .font(BoardFont.sans(12.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            if let percent = progress.percentText {
+                                Text(percent)
+                                    .font(BoardFont.sans(12.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(BoardTheme.accent)
+                            }
+                        }
+                        if let fraction = progress.fraction {
+                            ProgressView(value: fraction)
+                                .progressViewStyle(.linear)
+                                .tint(BoardTheme.accent)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .tint(BoardTheme.accent)
+                        }
+                        HStack(spacing: 8) {
+                            Text(progress.speedText)
+                                .font(BoardFont.sans(11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(ClaudePalette.ink)
+                            Spacer(minLength: 8)
+                            Text(progress.sizeText)
+                                .font(BoardFont.sans(11.5).monospacedDigit())
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在加载 \(displayName)…")
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -221,8 +259,12 @@ private struct CodeAttachmentMediaPlayerCard: View {
 
     private func load() async {
         isLoading = true
+        downloadProgress = nil
         errorText = nil
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            downloadProgress = nil
+        }
         let ext = (displayName as NSString).pathExtension.lowercased()
         let fallbackExt = isAudioOnly ? "m4a" : "mp4"
         do {
@@ -232,9 +274,17 @@ private struct CodeAttachmentMediaPlayerCard: View {
                     attachmentId: id,
                     fileName: displayName,
                     mimeType: attachment.mimeType
-                )
+                ) { progress in
+                    Task { @MainActor in
+                        downloadProgress = progress
+                    }
+                }
             } else if attachment.name.hasPrefix("/") {
-                let payload = try await MacFileClient.shared.read(path: attachment.name)
+                let payload = try await MacFileClient.shared.read(path: attachment.name) { progress in
+                    Task { @MainActor in
+                        downloadProgress = progress
+                    }
+                }
                 guard let raw = payload.rawData else {
                     errorText = "媒体文件为空"
                     return

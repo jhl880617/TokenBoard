@@ -366,6 +366,10 @@ struct CodeSessionView: View {
                     modelPickerRequiresImages = requiresImages
                     showsModelPicker = true
                 },
+                onPreviewImage: { image, title in
+                    isComposerFocused = false
+                    previewImage = IdentifiablePreviewImage(image: image, title: title)
+                },
                 onSubmitted: {
                     guard autoScrollEnabled else { return }
                     if historyWindow != nil { showLatest(proxy, animated: false) }
@@ -1240,11 +1244,6 @@ struct CodeSessionView: View {
                 }
 
                 if session?.running == true {
-                    Button(role: .destructive) {
-                        Task { await store.abortActiveTurn() }
-                    } label: {
-                        Label("中断当前生成", image: "CodeMenuStop")
-                    }
                     Button(role: .destructive) {
                         Task { await store.forceStopActiveTurn() }
                     } label: {

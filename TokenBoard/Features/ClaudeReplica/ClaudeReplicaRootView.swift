@@ -39,8 +39,6 @@ struct ClaudeReplicaRootView: View {
     @State private var dockSelectionTriggers: [ClaudeDockTab: Int] = [:]
     @State private var dockBarVisualHeight: CGFloat = 0
     @State private var codeSessionReturnStack: [String] = []
-    @Namespace private var dockSelectionNamespace
-    @GestureState private var isTrackingDrag = false
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
     @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var dockHiddenTabsRaw = ""
     @AppStorage(ClaudeFeaturePreference.startPageKey) private var startPageRaw = ClaudeStartPage.chat.rawValue
@@ -81,16 +79,6 @@ struct ClaudeReplicaRootView: View {
             set: { if !$0 { debugPreviewPath = nil } }
         )) {
             MacFilePreviewSheet(path: debugPreviewPath ?? NSHomeDirectory())
-        }
-        .onChange(of: isTrackingDrag) { _, isTracking in
-            // 触摸被系统中断时回到已确认的开合位置；延后一拍避免抢在 DragGesture.onEnded 前把侧栏弹回。
-            guard store.isSidebarOpen, !isTracking, sidebarMotion.dragProgress != nil else { return }
-            Task { @MainActor in
-                await Task.yield()
-                if store.isSidebarOpen, !isTrackingDrag, sidebarMotion.dragProgress != nil {
-                    setSidebar(open: store.isSidebarOpen)
-                }
-            }
         }
         .onChange(of: splashVisible, initial: true) { _, visible in
             guard !visible, !handledStartupFocus else { return }
@@ -565,55 +553,28 @@ struct ClaudeReplicaRootView: View {
     }
 
     private var bottomDockBar: some View {
-        HStack(spacing: 0) {
-            ForEach(visibleDockTabs) { tab in
-                let isSelected = store.mode.dockTab == tab
-                Button {
-                    selectDockTab(tab)
-                } label: {
-                    ZStack {
-                        if isSelected {
-                            Capsule(style: .continuous)
-                                .fill(Color(uiColor: UIColor { traits in
-                                    traits.userInterfaceStyle == .dark
-                                        ? UIColor(red: 0x35 / 255.0, green: 0x35 / 255.0, blue: 0x31 / 255.0, alpha: 1)
-                                        : UIColor(red: 242 / 255.0, green: 242 / 255.0, blue: 242 / 255.0, alpha: 1)
-                                }))
-                                .frame(width: 67.5, height: 43.5)
-                                .matchedGeometryEffect(id: "dock.selection", in: dockSelectionNamespace)
-                        }
-                        ClaudeDockIconView(
-                            tab: tab,
-                            selected: isSelected,
-                            trigger: dockSelectionTriggers[tab, default: 0],
-                            reduceMotion: reduceMotion
-                        )
-                    }
-                    .frame(width: 84, height: 44)
-                    .contentShape(Rectangle())
+        LiquidGlassDockBar(
+            tabs: visibleDockTabs,
+            selectedTab: store.mode.dockTab,
+            triggers: dockSelectionTriggers,
+            reduceMotion: reduceMotion,
+            onSelect: { tab in
+                selectDockTab(tab)
+            },
+            onLongPress: { tab in
+                guard tab == .chat || tab == .projects else { return }
+                ClaudeHaptics.impact()
+                withAnimation(FamilySpring.resolve(FamilySpring.tray, reduceMotion: reduceMotion)) {
+                    dockMenuTab = tab
                 }
-                .buttonStyle(.plain)
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.35).onEnded { _ in
-                        guard tab == .chat || tab == .projects else { return }
-                        ClaudeHaptics.impact()
-                        withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
-                            dockMenuTab = tab
-                        }
-                    }
-                )
-                .accessibilityLabel(tab.title)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
-        }
-        .frame(maxWidth: .infinity)
+        )
         .padding(.top, 4)
-        .padding(.bottom, 0)
-        .offset(y: 3.5)
+        .padding(.bottom, 2)
+        .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
         }
-        .background(ClaudePalette.canvas.ignoresSafeArea(edges: .bottom))
     }
 
     private func selectDockTab(_ tab: ClaudeDockTab) {
@@ -644,10 +605,10 @@ struct ClaudeReplicaRootView: View {
         let tabs = visibleDockTabs
         let tabCount = max(1, tabs.count)
         let tabIndex = tabs.firstIndex(of: tab) ?? 0
-        let itemWidth: CGFloat = 84
+        let itemWidth = LiquidGlassDockBar.slotWidth
         let itemSpacing: CGFloat = 0
-        let totalDockWidth = CGFloat(tabCount) * itemWidth + CGFloat(max(0, tabCount - 1)) * itemSpacing
-        let dockLeading = max(0, (viewportWidth - totalDockWidth) / 2)
+        let totalDockWidth = CGFloat(tabCount) * itemWidth + LiquidGlassDockBar.barHorizontalPadding * 2
+        let dockLeading = max(0, (viewportWidth - totalDockWidth) / 2) + LiquidGlassDockBar.barHorizontalPadding
         let tabCenterX = dockLeading + CGFloat(tabIndex) * (itemWidth + itemSpacing) + itemWidth / 2
         let leadingPadding = min(max(16, tabCenterX - 42), max(16, viewportWidth - menuWidth - 16))
 
@@ -919,6 +880,7 @@ struct ClaudeReplicaRootView: View {
                     .overlay(alignment: .bottomLeading) {
                         if let menuTab = dockMenuTab {
                             dockQuickMenuOverlay(for: menuTab, viewportWidth: viewportWidth)
+                                .transition(.familyTray(anchor: .bottom))
                         }
                     }
                     .overlay(alignment: .topTrailing) {
@@ -948,10 +910,9 @@ struct ClaudeReplicaRootView: View {
                     .overlay {
                         Color.clear
                             .contentShape(Rectangle())
-                            .gesture(
-                                sidebarDrag(width: sidebarWidth, startsOpen: true)
-                                    .exclusively(before: TapGesture().onEnded { setSidebar(open: false, feedback: true) })
-                            )
+                            .onTapGesture {
+                                setSidebar(open: false, feedback: true)
+                            }
                             .allowsHitTesting(store.isSidebarOpen)
                     }
                     .allowsHitTesting(!isClosingSidebarForNavigation)
@@ -963,6 +924,15 @@ struct ClaudeReplicaRootView: View {
                         topInset: geo.safeAreaInsets.top,
                         bottomInset: geo.safeAreaInsets.bottom
                     ))
+            }
+            .background {
+                ClaudeSidebarClosePan(
+                    enabled: store.isSidebarOpen && !isClosingSidebarForNavigation,
+                    canBegin: { !returnMotion.isSettling && !returnMotion.isPushing }
+                ) { deltaX, velocityX, state in
+                    handleSidebarClosePan(deltaX: deltaX, velocityX: velocityX, state: state, sidebarWidth: sidebarWidth)
+                }
+                .ignoresSafeArea()
             }
             .coordinateSpace(name: viewportSpace)
         }
@@ -1112,32 +1082,31 @@ struct ClaudeReplicaRootView: View {
         }
     }
 
-    private func sidebarDrag(width: CGFloat, startsOpen: Bool) -> some Gesture {
-        let startProgress: CGFloat = startsOpen ? 1 : 0
-        let threshold: CGFloat = startsOpen ? 0.68 : 0.32
-        let distance = max(1, width)
-
-        // 用固定视口坐标读取位移，避免面板移动反过来影响手势读数。
-        return DragGesture(minimumDistance: 8, coordinateSpace: .named(viewportSpace))
-            .updating($isTrackingDrag) { _, isTracking, _ in
-                isTracking = true
+    private func handleSidebarClosePan(
+        deltaX: CGFloat,
+        velocityX: CGFloat,
+        state: UIGestureRecognizer.State,
+        sidebarWidth: CGFloat
+    ) {
+        let distance = max(1, sidebarWidth)
+        switch state {
+        case .began, .changed:
+            sidebarMotion.dragProgress = min(1, max(0, 1 + deltaX / distance))
+        case .ended:
+            let currentProgress = sidebarMotion.dragProgress ?? min(1, max(0, 1 + deltaX / distance))
+            let projectedProgress = 1 + (deltaX + velocityX * 0.15) / distance
+            let shouldOpen = projectedProgress >= 0.68
+            let targetProgress: CGFloat = shouldOpen ? 1 : 0
+            let remaining = (targetProgress - currentProgress) * distance
+            let velocity = abs(remaining) > 1 ? velocityX / remaining : 0
+            setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
+        case .cancelled, .failed:
+            if !sidebarMotion.isAnimating, sidebarMotion.dragProgress != nil {
+                setSidebar(open: store.isSidebarOpen)
             }
-            .onChanged { value in
-                let x = value.translation.width
-                let isHorizontal = abs(x) > abs(value.translation.height)
-                let isMovingTowardDrawer = startsOpen ? x < 0 : x > 0
-                guard sidebarMotion.dragProgress != nil || (isHorizontal && isMovingTowardDrawer) else { return }
-                sidebarMotion.dragProgress = min(1, max(0, startProgress + x / distance))
-            }
-            .onEnded { value in
-                guard let currentProgress = sidebarMotion.dragProgress else { return }
-                let projectedProgress = startProgress + value.predictedEndTranslation.width / distance
-                let shouldOpen = projectedProgress >= threshold
-                let targetProgress: CGFloat = shouldOpen ? 1 : 0
-                let remaining = (targetProgress - currentProgress) * distance
-                let velocity = abs(remaining) > 1 ? value.velocity.width / remaining : 0
-                setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
-            }
+        default:
+            break
+        }
     }
 }
 
@@ -1666,6 +1635,143 @@ private struct ClaudeCodePagePan: UIViewRepresentable {
                 rules.startOffsetX = max(0, gesture.translation(in: gesture.view?.window).x)
             }
             if let onPan { ClaudePagePan.report(gesture, startOffset: rules.startOffsetX, to: onPan) }
+            if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+                rules.startOffsetX = 0
+            }
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
+    }
+}
+
+/// 侧边栏展开时的全屏左滑收起手势：挂在当前窗口上，让侧边栏本体及右侧露出区域任意位置都能跟手左滑收起，
+/// 同时自动避让弹窗（presentedViewController）、输入框、横向滚动条与正在进行的纵向滚动。
+private struct ClaudeSidebarClosePan: UIViewRepresentable {
+    let enabled: Bool
+    var canBegin: () -> Bool = { true }
+    let update: (CGFloat, CGFloat, UIGestureRecognizer.State) -> Void
+
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+
+    func updateUIView(_ anchor: Anchor, context: Context) {
+        anchor.onPan = update
+        anchor.pan.isEnabled = enabled
+        anchor.rules.canBegin = canBegin
+    }
+
+    static func dismantleUIView(_ anchor: Anchor, coordinator: ()) {
+        anchor.pan.view?.removeGestureRecognizer(anchor.pan)
+    }
+
+    final class Rules: NSObject, UIGestureRecognizerDelegate {
+        var canBegin: () -> Bool = { true }
+        var startOffsetX: CGFloat = 0
+        weak var scope: UIView?
+        weak var activeVerticalScrollView: UIScrollView?
+
+        func cancelConcurrentVerticalScroll() {
+            guard let scroll = activeVerticalScrollView, scroll.isScrollEnabled else { return }
+            activeVerticalScrollView = nil
+            scroll.isScrollEnabled = false
+            scroll.isScrollEnabled = true
+        }
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard canBegin() else { return false }
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            let hostView = pan.view
+            let velocity = pan.velocity(in: hostView)
+            let translation = pan.translation(in: hostView)
+            // 响应明确向左的横向滑动（同时支持轻快一划与慢速跟手推回）
+            let movingLeft = (velocity.x < -45 || translation.x < -10) && velocity.x <= 0
+            guard movingLeft && abs(velocity.x) >= abs(velocity.y) * 1.5 else { return false }
+            if translation != .zero {
+                guard translation.x < 0, abs(translation.x) >= abs(translation.y) * 1.25 else { return false }
+            }
+            activeVerticalScrollView = nil
+            if let hit = hostView?.hitTest(pan.location(in: hostView), with: nil) {
+                var current: UIView? = hit
+                while let view = current {
+                    if let scroll = view as? UIScrollView {
+                        if scroll.isDecelerating { return false }
+                        if scroll.isDragging {
+                            let verticalTravel = abs(scroll.panGestureRecognizer.translation(in: scroll).y)
+                            if verticalTravel > 10 { return false }
+                        }
+                        if scroll.contentSize.width <= scroll.bounds.width + 1 {
+                            activeVerticalScrollView = scroll
+                        }
+                    }
+                    if view === hostView { break }
+                    current = view.superview
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if let scope {
+                guard scope.bounds.contains(touch.location(in: scope)) else { return false }
+                var responder: UIResponder? = scope
+                while let current = responder {
+                    if let host = current as? UIViewController {
+                        guard host.presentedViewController == nil,
+                              touch.view?.isDescendant(of: host.view) == true else { return false }
+                        break
+                    }
+                    responder = current.next
+                }
+            }
+            var view = touch.view
+            while let current = view {
+                if current is UITextField { return false }
+                if let text = current as? UITextView, text.isEditable { return false }
+                if let scroll = current as? UIScrollView,
+                   scroll.isScrollEnabled && scroll.contentSize.width > scroll.bounds.width + 1 { return false }
+                if current === recognizer.view { break }
+                view = current.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            guard let scroll = other.view as? UIScrollView,
+                  other === scroll.panGestureRecognizer else { return false }
+            return scroll.contentSize.width <= scroll.bounds.width + 1
+        }
+    }
+
+    final class Anchor: UIView {
+        var onPan: ((CGFloat, CGFloat, UIGestureRecognizer.State) -> Void)?
+        let rules = Rules()
+        lazy var pan: UIPanGestureRecognizer = {
+            let gesture = UIPanGestureRecognizer(target: self, action: #selector(reportPan(_:)))
+            gesture.maximumNumberOfTouches = 1
+            gesture.cancelsTouchesInView = true
+            rules.scope = self
+            gesture.delegate = rules
+            return gesture
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard pan.view !== window else { return }
+            pan.view?.removeGestureRecognizer(pan)
+            window?.addGestureRecognizer(pan)
+        }
+
+        @objc private func reportPan(_ gesture: UIPanGestureRecognizer) {
+            let hostView = gesture.view?.window ?? gesture.view
+            if gesture.state == .began {
+                rules.cancelConcurrentVerticalScroll()
+                rules.startOffsetX = gesture.translation(in: hostView).x
+            }
+            let deltaX = gesture.translation(in: hostView).x - rules.startOffsetX
+            let velocityX = gesture.velocity(in: hostView).x
+            onPan?(deltaX, velocityX, gesture.state)
             if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
                 rules.startOffsetX = 0
             }

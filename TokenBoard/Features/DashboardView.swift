@@ -111,7 +111,7 @@ struct DashboardView: View {
                                     .padding(.vertical, 16)
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressFeedback())
                                 .claudeCard()
                             }
                         }
@@ -320,6 +320,8 @@ struct UsageUpdatedFooter: View {
     let updatedAt: Date?
     let isRefreshing: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     init(store: DashboardStore) {
         updatedAt = store.snapshot?.generatedAt
         isRefreshing = store.isLoading
@@ -332,14 +334,28 @@ struct UsageUpdatedFooter: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text("更新于 " + (updatedAt?.formatted(date: .omitted, time: .shortened) ?? "—"))
+            if isRefreshing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .transition(.familyMorph)
+                    .accessibilityLabel("正在刷新")
+            }
+            Text(isRefreshing ? "正在同步用量…" : ("更新于 " + (updatedAt?.formatted(date: .omitted, time: .shortened) ?? "—")))
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.secondaryInk)
-            if isRefreshing {
-                ProgressView().controlSize(.mini).accessibilityLabel("正在刷新")
-            }
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .id(isRefreshing ? "refreshing" : "updated")
+                .transition(.familyMorph)
         }
-        .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
+        .padding(.horizontal, isRefreshing ? 12 : 8)
+        .padding(.vertical, 4)
+        .background(
+            Capsule(style: .continuous)
+                .fill(isRefreshing ? ClaudePalette.composerPlusFill : Color.clear)
+        )
+        .animation(FamilySpring.resolve(FamilySpring.morph, reduceMotion: reduceMotion), value: isRefreshing)
+        .frame(maxWidth: .infinity, minHeight: 26, alignment: .center)
     }
 }
 
@@ -568,6 +584,7 @@ private struct CompactBalanceRow: View {
                         .font(BoardFont.sans(16, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(ClaudePalette.ink)
+                        .familyStealth(hidden: hideAmounts)
                     Text(account.unit)
                         .font(BoardFont.sans(12))
                         .foregroundStyle(ClaudePalette.tertiaryInk)
@@ -610,18 +627,27 @@ struct UsageHero: View {
     let hideAmounts: Bool
     var onOpenDetail: (() -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                HStack(spacing: 5) {
-                    Text("用量概览")
-                        .font(BoardFont.sans(16, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.ink)
-                    if onOpenDetail != nil {
-                        ClaudeGlyph.chevron.sized(11)
-                            .foregroundStyle(ClaudePalette.tertiaryInk)
+                Button {
+                    onOpenDetail?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("用量概览")
+                            .font(BoardFont.sans(16, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                        if onOpenDetail != nil {
+                            ClaudeGlyph.chevron.sized(11)
+                                .foregroundStyle(ClaudePalette.tertiaryInk)
+                        }
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(onOpenDetail == nil)
                 Spacer(minLength: 8)
                 ClaudeSegmentedPicker(
                     options: UsagePeriod.allCases,
@@ -631,56 +657,64 @@ struct UsageHero: View {
                 )
             }
 
-            HStack(alignment: .bottom, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(hideAmounts ? "••••" : summary.tokens)
-                        .font(BoardTheme.number(38))
-                        .tracking(0.3)
-                        .minimumScaleFactor(0.75)
-                        .lineLimit(1)
-                        .foregroundStyle(ClaudePalette.ink)
-                        .contentTransition(.numericText())
-                        .accessibilityIdentifier("usage.total")
-                    Text("Tokens")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+            Button {
+                onOpenDetail?()
+            } label: {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(alignment: .bottom, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(hideAmounts ? "••••" : summary.tokens)
+                                .font(BoardTheme.number(38))
+                                .tracking(0.3)
+                                .minimumScaleFactor(0.75)
+                                .lineLimit(1)
+                                .foregroundStyle(ClaudePalette.ink)
+                                .monospacedDigit()
+                                .familyStealth(hidden: hideAmounts)
+                                .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.tokenCount)
+                                .accessibilityIdentifier("usage.total")
+                            Text("Tokens")
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        Spacer(minLength: 8)
+                        MiniBarChart(values: summary.bars, highlighted: true)
+                            .frame(width: 112, height: 46)
+                            .padding(.bottom, 3)
+                            .accessibilityLabel("\(period.rawValue)用量趋势")
+                    }
+
+                    ClaudeDivider()
+
+                    HStack {
+                        HStack(spacing: 6) {
+                            Text(summary.hasUnpricedModels ? "估算费用 · 部分待填写" : "估算费用")
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            CurrencyCostText(amount: summary.estimatedCost, hideAmounts: hideAmounts)
+                                .font(BoardFont.sans(13, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                        }
+                        Spacer()
+                        Text(hideAmounts ? "••• 次请求" : "\(summary.requests) 次请求")
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .monospacedDigit()
+                            .familyStealth(hidden: hideAmounts)
+                            .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.requestCount)
+                    }
+                    .font(BoardFont.sans(13))
+
+                    if !breakdownItems.isEmpty {
+                        ClaudeDivider()
+                        UsageBreakdownSection(items: breakdownItems, hideAmounts: hideAmounts)
+                    }
                 }
-                Spacer(minLength: 8)
-                MiniBarChart(values: summary.bars, highlighted: true)
-                    .frame(width: 112, height: 46)
-                    .padding(.bottom, 3)
-                    .accessibilityLabel("\(period.rawValue)用量趋势")
+                .contentShape(Rectangle())
             }
-
-            ClaudeDivider()
-
-            HStack {
-                HStack(spacing: 6) {
-                    Text(summary.hasUnpricedModels ? "估算费用 · 部分待填写" : "估算费用")
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                    CurrencyCostText(amount: summary.estimatedCost, hideAmounts: hideAmounts)
-                        .font(BoardFont.sans(13, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .contentTransition(.numericText())
-                }
-                Spacer()
-                Text(hideAmounts ? "••• 次请求" : "\(summary.requests) 次请求")
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .contentTransition(.numericText())
-            }
-            .font(BoardFont.sans(13))
-
-            if !breakdownItems.isEmpty {
-                ClaudeDivider()
-                UsageBreakdownSection(items: breakdownItems, hideAmounts: hideAmounts)
-            }
+            .buttonStyle(FamilyCardPressStyle(scale: 0.985, pressedOpacity: 0.95))
+            .disabled(onOpenDetail == nil)
         }
         .claudeCard(padded: true)
-        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .onTapGesture {
-            onOpenDetail?()
-        }
-        .accessibilityAddTraits(onOpenDetail != nil ? .isButton : [])
+        .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: period)
     }
 
     private var breakdownItems: [(id: String, label: String, tokens: Int, color: Color)] {
@@ -728,6 +762,8 @@ private struct UsageBreakdownSection: View {
     let items: [(id: String, label: String, tokens: Int, color: Color)]
     let hideAmounts: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var total: Int {
         max(1, items.reduce(0) { $0 + $1.tokens })
     }
@@ -738,24 +774,25 @@ private struct UsageBreakdownSection: View {
                 .font(BoardFont.sans(12))
                 .foregroundStyle(ClaudePalette.secondaryInk)
 
-            Canvas { context, size in
+            GeometryReader { proxy in
                 let count = items.count
-                guard count > 0 else { return }
                 let gap: CGFloat = count > 1 ? 3 : 0
                 let minSeg: CGFloat = 6
-                let usable = max(0, size.width - gap * CGFloat(count - 1))
+                let usable = max(0, proxy.size.width - gap * CGFloat(max(0, count - 1)))
                 let extra = max(0, usable - minSeg * CGFloat(count))
-                var x: CGFloat = 0
-                for item in items {
-                    let ratio = CGFloat(item.tokens) / CGFloat(total)
-                    let width = minSeg + extra * ratio
-                    let rect = CGRect(x: x, y: 0, width: min(width, max(0, size.width - x)), height: size.height)
-                    context.fill(Path(roundedRect: rect, cornerRadius: size.height / 2), with: .color(item.color))
-                    x += width + gap
+                HStack(spacing: gap) {
+                    ForEach(items, id: \.id) { item in
+                        let ratio = CGFloat(item.tokens) / CGFloat(total)
+                        let width = max(minSeg, minSeg + extra * ratio)
+                        Capsule(style: .continuous)
+                            .fill(item.color)
+                            .frame(width: width, height: proxy.size.height)
+                    }
                 }
             }
             .frame(height: 6)
             .clipShape(Capsule())
+            .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: items.map(\.tokens))
             .accessibilityHidden(true)
 
             VStack(spacing: 6) {
@@ -773,14 +810,17 @@ private struct UsageBreakdownSection: View {
                             .font(BoardFont.sans(12))
                             .monospacedDigit()
                             .foregroundStyle(ClaudePalette.placeholderInk)
+                            .familyStealth(hidden: hideAmounts)
                         Text(hideAmounts ? "••••" : UsageFormat.tokens(item.tokens))
                             .font(BoardFont.sans(13, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(ClaudePalette.secondaryInk)
+                            .familyStealth(hidden: hideAmounts)
                             .frame(minWidth: 52, alignment: .trailing)
                     }
                 }
             }
+            .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: items.map(\.id))
         }
     }
 }
@@ -789,27 +829,32 @@ struct MiniBarChart: View {
     let values: [Double]
     var highlighted = false
 
-    var body: some View {
-        Canvas { context, size in
-            let count = values.count
-            guard count > 0 else { return }
-            let spacing: CGFloat = highlighted ? 3 : 6
-            let barWidth = max(1, (size.width - spacing * CGFloat(count - 1)) / CGFloat(count))
-            let hasActivity = values.contains { $0 > 0 }
-            let emptyStyle = GraphicsContext.Shading.color(ClaudePalette.composerPlusFill)
-            let mutedStyle = GraphicsContext.Shading.color(BoardTheme.accent.opacity(0.28))
-            let strongStyle = GraphicsContext.Shading.color(BoardTheme.accent.opacity(0.85))
-            let activeThreshold = count - 5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-            for (index, value) in values.enumerated() {
-                let height = hasActivity ? max(3, size.height * value) : 3
-                let x = CGFloat(index) * (barWidth + spacing)
-                let rect = CGRect(x: x, y: size.height - height, width: barWidth, height: height)
-                let path = Path(roundedRect: rect, cornerRadius: 2)
-                let shading = !hasActivity ? emptyStyle : ((highlighted && index < activeThreshold) ? mutedStyle : strongStyle)
-                context.fill(path, with: shading)
+    var body: some View {
+        GeometryReader { proxy in
+            let count = values.count
+            let spacing: CGFloat = highlighted ? 3 : 6
+            let hasActivity = values.contains { $0 > 0 }
+            let activeThreshold = count - 5
+            HStack(alignment: .bottom, spacing: spacing) {
+                ForEach(Array(values.enumerated()), id: \.offset) { index, value in
+                    let clamped = min(1, max(0, value.isFinite ? value : 0))
+                    let barHeight = hasActivity ? max(3, proxy.size.height * clamped) : 3
+                    let fillColor: Color = !hasActivity
+                        ? ClaudePalette.composerPlusFill
+                        : ((highlighted && index < activeThreshold)
+                            ? BoardTheme.accent.opacity(0.28)
+                            : BoardTheme.accent.opacity(0.85))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(fillColor)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: barHeight)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
+        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: values)
         .accessibilityHidden(true)
     }
 }
@@ -1001,9 +1046,13 @@ struct BalanceDetailView: View {
             VStack(alignment: .leading, spacing: 18) {
                 if store.snapshot?.isDemo == true { DemoNotice() }
                 BalanceCard(account: currentAccount, hideAmounts: hideAmounts, showsTotal: true)
-                ClaudeSectionHeader(title: "详情", leading: 4, top: 2, bottom: 0)
-                ProviderDetailsCard(name: currentAccount.name, plan: currentAccount.plan,
-                                    observedAt: currentAccount.observedAt, expiresAt: currentAccount.expiresAt)
+                if ProviderDetailsCard.hasExtraRows(plan: currentAccount.plan, expiresAt: currentAccount.expiresAt) {
+                    ClaudeSectionHeader(title: "详情", leading: 4, top: 2, bottom: 0)
+                    ProviderDetailsCard(plan: currentAccount.plan,
+                                        observedAt: currentAccount.observedAt, expiresAt: currentAccount.expiresAt)
+                } else {
+                    ProviderObservedFootnote(observedAt: currentAccount.observedAt)
+                }
                 UsageUpdatedFooter(store: store)
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
         }
@@ -1021,31 +1070,56 @@ struct BalanceDetailView: View {
     }
 }
 
+struct ProviderObservedFootnote: View {
+    let observedAt: Date?
+
+    var body: some View {
+        Text("更新时间 · \(observedAt?.formatted(date: .abbreviated, time: .shortened) ?? "暂不可用")")
+            .font(BoardFont.sans(12))
+            .foregroundStyle(ClaudePalette.tertiaryInk)
+            .padding(.horizontal, 4)
+    }
+}
+
 struct ProviderDetailsCard: View {
-    let name: String
-    let plan: String?
+    var name: String? = nil
+    var plan: String? = nil
     let observedAt: Date?
     var expiresAt: Date? = nil
     var resetCredits: Int? = nil
     var showsResetCredits = false
 
+    static func hasExtraRows(name: String? = nil, plan: String? = nil, expiresAt: Date? = nil, showsResetCredits: Bool = false) -> Bool {
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let plan, !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if showsResetCredits || expiresAt != nil { return true }
+        return false
+    }
+
+    private var rows: [(label: String, value: String)] {
+        var result: [(String, String)] = []
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result.append(("名称", name))
+        }
+        if let plan, !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result.append(("套餐", plan))
+        }
+        if showsResetCredits {
+            result.append(("重置次数", resetCredits.map(String.init) ?? "暂不可用"))
+        }
+        if let expiresAt {
+            result.append(("到期时间", expiresAt.formatted(date: .abbreviated, time: .shortened)))
+        }
+        result.append(("更新时间", observedAt?.formatted(date: .abbreviated, time: .shortened) ?? "暂不可用"))
+        return result
+    }
+
     var body: some View {
         VStack(spacing: 13) {
-            row("名称", name)
-            if let plan, !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ClaudeDivider()
-                row("套餐", plan)
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, item in
+                if index > 0 { ClaudeDivider() }
+                row(item.label, item.value)
             }
-            if showsResetCredits {
-                ClaudeDivider()
-                row("重置次数", resetCredits.map(String.init) ?? "暂不可用")
-            }
-            if let expiresAt {
-                ClaudeDivider()
-                row("到期时间", expiresAt.formatted(date: .abbreviated, time: .shortened))
-            }
-            ClaudeDivider()
-            row("更新时间", observedAt?.formatted(date: .abbreviated, time: .shortened) ?? "暂不可用")
         }.claudeCard(padded: true)
     }
 

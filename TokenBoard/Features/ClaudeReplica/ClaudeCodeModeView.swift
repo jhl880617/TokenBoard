@@ -396,6 +396,8 @@ struct ClaudeCodeModeView: View {
                 deviceSection
                 projectPicker.disabled(batchID != nil)
                 sessionsSection
+                    .animation(FamilySpring.list, value: projectFilter)
+                    .animation(FamilySpring.list, value: listIndex.groups.map { $0.id + ":" + $0.sessions.map(\.id).joined(separator: ",") })
             }
             .padding(.bottom, 28)
         }
@@ -1103,7 +1105,7 @@ struct ClaudeCodeModeView: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FamilyCardPressStyle(scale: 0.95, pressedOpacity: 0.90))
         .accessibilityIdentifier("code.project.\(id ?? "all")")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -1156,7 +1158,7 @@ struct ClaudeCodeModeView: View {
                 if !nextExpanded && selectingSessions {
                     selectedSessions.subtract(group.sessions.map(\.id))
                 }
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                withAnimation(FamilySpring.tray) {
                     pinnedExpanded = nextExpanded
                 }
                 UserDefaults.standard.set(!nextExpanded, forKey: "code.pinnedSectionCollapsed")
@@ -1502,29 +1504,23 @@ struct ClaudeCodeModeView: View {
             HStack(spacing: 5) {
                 CodePulsingDot(color: BoardTheme.accent)
                 Text("准备中")
-                    .font(BoardFont.sans(11.5, weight: .semibold))
+                    .font(BoardFont.sans(12, weight: .medium))
             }
             .foregroundStyle(BoardTheme.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
             .accessibilityLabel("正在准备")
         case "working":
             HStack(spacing: 5) {
                 CodePulsingDot(color: BoardTheme.accent)
                 if let date = isoDate(session.activityStartedAt) {
                     Text(date, style: .timer)
-                        .font(BoardFont.mono(11.5, weight: .semibold))
+                        .font(BoardFont.mono(12, weight: .medium))
                         .monospacedDigit()
                 } else {
                     Text("运行中")
-                        .font(BoardFont.sans(11.5, weight: .semibold))
+                        .font(BoardFont.sans(12, weight: .medium))
                 }
             }
             .foregroundStyle(BoardTheme.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
             .accessibilityLabel("运行中")
         case "waiting":
             Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
@@ -1911,8 +1907,8 @@ private struct CodeSessionRowLabel: View, Equatable {
     var body: some View {
         let isRunningRow = listStatus == "working" || listStatus == "preparing"
         let isAttentionRow = ["approval", "input", "request"].contains(listStatus)
-        let highlightRow = isRunningRow || isAttentionRow
-        let rowTint = isAttentionRow ? ClaudePalette.claudeCoral : BoardTheme.accent
+        let emphasizesRow = isAttentionRow
+        let rowTint = ClaudePalette.claudeCoral
         let hasTrailingBadge = isRunningRow
             || isAttentionRow
             || listStatus == "waiting"
@@ -2019,20 +2015,20 @@ private struct CodeSessionRowLabel: View, Equatable {
             }
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, highlightRow ? 6 : 0)
-        .frame(minHeight: highlightRow ? 60 : 55)
+        .padding(.vertical, emphasizesRow ? 6 : 3)
+        .frame(minHeight: emphasizesRow ? 60 : 56)
         .background {
             let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
             shape.fill(surfaceColor)
-            if highlightRow {
+            if emphasizesRow {
                 shape
-                    .fill(rowTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
+                    .fill(rowTint.opacity(colorScheme == .dark ? 0.15 : 0.09))
                     .overlay {
-                        shape.strokeBorder(rowTint.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
+                        shape.strokeBorder(rowTint.opacity(colorScheme == .dark ? 0.34 : 0.24), lineWidth: 0.75)
                     }
             }
         }
-        .padding(.vertical, highlightRow ? 2 : 0)
+        .padding(.vertical, emphasizesRow ? 2 : 0)
         .contentShape(Rectangle())
     }
 
@@ -2049,29 +2045,23 @@ private struct CodeSessionRowLabel: View, Equatable {
             HStack(spacing: 5) {
                 CodePulsingDot(color: BoardTheme.accent)
                 Text("准备中")
-                    .font(BoardFont.sans(11.5, weight: .semibold))
+                    .font(BoardFont.sans(12, weight: .medium))
             }
             .foregroundStyle(BoardTheme.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
             .accessibilityLabel("正在准备")
         case "working":
             HStack(spacing: 5) {
                 CodePulsingDot(color: BoardTheme.accent)
                 if let raw = activityStartedAt, !raw.isEmpty, let date = ClaudeDateParser.parse(raw) {
                     Text(date, style: .timer)
-                        .font(BoardFont.mono(11.5, weight: .semibold))
+                        .font(BoardFont.mono(12, weight: .medium))
                         .monospacedDigit()
                 } else {
                     Text("运行中")
-                        .font(BoardFont.sans(11.5, weight: .semibold))
+                        .font(BoardFont.sans(12, weight: .medium))
                 }
             }
             .foregroundStyle(BoardTheme.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(BoardTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
             .accessibilityLabel("运行中")
         case "waiting":
             Text("等待中").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
@@ -2102,7 +2092,7 @@ private struct CodeSessionRowLabel: View, Equatable {
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 2.5)
-            .background(Capsule().fill(tint.opacity(0.14)))
+            .background(Capsule().fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.15)))
     }
 
     private static func relativeTimeString(from raw: String) -> String {

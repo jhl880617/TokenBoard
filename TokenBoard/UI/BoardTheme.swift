@@ -250,10 +250,24 @@ enum BoardTheme {
     static func number(_ size: CGFloat) -> Font { BoardFont.font(size) }
     static func quotaColor(remaining: Double) -> Color {
         switch QuotaLevel.forRemaining(remaining) {
-        case .caution: Color(red: 0.71, green: 0.57, blue: 0.38)
-        case .warning: Color(red: 0.66, green: 0.37, blue: 0.36)
-        case .exhausted: Color(red: 0.51, green: 0.29, blue: 0.29)
-        default: accent
+        case .normal:
+            return accent
+        case .caution:
+            return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+                ? UIColor(red: 0.84, green: 0.68, blue: 0.44, alpha: 1)
+                : UIColor(red: 0.71, green: 0.57, blue: 0.38, alpha: 1) })
+        case .warning:
+            return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+                ? UIColor(red: 0.89, green: 0.47, blue: 0.36, alpha: 1)
+                : UIColor(red: 0.76, green: 0.38, blue: 0.34, alpha: 1) })
+        case .exhausted:
+            return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+                ? UIColor(red: 0.96, green: 0.41, blue: 0.38, alpha: 1)
+                : UIColor(red: 0.74, green: 0.25, blue: 0.24, alpha: 1) })
+        case nil:
+            return Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+                ? UIColor(red: 0.56, green: 0.55, blue: 0.52, alpha: 1)
+                : UIColor(red: 0.56, green: 0.56, blue: 0.56, alpha: 1) })
         }
     }
 }
@@ -395,8 +409,8 @@ struct PressFeedback: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.82), value: configuration.isPressed)
     }
 }
 
@@ -414,8 +428,11 @@ struct ProviderIcon: View {
     let symbol: String
     var color: Color = .primary
     var size: CGFloat = 42
+    private var baseID: String {
+        id.split(separator: "@", maxSplits: 1).first.map(String.init) ?? id
+    }
     private var imageName: String {
-        switch id {
+        switch baseID {
         case "codex": "BrandCodex"
         case "claude": "BrandClaude"
         case "antigravity": "BrandAntigravity"
@@ -426,11 +443,13 @@ struct ProviderIcon: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: id.hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
+        case "cursor": "CodeHarnessCursor"
+        case "windsurf": "BrandWindsurf"
+        default: baseID.hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
         }
     }
     var body: some View {
-        Image(imageName).renderingMode(id == "claude" ? .original : .template)
+        Image(imageName).renderingMode(baseID == "claude" ? .original : .template)
             .resizable().scaledToFit().foregroundStyle(color)
             .frame(width: size * 0.57, height: size * 0.57)
         .frame(width: size, height: size)
@@ -446,16 +465,19 @@ struct ModelIcon: View {
 
     private var imageName: String {
         let model = name.lowercased()
-        if providerID == "antigravity" || model.contains("gemini") { return "BrandAntigravity" }
+        let baseProvider = providerID.split(separator: "@", maxSplits: 1).first.map(String.init) ?? providerID
+        if baseProvider == "antigravity" || model.contains("gemini") { return "BrandAntigravity" }
         if model.contains("deepseek") { return "BrandDeepSeek" }
         if model.contains("kimi") { return "BrandKimi" }
         if model.contains("claude") { return "BrandClaude" }
         if model.hasPrefix("gpt-") || model.hasPrefix("o1") || model.hasPrefix("o3") { return "BrandCodex" }
         if model.contains("grok") { return "BrandGrok" }
-        if providerID == "museai" { return "BrandMuse" }
-        if providerID == "workbuddy" { return "BrandWorkBuddy" }
-        if providerID == "kiro" { return "BrandKiro" }
-        if providerID == "devin" || model.hasPrefix("swe-") { return "BrandDevin" }
+        if baseProvider == "museai" { return "BrandMuse" }
+        if baseProvider == "workbuddy" { return "BrandWorkBuddy" }
+        if baseProvider == "kiro" { return "BrandKiro" }
+        if baseProvider == "windsurf" { return "BrandWindsurf" }
+        if baseProvider == "cursor" { return "CodeHarnessCursor" }
+        if baseProvider == "devin" || model.hasPrefix("swe-") { return "BrandDevin" }
         return "BrandRelay"
     }
 

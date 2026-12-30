@@ -2321,7 +2321,10 @@ actor T3CodeBackend {
         return MacFileListing(path: cleanPath, parent: parentDir, entries: entries)
     }
 
-    func readWorkspaceFile(path: String) async throws -> T3WorkspaceFile {
+    func readWorkspaceFile(
+        path: String,
+        onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
+    ) async throws -> T3WorkspaceFile {
         try await ensureConnected()
         guard let source = client, let baseURL = activeBaseURL, let host = activeHostKey else {
             throw T3CodeError.disconnected
@@ -2348,19 +2351,20 @@ actor T3CodeBackend {
             guard source === client, pairedHostKey == host, !Task.isCancelled else { throw T3CodeError.disconnected }
             var request = URLRequest(url: try resolveRelativeURL(relative, baseURL: baseURL))
             request.setValue("Bearer \(try T3Settings.token())", forHTTPHeaderField: "Authorization")
-            let (bytes, response) = try await session.bytes(for: request)
+            let maxSize = 64 * 1024 * 1024
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await StreamingHTTPDownloader.shared.fetch(
+                    request: request,
+                    maxBytes: maxSize,
+                    onProgress: onProgress
+                )
+            } catch StreamingHTTPDownloadError.sizeLimitExceeded {
+                throw T3ClientError.serverFailure("此文件超过 64 MB 预览上限。")
+            }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "")
-            }
-            let maxSize = 16 * 1024 * 1024
-            guard response.expectedContentLength <= Int64(maxSize) else {
-                throw T3ClientError.serverFailure("此文件超过 16 MB 预览上限。")
-            }
-            var data = Data()
-            if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
-            for try await byte in bytes {
-                guard data.count < maxSize else { throw T3ClientError.serverFailure("此文件超过 16 MB 预览上限。") }
-                data.append(byte)
             }
             guard source === client, pairedHostKey == host, !Task.isCancelled else { throw T3CodeError.disconnected }
             return .bytes(path: target.absolutePath, data: data,
@@ -4549,7 +4553,8 @@ actor T3CodeBackend {
         attachmentId: String,
         fileName: String? = nil,
         mimeType: String? = nil,
-        disposition: String? = nil
+        disposition: String? = nil,
+        onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
     ) async throws -> Data {
         try await ensureConnected()
         let host = pairedHostKey
@@ -4573,7 +4578,10 @@ actor T3CodeBackend {
         if let token = try? T3Settings.token() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await StreamingHTTPDownloader.shared.fetch(
+            request: request,
+            onProgress: onProgress
+        )
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw T3CodeError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "附件下载失败")
         }

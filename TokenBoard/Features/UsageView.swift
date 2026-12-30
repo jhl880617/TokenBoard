@@ -8,6 +8,7 @@ struct UsageView: View {
     @State private var selectedProviderID: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         store: DashboardStore,
@@ -64,29 +65,49 @@ struct UsageView: View {
                     }
                     if let fixedProvider {
                         let account = snapshot?.accounts.first(where: { $0.id == fixedProvider.id }) ?? fixedProvider
-                        ViewThatFits(in: .horizontal) {
-                            if verticalSizeClass == .compact {
-                                HStack(alignment: .top, spacing: 12) {
+                        let showsDetailCard = ProviderDetailsCard.hasExtraRows(showsResetCredits: account.supportsResetCredits)
+                        if showsDetailCard {
+                            ViewThatFits(in: .horizontal) {
+                                if verticalSizeClass == .compact {
+                                    HStack(alignment: .top, spacing: 12) {
+                                        section("订阅额度") { ProviderCard(account: account, showsChevron: false) }
+                                        section("详情") { ProviderDetailsCard(observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 20) {
                                     section("订阅额度") { ProviderCard(account: account, showsChevron: false) }
-                                    section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
+                                    section("详情") { ProviderDetailsCard(observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
                                 }
                             }
-                            VStack(alignment: .leading, spacing: 20) {
-                                section("订阅额度") { ProviderCard(account: account, showsChevron: false) }
-                                section("详情") { ProviderDetailsCard(name: account.displayName, plan: account.displayPlan, observedAt: account.observedAt, resetCredits: account.resetCredits, showsResetCredits: account.supportsResetCredits) }
+                        } else {
+                            section("订阅额度") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ProviderCard(account: account, showsChevron: false)
+                                    ProviderObservedFootnote(observedAt: account.observedAt)
+                                }
                             }
                         }
                     }
                     if let fixedBalance {
                         let account = snapshot?.balances.first(where: { $0.id == fixedBalance.id }) ?? fixedBalance
-                        if verticalSizeClass == .compact {
-                            HStack(alignment: .top, spacing: 12) {
+                        let showsDetailCard = ProviderDetailsCard.hasExtraRows(plan: account.plan, expiresAt: account.expiresAt)
+                        if showsDetailCard {
+                            if verticalSizeClass == .compact {
+                                HStack(alignment: .top, spacing: 12) {
+                                    section("积分与余额") { BalanceCard(account: account, hideAmounts: hideAmounts, showsTotal: true) }
+                                    section("详情") { ProviderDetailsCard(plan: account.plan, observedAt: account.observedAt, expiresAt: account.expiresAt) }
+                                }
+                            } else {
                                 section("积分与余额") { BalanceCard(account: account, hideAmounts: hideAmounts, showsTotal: true) }
-                                section("详情") { ProviderDetailsCard(name: account.name, plan: account.plan, observedAt: account.observedAt, expiresAt: account.expiresAt) }
+                                section("详情") { ProviderDetailsCard(plan: account.plan, observedAt: account.observedAt, expiresAt: account.expiresAt) }
                             }
                         } else {
-                            section("积分与余额") { BalanceCard(account: account, hideAmounts: hideAmounts, showsTotal: true) }
-                            section("详情") { ProviderDetailsCard(name: account.name, plan: account.plan, observedAt: account.observedAt, expiresAt: account.expiresAt) }
+                            section("积分与余额") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    BalanceCard(account: account, hideAmounts: hideAmounts, showsTotal: true)
+                                    ProviderObservedFootnote(observedAt: account.observedAt)
+                                }
+                            }
                         }
                     }
                     if isQuotaOnlyProvider {
@@ -100,7 +121,7 @@ struct UsageView: View {
                                 MonthlyUsagePage(store: store, activity: activity, providerID: providerID, hideAmounts: hideAmounts)
                             } label: {
                                 MonthlyUsageEntry(activity: activity, providerID: providerID, hideAmounts: hideAmounts)
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(PressFeedback())
                         }
                         periodPicker
                     } else {
@@ -140,6 +161,8 @@ struct UsageView: View {
                     }
                     UsageUpdatedFooter(store: store)
                 }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
+                .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: period)
+                .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: selectedProviderID)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -274,65 +297,18 @@ struct UsageSummaryCard: View {
     let summary: UsageSummary
     let hideAmounts: Bool
     var asOf: Date = .now
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text((summary.window.map { "近 " + $0.title } ?? summary.period.rawValue) + "总用量")
-                .font(BoardFont.sans(14))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-            Text(hideAmounts ? "••••" : summary.tokens)
-                .font(BoardTheme.number(42))
-                .tracking(0.3)
-                .foregroundStyle(ClaudePalette.ink)
-                .contentTransition(.numericText())
-                .accessibilityIdentifier("usage.detail.total")
-            if summary.models.contains(where: { $0.tokenCount > 0 && $0.bucketTokens.isEmpty }) {
-                Text("小时分布尚未完整更新").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
-            } else {
-                UsageRangeChart(summary: summary, hideAmounts: hideAmounts, asOf: asOf)
-            }
-            ClaudeDivider()
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(summary.hasUnpricedModels ? "估算费用 · 部分价格待填写" : "估算费用")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                    CurrencyCostText(amount: summary.estimatedCost, hideAmounts: hideAmounts)
-                        .font(BoardTheme.number(22))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .contentTransition(.numericText())
-                        .accessibilityIdentifier("usage.detail.cost")
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("请求次数")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                    Text(hideAmounts ? "•••" : summary.requests)
-                        .font(BoardTheme.number(22))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .contentTransition(.numericText())
-                        .accessibilityIdentifier("usage.detail.requests")
-                }
-            }
-            if summary.hasWorkBuddyModels, let points = summary.estimatedPoints {
-                ClaudeDivider()
-                HStack {
-                    Text("WorkBuddy 积分 · 估算").foregroundStyle(ClaudePalette.secondaryInk)
-                    Spacer()
-                    Text(hideAmounts ? "••••" : UsageFormat.amount(points) + " 积分")
-                        .foregroundStyle(ClaudePalette.ink)
-                        .monospacedDigit()
-                }.font(BoardFont.sans(13))
-            }
-        }.claudeCard(padded: true)
-    }
-}
-
-private struct UsageRangeChart: View {
-    let summary: UsageSummary
-    let hideAmounts: Bool
-    let asOf: Date
+    var initialSelectedRange: ClosedRange<Date>? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedRange: ClosedRange<Date> = Date.distantPast...Date.distantFuture
+    @State private var hasInitializedRange = false
+
+    private var periodPrefix: String {
+        summary.window.map { "近 " + $0.title } ?? summary.period.rawValue
+    }
+
+    private var hasIncompleteHourlyBuckets: Bool {
+        summary.models.contains(where: { $0.tokenCount > 0 && $0.bucketTokens.isEmpty })
+    }
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -358,9 +334,215 @@ private struct UsageRangeChart: View {
             component = .day
         }
         return summary.bucketTotals.enumerated().compactMap { index, total in
-            calendar.date(byAdding: component, value: index, to: summary.bucketStart ?? start).map { RangeLens.Sample(date: $0, value: Double(total)) }
+            calendar.date(byAdding: component, value: index, to: summary.bucketStart ?? start).map {
+                RangeLens.Sample(date: $0, value: Double(total))
+            }
         }
     }
+
+    private var selectedIndices: ClosedRange<Int>? {
+        let n = samples.count
+        guard n > 0 else { return nil }
+        guard hasInitializedRange else { return 0...(n - 1) }
+        var lo = samples.firstIndex { $0.date >= selectedRange.lowerBound } ?? (n - 1)
+        var hi = samples.lastIndex { $0.date <= selectedRange.upperBound } ?? 0
+        if hi < lo { hi = lo }
+        lo = min(max(lo, 0), n - 1)
+        hi = min(max(hi, lo), n - 1)
+        return lo...hi
+    }
+
+    /// 严格按选区范围判断是否局部选择：即使局部时段合计恰好等于全周期总量，也应按局部选区呈现。
+    private var isPartialSelection: Bool {
+        guard !hideAmounts, !hasIncompleteHourlyBuckets, samples.count > 1, let indices = selectedIndices else {
+            return false
+        }
+        return indices.lowerBound > 0 || indices.upperBound < samples.count - 1
+    }
+
+    private var selectedTokenTotal: Int {
+        guard let indices = selectedIndices else { return summary.tokenCount }
+        return Int(samples[indices].reduce(0.0) { $0 + max($1.value, 0) }.rounded())
+    }
+
+    private var selectionResetKey: String {
+        let first = samples.first?.date.timeIntervalSinceReferenceDate ?? 0
+        let last = samples.last?.date.timeIntervalSinceReferenceDate ?? 0
+        let modelsKey = summary.models.map(\.id).joined(separator: ",")
+        return "\(summary.period.rawValue)|\(summary.window?.rawValue ?? -1)|\(samples.count)|\(first)|\(last)|\(modelsKey)"
+    }
+
+    private func formattedRange(_ indices: ClosedRange<Int>) -> String {
+        let locale = Locale(identifier: "zh_CN")
+        let first = samples[indices.lowerBound].date
+        let last = samples[indices.upperBound].date
+        if samples.count > 1, samples[1].date.timeIntervalSince(samples[0].date) < 43_200 {
+            let style = Date.FormatStyle(locale: locale, calendar: calendar).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
+            let startText = first.formatted(style)
+            let endText = last.formatted(style)
+            return startText == endText ? startText : "\(startText) – \(endText)"
+        }
+        let firstYear = calendar.component(.year, from: first)
+        let lastYear = calendar.component(.year, from: last)
+        let latestYear = samples.last.map { calendar.component(.year, from: $0.date) } ?? lastYear
+        let showsYear = firstYear != lastYear || lastYear != latestYear
+        guard first < last else {
+            var single = Date.FormatStyle(locale: locale, calendar: calendar).day().month(.abbreviated)
+            if showsYear { single = single.year() }
+            return first.formatted(single)
+        }
+        var interval = Date.IntervalFormatStyle(locale: locale, calendar: calendar).day().month(.abbreviated)
+        if showsYear { interval = interval.year() }
+        return (first..<last).formatted(interval)
+    }
+
+    private func resetRange(using initial: ClosedRange<Date>? = nil) {
+        guard let first = samples.first?.date, let last = samples.last?.date else {
+            hasInitializedRange = false
+            return
+        }
+        if let initial {
+            let clampedLo = min(max(initial.lowerBound, first), last)
+            let clampedHi = max(min(initial.upperBound, last), clampedLo)
+            selectedRange = clampedLo...clampedHi
+        } else {
+            selectedRange = first...last
+        }
+        hasInitializedRange = true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if isPartialSelection, let indices = selectedIndices {
+                        Text("选中区间 · \(formattedRange(indices))")
+                            .font(BoardFont.sans(14, weight: .medium))
+                            .foregroundStyle(BoardTheme.accent)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 6)
+                        Button {
+                            withAnimation(FamilySpring.resolve(FamilySpring.morph, reduceMotion: reduceMotion)) {
+                                resetRange()
+                            }
+                        } label: {
+                            Text("全周期 \(summary.tokens)")
+                                .font(BoardFont.sans(12, weight: .medium))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("轻点恢复全选")
+                    } else {
+                        Text(periodPrefix + "总用量")
+                            .font(BoardFont.sans(14))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .lineLimit(1)
+                            .id(summary.period.rawValue)
+                            .transition(.familyMorph)
+                        Spacer(minLength: 6)
+                        if !hideAmounts, !hasIncompleteHourlyBuckets, let indices = selectedIndices {
+                            Text(formattedRange(indices))
+                                .font(BoardFont.sans(12))
+                                .foregroundStyle(ClaudePalette.tertiaryInk)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(minHeight: 20, alignment: .leading)
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(hideAmounts ? "••••" : (isPartialSelection ? UsageFormat.tokens(selectedTokenTotal) : summary.tokens))
+                        .font(BoardTheme.number(42))
+                        .tracking(0.3)
+                        .foregroundStyle(isPartialSelection ? BoardTheme.accent : ClaudePalette.ink)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .familyStealth(hidden: hideAmounts)
+                        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.tokenCount)
+                        .accessibilityIdentifier("usage.detail.total")
+                    if !hideAmounts {
+                        Text("Token")
+                            .font(BoardFont.sans(14, weight: .medium))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .opacity(isPartialSelection ? 1 : 0)
+                            .accessibilityHidden(!isPartialSelection)
+                    }
+                }
+            }
+            if hasIncompleteHourlyBuckets {
+                Text("小时分布尚未完整更新").font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
+            } else {
+                UsageRangeChart(
+                    samples: samples,
+                    calendar: calendar,
+                    period: summary.period,
+                    hideAmounts: hideAmounts,
+                    selectedRange: $selectedRange
+                )
+            }
+            ClaudeDivider()
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(summary.hasUnpricedModels ? "\(periodPrefix)估算费用 · 部分价格待填写" : "\(periodPrefix)估算费用")
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    CurrencyCostText(amount: summary.estimatedCost, hideAmounts: hideAmounts)
+                        .font(BoardTheme.number(22))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .accessibilityIdentifier("usage.detail.cost")
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("\(periodPrefix)请求")
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.secondaryInk)
+                    Text(hideAmounts ? "•••" : summary.requests)
+                        .font(BoardTheme.number(22))
+                        .foregroundStyle(ClaudePalette.ink)
+                        .monospacedDigit()
+                        .familyStealth(hidden: hideAmounts)
+                        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.requestCount)
+                        .accessibilityIdentifier("usage.detail.requests")
+                }
+            }
+            if summary.hasWorkBuddyModels, let points = summary.estimatedPoints {
+                ClaudeDivider()
+                HStack {
+                    Text("WorkBuddy 积分 · 估算").foregroundStyle(ClaudePalette.secondaryInk)
+                    Spacer()
+                    Text(hideAmounts ? "••••" : UsageFormat.amount(points) + " 积分")
+                        .foregroundStyle(ClaudePalette.ink)
+                        .monospacedDigit()
+                        .familyStealth(hidden: hideAmounts)
+                }.font(BoardFont.sans(13))
+            }
+        }
+        .claudeCard(padded: true)
+        .onAppear {
+            if !hasInitializedRange {
+                resetRange(using: initialSelectedRange)
+            }
+        }
+        .onChange(of: selectionResetKey) { _, _ in
+            resetRange()
+        }
+    }
+}
+
+private struct UsageRangeChart: View {
+    let samples: [RangeLens.Sample]
+    let calendar: Calendar
+    let period: UsagePeriod
+    let hideAmounts: Bool
+    @Binding var selectedRange: ClosedRange<Date>
 
     var body: some View {
         if hideAmounts {
@@ -369,32 +551,26 @@ private struct UsageRangeChart: View {
         } else {
             RangeLens(
                 samples: samples, selection: $selectedRange, summary: .total, unit: "Token",
-                minimumSpan: 1, showsAverage: false,
+                minimumSpan: 1, showsAverage: false, showsReadout: false,
                 messages: .init(average: "区间平均", total: "选中区间", maximum: "区间最高", minimum: "区间最低", averageMark: "均值", range: "选择区间", chart: "区间用量", dateAxis: "时间", empty: "暂无用量", widen: "扩大范围", narrow: "缩小范围", showAll: "显示全部", showPrevious: "返回原范围", hint: "左右滑动移动区间，拖动两端调整范围。"),
                 style: .init(accent: BoardTheme.accent, accentInk: .white, text: BoardTheme.accent,
                              secondary: ClaudePalette.secondaryInk, tertiary: ClaudePalette.placeholderInk, dim: BoardTheme.accent.opacity(0.24),
-                             grid: ClaudePalette.separator, track: ClaudePalette.composerPlusFill.opacity(0.65),
-                             chartHeight: 140, numeralSize: 26),
+                             grid: ClaudePalette.separator, track: ClaudePalette.composerPlusFill.opacity(0.42),
+                             chartHeight: 140, numeralSize: 26, lensShadowOpacity: 0.025),
                 valueLabel: { UsageFormat.tokens(Int($0)) }
             )
             .environment(\.calendar, calendar)
             .environment(\.locale, Locale(identifier: "zh_CN"))
-            .id(summary.period)
-            .onAppear { resetRange() }
-            .onChange(of: summary.period) { _, _ in resetRange() }
-            .onChange(of: samples.map(\.date)) { _, _ in resetRange() }
+            .id(period)
         }
-    }
-
-    private func resetRange() {
-        guard let first = samples.first?.date, let last = samples.last?.date else { return }
-        selectedRange = first...last
     }
 }
 
 struct ModelBreakdownCard: View {
     let summary: UsageSummary
     let hideAmounts: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         VStack(spacing: 16) {
             ForEach(Array(summary.models.enumerated()), id: \.element.id) { index, model in
@@ -408,6 +584,8 @@ struct ModelBreakdownCard: View {
                             Text("\(UsageSourcePolicy.name(model.source, provider: model.providerID)) · " + (hideAmounts ? "••• 次请求" : "\(model.requestCount) 次请求"))
                                 .font(BoardFont.sans(12))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
+                                .monospacedDigit()
+                                .familyStealth(hidden: hideAmounts)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 3) {
@@ -415,6 +593,7 @@ struct ModelBreakdownCard: View {
                                 .font(BoardFont.sans(15, weight: .medium))
                                 .monospacedDigit()
                                 .foregroundStyle(ClaudePalette.ink)
+                                .familyStealth(hidden: hideAmounts)
                             CurrencyCostText(amount: model.estimatedCostUSD, hideAmounts: hideAmounts)
                                 .font(BoardFont.sans(12))
                                 .foregroundStyle(ClaudePalette.secondaryInk)
@@ -422,6 +601,7 @@ struct ModelBreakdownCard: View {
                                 Text(hideAmounts ? "•••• 积分" : UsageFormat.amount(points) + " 积分 · 估算")
                                     .font(BoardFont.sans(12))
                                     .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .familyStealth(hidden: hideAmounts)
                             }
                         }
                     }
@@ -433,8 +613,12 @@ struct ModelBreakdownCard: View {
                     if let input = model.inputTokens, let output = model.outputTokens {
                         HStack {
                             Text("输入 " + (hideAmounts ? "••••" : UsageFormat.tokens(input)))
+                                .monospacedDigit()
+                                .familyStealth(hidden: hideAmounts)
                             Spacer()
                             Text("输出 " + (hideAmounts ? "••••" : UsageFormat.tokens(output)))
+                                .monospacedDigit()
+                                .familyStealth(hidden: hideAmounts)
                         }.font(BoardFont.sans(12)).foregroundStyle(ClaudePalette.secondaryInk)
                     }
                 }.accessibilityIdentifier("model.\(model.id)")
@@ -442,7 +626,9 @@ struct ModelBreakdownCard: View {
                     ClaudeDivider()
                 }
             }
-        }.claudeCard(padded: true)
+        }
+        .claudeCard(padded: true)
+        .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: summary.models.map(\.id))
     }
 }
 

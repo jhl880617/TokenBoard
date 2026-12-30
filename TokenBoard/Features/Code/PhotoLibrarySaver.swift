@@ -109,15 +109,20 @@ struct MediaSaveToastView: View {
             (isError ? ClaudeGlyph.alertCircle : ClaudeGlyph.check)
                 .sized(ClaudeGlyph.Size.text)
                 .foregroundStyle(isError ? ClaudePalette.destructive : Color.white)
+                .id(isError ? "err" : "ok")
+                .transition(.familyMorph)
             Text(message)
                 .font(BoardFont.sans(13.5, weight: .medium))
                 .foregroundStyle(.white)
                 .lineLimit(2)
+                .id(message)
+                .transition(.familyMorph)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(Color.black.opacity(0.78), in: Capsule())
         .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+        .animation(FamilySpring.morph, value: message)
         .allowsHitTesting(false)
     }
 }

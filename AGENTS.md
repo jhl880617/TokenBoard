@@ -31,3 +31,21 @@
 | 性能与连接 | 在相同条件下比较改动前后的首屏、手势返回、刷新或重连表现，按需区分局域网和隧道。 |
 
 优先用模拟配置做回归测试，避免改变用户的真实偏好和会话。交付时说明实际验证过的场景，区分编译通过、安装成功和真机行为验证。
+
+## 打包 IPA 给手机安装（BariStore，2026-12-30 起）
+
+手机上的 TokenBoard 由 BariStore 自签、每天凌晨自动续签。改完代码打包新版时，严格按以下步骤，不要用 Xcode 签名安装到手机（会与 BariStore 证书互吊），不要改包名。
+
+1. **带正确包名构建**（脚本默认包名 `com.tokenboard.app` 覆盖不了手机现有 App）：
+
+   ```bash
+   TOKENBOARD_BUNDLE_ID=com.taoxu.tokenboard ./scripts/build-ipa.sh
+   ```
+
+2. **ad-hoc 签名嵌入共享钥匙串权限**：脚本产出的是未签名 IPA，源码 entitlements 只是模板，不做这步小组件会空（共享钥匙串权限丢失）。解包后先签 appex 再签主 App：
+   - 小组件 `Payload/TokenBoard.app/PlugIns/TokenBoardWidget.appex` 嵌 `keychain-access-groups`：`AR87SV64X8.com.taoxu.tokenboard.widget` + `AR87SV64X8.com.taoxu.tokenboard.shared`
+   - 主 App `Payload/TokenBoard.app` 嵌：`AR87SV64X8.com.taoxu.tokenboard` + `AR87SV64X8.com.taoxu.tokenboard.shared`
+   - 命令形如 `codesign -f -s - --entitlements <plist> <路径>`，plist 里只放展开后的 `keychain-access-groups` 数组。
+   - 签完重新 zip 成 IPA，用 `codesign -d --entitlements - <路径>` 回读验证主 App 与小组件两边的组都在。
+3. **覆盖 iCloud 成品**：核对新包大小、包内主 App 与 `PlugIns/TokenBoardWidget.appex` 齐全后，直接覆盖到 `/Users/tao-xu/Library/Mobile Documents/com~apple~CloudDocs/IPA/TokenBoard.ipa`（用户从手机「文件」里取这个包安装）。
+4. **手机安装提示（交付时告诉用户）**：BariStore 选「安装」、自定 App ID 填 `com.taoxu.tokenboard`、「使用主描述文件」必须关。

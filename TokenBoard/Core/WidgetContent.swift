@@ -220,7 +220,8 @@ struct TokenWidgetView: View {
         account?.id ?? balance?.id ?? quotaTarget?.accountID ?? WidgetServiceTarget.parseBalanceID(entry.serviceID)
     }
     private var icon: String {
-        switch resolvedEntityID {
+        let baseID = resolvedEntityID?.split(separator: "@", maxSplits: 1).first.map(String.init) ?? resolvedEntityID
+        return switch baseID {
         case "codex": "BrandCodex"
         case "claude": "BrandClaude"
         case "antigravity": "BrandAntigravity"
@@ -231,7 +232,9 @@ struct TokenWidgetView: View {
         case "deepseek": "BrandDeepSeek"
         case "kiro": "BrandKiro"
         case "devin": "BrandDevin"
-        default: (resolvedEntityID ?? "").hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
+        case "cursor": "CodeHarnessCursor"
+        case "windsurf": "BrandWindsurf"
+        default: (baseID ?? "").hasPrefix("vpn") ? "BrandVpn" : "BrandRelay"
         }
     }
     private enum HeaderTimestampMode {
@@ -710,6 +713,7 @@ struct WidgetProviderIcon: View {
         case "BrandDeepSeek": 1.05
         case "BrandVpn": 0.98
         case "BrandRelay": 1.04
+        case "BrandWindsurf": 1.08
         default: 1
         }
     }

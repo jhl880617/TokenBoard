@@ -8,6 +8,7 @@ struct CodeQuestionCardView: View {
     let isSubmitting: Bool
     let onSubmit: ([String: [String]], [String: [CodeAttachmentUpload]]) -> Void
     let onDismiss: () -> Void
+    let onPreviewImage: ((UIImage, String) -> Void)?
 
     @State private var selections: [String: Set<String>] = [:]
     @State private var customTexts: [String: String] = [:]
@@ -21,12 +22,14 @@ struct CodeQuestionCardView: View {
         request: CodeApprovalRequest,
         isSubmitting: Bool,
         onSubmit: @escaping ([String: [String]], [String: [CodeAttachmentUpload]]) -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping () -> Void,
+        onPreviewImage: ((UIImage, String) -> Void)? = nil
     ) {
         self.request = request
         self.isSubmitting = isSubmitting
         self.onSubmit = onSubmit
         self.onDismiss = onDismiss
+        self.onPreviewImage = onPreviewImage
         var texts: [String: String] = [:]
         for question in request.questions ?? [] where !question.initialAnswer.isEmpty {
             texts[question.id] = question.initialAnswer
@@ -242,11 +245,18 @@ struct CodeQuestionCardView: View {
                         ForEach(items) { upload in
                             ZStack(alignment: .topTrailing) {
                                 if let data = upload.previewData, let img = UIImage(data: data) {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fill)
-                                        .frame(width: 52, height: 52)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    Button {
+                                        ClaudeHaptics.selection()
+                                        onPreviewImage?(img, upload.name)
+                                    } label: {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                            .frame(width: 52, height: 52)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("预览图片 \(upload.name)")
                                 } else {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .fill(ClaudePalette.composerPlusFill)

@@ -166,9 +166,11 @@ public struct RangeLens: View {
         public var chartHeight: CGFloat
         /// The readout numeral size in points; it scales with Dynamic Type.
         public var numeralSize: CGFloat
+        /// The shadow opacity cast by the liquid glass lens in light mode.
+        public var lensShadowOpacity: Double
 
         /// Pass only what you want to change; `nil` keeps the house palette value.
-        public init(accent: Color? = nil, accentInk: Color? = nil, text: Color? = nil, secondary: Color? = nil, tertiary: Color? = nil, dim: Color? = nil, grid: Color? = nil, track: Color? = nil, chartHeight: CGFloat = 160, numeralSize: CGFloat = 32) {
+        public init(accent: Color? = nil, accentInk: Color? = nil, text: Color? = nil, secondary: Color? = nil, tertiary: Color? = nil, dim: Color? = nil, grid: Color? = nil, track: Color? = nil, chartHeight: CGFloat = 160, numeralSize: CGFloat = 32, lensShadowOpacity: Double = 0.07) {
             self.accent = accent ?? RangeLensPalette.red
             self.accentInk = accentInk ?? RangeLensPalette.ink
             self.text = text ?? RangeLensPalette.text
@@ -179,6 +181,7 @@ public struct RangeLens: View {
             self.track = track ?? RangeLensPalette.track
             self.chartHeight = max(chartHeight, 80)
             self.numeralSize = max(numeralSize, 17)
+            self.lensShadowOpacity = max(0, lensShadowOpacity)
         }
 
         public static let standard = Style()
@@ -234,6 +237,7 @@ public struct RangeLens: View {
     private let unit: String?
     private let minimumSpan: Int
     private let showsAverage: Bool
+    private let showsReadout: Bool
     private let messages: Messages
     private let style: Style
     private let valueLabel: (Double) -> String
@@ -245,6 +249,7 @@ public struct RangeLens: View {
         unit: String? = nil,
         minimumSpan: Int = 7,
         showsAverage: Bool = true,
+        showsReadout: Bool = true,
         messages: Messages = .standard,
         style: Style = .standard,
         valueLabel: @escaping (Double) -> String = { abs($0) >= 100 ? $0.formatted(.number.precision(.fractionLength(0))) : $0.formatted(.number.precision(.fractionLength(0...1))) }
@@ -255,6 +260,7 @@ public struct RangeLens: View {
         self.unit = unit
         self.minimumSpan = max(minimumSpan, 1)
         self.showsAverage = showsAverage
+        self.showsReadout = showsReadout
         self.messages = messages
         self.style = style
         self.valueLabel = valueLabel
@@ -285,7 +291,9 @@ public struct RangeLens: View {
         let window = model.window(of: shown, minimum: minimumSpan)
         let ceiling = RangeLensScale(peak: window.map { model.peak($0) } ?? 0)
         VStack(alignment: .leading, spacing: 18) {
-            readout(model, window)
+            if showsReadout {
+                readout(model, window)
+            }
             detail(model, shown, window, scale: ceiling)
             strip(model, shown, window)
         }
@@ -505,7 +513,7 @@ public struct RangeLens: View {
         let swell: CGFloat = held == .body && !reduceMotion ? 3 : 0
         let leading: RangeLensPart = isRTL ? .upper : .lower
         let trailing: RangeLensPart = isRTL ? .lower : .upper
-        return PieceLiquidGroup {
+        return PieceLiquidGroup(shadowOpacity: style.lensShadowOpacity) {
             HStack(spacing: PieceLiquid.joined) {
                 grip(held == leading)
                 Color.clear
@@ -1701,12 +1709,13 @@ private enum PieceLiquid {
 private struct PieceLiquidGroup<Content: View>: View {
     var spacing: CGFloat = PieceLiquid.merge
     var lift = true
+    var shadowOpacity: Double = 0.07
     @ViewBuilder var content: Content
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         container
-            .shadow(color: .black.opacity(lift && colorScheme == .light ? 0.07 : 0), radius: 18, y: 8)
+            .shadow(color: .black.opacity(lift && colorScheme == .light ? shadowOpacity : 0), radius: 14, y: 5)
     }
 
     @ViewBuilder private var container: some View {

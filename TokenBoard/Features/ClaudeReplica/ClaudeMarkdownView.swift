@@ -1077,6 +1077,7 @@ private struct ClaudeInlineMediaCard: View {
     @State private var isLoading: Bool
     @State private var pendingLocalMediaPath: String?
     @State private var isLoadingLocalMedia = false
+    @State private var localMediaProgress: FileDownloadProgress?
     @State private var failedMessage: String?
     @State private var fullscreenImage: IdentifiablePreviewImage?
     @State private var player: AVPlayer?
@@ -1159,15 +1160,44 @@ private struct ClaudeInlineMediaCard: View {
                                     .foregroundStyle(ClaudePalette.ink)
                             }
                         }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(displayCaption)
-                                .font(BoardFont.sans(14, weight: .medium))
-                                .foregroundStyle(ClaudePalette.ink)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text(isLoadingLocalMedia ? "正在下载…" : (isAudioOnly ? "点按加载并播放音频" : "点按加载并播放视频"))
-                                .font(BoardFont.sans(12))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(displayCaption)
+                                    .font(BoardFont.sans(14, weight: .medium))
+                                    .foregroundStyle(ClaudePalette.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if isLoadingLocalMedia, let percent = localMediaProgress?.percentText {
+                                    Spacer(minLength: 4)
+                                    Text(percent)
+                                        .font(BoardFont.sans(12.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(BoardTheme.accent)
+                                }
+                            }
+                            if isLoadingLocalMedia, let progress = localMediaProgress {
+                                if let fraction = progress.fraction {
+                                    ProgressView(value: fraction)
+                                        .progressViewStyle(.linear)
+                                        .tint(BoardTheme.accent)
+                                } else {
+                                    ProgressView()
+                                        .progressViewStyle(.linear)
+                                        .tint(BoardTheme.accent)
+                                }
+                                HStack(spacing: 8) {
+                                    Text(progress.speedText)
+                                        .font(BoardFont.sans(11.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(ClaudePalette.ink)
+                                    Spacer(minLength: 6)
+                                    Text(progress.sizeText)
+                                        .font(BoardFont.sans(11.5).monospacedDigit())
+                                        .foregroundStyle(ClaudePalette.secondaryInk)
+                                }
+                            } else {
+                                Text(isLoadingLocalMedia ? "正在连接…" : (isAudioOnly ? "点按加载并播放音频" : "点按加载并播放视频"))
+                                    .font(BoardFont.sans(12))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                            }
                         }
                         Spacer(minLength: 4)
                     }
@@ -1380,10 +1410,18 @@ private struct ClaudeInlineMediaCard: View {
 
     private func loadPendingLocalMedia(path localPath: String) async {
         isLoadingLocalMedia = true
-        defer { isLoadingLocalMedia = false }
+        localMediaProgress = nil
+        defer {
+            isLoadingLocalMedia = false
+            localMediaProgress = nil
+        }
         let ext = (localPath as NSString).pathExtension.lowercased()
         do {
-            let payload = try await MacFileClient.shared.read(path: localPath)
+            let payload = try await MacFileClient.shared.read(path: localPath) { progress in
+                Task { @MainActor in
+                    localMediaProgress = progress
+                }
+            }
             guard let data = payload.rawData else {
                 pendingLocalMediaPath = nil
                 failedMessage = "文件暂无可预览内容"

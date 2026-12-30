@@ -260,6 +260,40 @@ struct UsageFilteringChecks {
         )
         precondition(futureMultiTrackAccount.visibleWindows.map(\.id) == ["a-weekly", "b-5h", "b-monthly"])
 
+        // 验证多目录拆分出的 @source-* 子源在按基础服务（如 antigravity）筛选时自动汇总，且不串入其他自定义实例
+        let splitSourcesSummary = UsageSummary(
+            period: .today,
+            models: [
+                ModelUsage(id: "t3:antigravity@source-aaa:gemini-4-neon", name: "gemini-4-neon", providerID: "antigravity@source-aaa", source: "Antigravity · T3 托管", tokenCount: 1200, estimatedCostUSD: 2.0, requestCount: 3, bucketTokens: [1200, 0]),
+                ModelUsage(id: "t3:antigravity@source-bbb:gemini-4-helium", name: "gemini-4-helium", providerID: "antigravity@source-bbb", source: "Antigravity · CLI", tokenCount: 800, estimatedCostUSD: 1.0, requestCount: 2, bucketTokens: [0, 800]),
+                ModelUsage(id: "t3:antigravity@work:gemini-4-neon", name: "gemini-4-neon", providerID: "antigravity@work", source: "Antigravity · Work", tokenCount: 500, estimatedCostUSD: 0.5, requestCount: 1, bucketTokens: [500, 0])
+            ],
+            previousTokenCount: 900,
+            previousByProvider: [
+                "antigravity@source-aaa": 400,
+                "antigravity@source-bbb": 200,
+                "antigravity@work": 300
+            ]
+        )
+        let agAllSources = splitSourcesSummary.filtered(providerID: "antigravity")
+        precondition(agAllSources.models.count == 2)
+        precondition(agAllSources.tokenCount == 2000 && agAllSources.requestCount == 5)
+        precondition(agAllSources.previousTokenCount == 600)
+        precondition(agAllSources.bucketTotals == [1200, 800])
+        let agSingleSource = splitSourcesSummary.filtered(providerID: "antigravity@source-aaa")
+        precondition(agSingleSource.models.count == 1 && agSingleSource.tokenCount == 1200 && agSingleSource.previousTokenCount == 400)
+        let agWorkInstance = splitSourcesSummary.filtered(providerID: "antigravity@work")
+        precondition(agWorkInstance.models.count == 1 && agWorkInstance.tokenCount == 500 && agWorkInstance.previousTokenCount == 300)
+
+        let splitDay = ActivityDay(date: "2026-12-30", models: [
+            DailyModel(id: "t3:antigravity@source-aaa:gemini-4-neon", name: "gemini-4-neon", providerID: "antigravity@source-aaa", source: "Antigravity · T3 托管", tokenCount: 1200, requestCount: 3, estimatedCostUSD: 2.0),
+            DailyModel(id: "t3:antigravity@source-bbb:gemini-4-helium", name: "gemini-4-helium", providerID: "antigravity@source-bbb", source: "Antigravity · CLI", tokenCount: 800, requestCount: 2, estimatedCostUSD: 1.0),
+            DailyModel(id: "t3:antigravity@work:gemini-4-neon", name: "gemini-4-neon", providerID: "antigravity@work", source: "Antigravity · Work", tokenCount: 500, requestCount: 1, estimatedCostUSD: 0.5)
+        ])
+        precondition(splitDay.matching("antigravity").count == 2)
+        precondition(splitDay.matching("antigravity@source-bbb").count == 1)
+        precondition(splitDay.matching("antigravity@work").count == 1)
+
         let probe = RefreshProbe()
         let store = DashboardStore(repository: probe)
         await store.load()

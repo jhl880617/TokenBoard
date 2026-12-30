@@ -15,6 +15,7 @@ struct CodeSessionComposerHost: View {
     let isUpdatingConfig: Bool
     @FocusState.Binding var isComposerFocused: Bool
     let onOpenModelPicker: (Bool) -> Void
+    var onPreviewImage: ((UIImage, String) -> Void)? = nil
     let onSubmitted: () -> Void
 
     @State private var draft = ""
@@ -92,7 +93,8 @@ struct CodeSessionComposerHost: View {
                                 )
                             }
                         },
-                        onDismiss: { Task { await store.dismissQuestion(req) } }
+                        onDismiss: { Task { await store.dismissQuestion(req) } },
+                        onPreviewImage: onPreviewImage
                     )
                     .id(req.id)
                     .padding(.horizontal, 12)
@@ -949,48 +951,112 @@ struct CodeSessionComposerHost: View {
         .padding(.vertical, 4)
     }
 
+    private static let previewImageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        return cache
+    }()
+
+    private func previewUIImage(for item: CodeAttachmentUpload) -> UIImage? {
+        guard item.kind == "image" else { return nil }
+        let key = item.id.uuidString as NSString
+        if let cached = Self.previewImageCache.object(forKey: key) {
+            return cached
+        }
+        let rawData = item.previewData ?? Data(base64Encoded: item.dataBase64, options: .ignoreUnknownCharacters)
+        guard let rawData, let image = UIImage(data: rawData) else { return nil }
+        Self.previewImageCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private func openImagePreview(for item: CodeAttachmentUpload) {
+        guard let image = previewUIImage(for: item) else { return }
+        ClaudeHaptics.selection()
+        isComposerFocused = false
+        onPreviewImage?(image, item.name)
+    }
+
     private var attachmentStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pendingAttachments) { item in
+                    let previewImg = previewUIImage(for: item)
                     HStack(spacing: 6) {
-                        Group {
-                            switch item.uploadState {
-                            case .uploading:
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .frame(width: 14, height: 14)
-                            case .failed:
-                                Button {
-                                    ClaudeHaptics.impact()
-                                    startBackgroundUpload(for: item.id)
-                                } label: {
-                                    Image("CodeMenuQueue")
-                                        .renderingMode(.template)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 13, height: 13)
-                                        .foregroundStyle(ClaudePalette.destructive)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("重试上传 \(item.name)")
-                            case .idle:
+                        if case .failed = item.uploadState {
+                            Button {
+                                ClaudeHaptics.impact()
+                                startBackgroundUpload(for: item.id)
+                            } label: {
                                 Image("CodeMenuQueue")
                                     .renderingMode(.template)
                                     .resizable()
                                     .scaledToFit()
                                     .frame(width: 13, height: 13)
-                                    .foregroundStyle(ClaudePalette.secondaryInk)
-                            case .uploaded:
-                                (item.kind == "image" ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13)
+                                    .foregroundStyle(ClaudePalette.destructive)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("重试上传 \(item.name)")
+                        }
+
+                        if item.kind == "image", let previewImg {
+                            Button {
+                                openImagePreview(for: item)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    ZStack {
+                                        Image(uiImage: previewImg)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 22, height: 22)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        if case .uploading = item.uploadState {
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(Color.black.opacity(0.45))
+                                                .frame(width: 22, height: 22)
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .tint(.white)
+                                        }
+                                    }
+                                    Text(item.name)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("预览图片 \(item.name)")
+                        } else {
+                            HStack(spacing: 6) {
+                                Group {
+                                    switch item.uploadState {
+                                    case .uploading:
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .frame(width: 14, height: 14)
+                                    case .failed:
+                                        EmptyView()
+                                    case .idle:
+                                        Image("CodeMenuQueue")
+                                            .renderingMode(.template)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(width: 13, height: 13)
+                                            .foregroundStyle(ClaudePalette.secondaryInk)
+                                    case .uploaded:
+                                        (item.kind == "image" ? ClaudeGlyph.photo : ClaudeGlyph.paperclip).sized(13)
+                                    }
+                                }
+                                Text(item.name)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 150, alignment: .leading)
                             }
                         }
-                        Text(item.name)
-                            .lineLimit(1)
-                            .frame(maxWidth: 150, alignment: .leading)
+
                         Button {
                             attachmentUploadTasks[item.id]?.cancel()
                             attachmentUploadTasks.removeValue(forKey: item.id)
+                            Self.previewImageCache.removeObject(forKey: item.id.uuidString as NSString)
                             pendingAttachments.removeAll { $0.id == item.id }
                         } label: {
                             ClaudeGlyph.close.sized(11)
@@ -1001,7 +1067,8 @@ struct CodeSessionComposerHost: View {
                     }
                     .font(BoardFont.sans(12))
                     .foregroundStyle(item.uploadState.failureMessage != nil ? ClaudePalette.destructive : ClaudePalette.ink)
-                    .padding(.leading, 9)
+                    .padding(.leading, (previewImg != nil && item.uploadState.failureMessage == nil) ? 4 : 9)
+                    .padding(.vertical, 3)
                     .background(ClaudePalette.composerPlusFill, in: Capsule())
                 }
             }
@@ -1031,7 +1098,8 @@ struct CodeSessionComposerHost: View {
             kind: isImage ? "image" : "file",
             name: name,
             mimeType: mimeType,
-            dataBase64: encoded
+            dataBase64: encoded,
+            previewData: isImage ? data : nil
         )
         pendingAttachments.append(item)
         #if DEBUG

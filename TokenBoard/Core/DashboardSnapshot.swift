@@ -101,6 +101,13 @@ enum UsageSourcePolicy {
         let normalized = id.lowercased().filter { $0.isLetter || $0.isNumber }
         return normalized != "ciyuan" && normalized != "commandcode"
     }
+
+    /// 匹配来源筛选：当按基础服务（如 "antigravity"）筛选时，同时聚合同一服务按本地目录拆出的 `@source-*` 子源。
+    static func matches(_ id: String, filter providerID: String?) -> Bool {
+        guard isVisible(id) else { return false }
+        guard let providerID else { return true }
+        return id == providerID || id.hasPrefix(providerID + "@source-")
+    }
 }
 
 struct UsageMatchKey: Codable, Hashable, Sendable {
@@ -205,7 +212,7 @@ struct ActivityDay: Identifiable, Codable, Sendable {
     var hasUnpricedModels: Bool { models.contains { $0.isPartlyUnpriced } }
 
     func matching(_ providerID: String?) -> [DailyModel] {
-        models.filter { UsageSourcePolicy.isVisible($0.providerID) && (providerID == nil || $0.providerID == providerID) }
+        models.filter { UsageSourcePolicy.matches($0.providerID, filter: providerID) }
     }
 }
 
@@ -926,7 +933,7 @@ struct UsageSummary: Codable, Sendable {
 
     func filtered(providerID: String?, model: String? = nil) -> UsageSummary {
         func matches(_ id: String) -> Bool {
-            UsageSourcePolicy.isVisible(id) && (providerID == nil || providerID == id)
+            UsageSourcePolicy.matches(id, filter: providerID)
         }
         var result = self
         result.models = models.filter {

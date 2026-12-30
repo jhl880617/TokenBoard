@@ -251,10 +251,10 @@ struct ClaudeComposerView: View {
                 }
             }
             .id(iconState)
-            .transition(.scale(scale: 0.72).combined(with: .opacity))
+            .transition(.familyMorph)
         }
         .compositingGroup()
-        .animation(ClaudeMotion.resolve(ClaudeMotion.quick, reduceMotion: reduceMotion), value: isActive)
-        .animation(ClaudeMotion.resolve(ClaudeMotion.quick, reduceMotion: reduceMotion), value: iconState)
+        .animation(FamilySpring.resolve(FamilySpring.morph, reduceMotion: reduceMotion), value: isActive)
+        .animation(FamilySpring.resolve(FamilySpring.morph, reduceMotion: reduceMotion), value: iconState)
     }
 }

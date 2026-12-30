@@ -397,8 +397,10 @@ struct ClaudeBrowseView: View {
                                     navigate { store.selectSession(session, returningTo: page) }
                                 }
                             } label: {
-                                row(icon: .chat, title: store.displayTitle(for: session),
-                                    subtitle: relativeDate(session.updatedAt), selected: selecting ? selectedSessions.contains(session.id) : nil)
+                                row(icon: page == .recent ? nil : .chat,
+                                    title: store.displayTitle(for: session),
+                                    subtitle: relativeDate(session.updatedAt),
+                                    selected: selecting ? selectedSessions.contains(session.id) : nil)
                                     .background(ClaudePalette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             .buttonStyle(.plain)
@@ -454,33 +456,37 @@ struct ClaudeBrowseView: View {
         }
     }
 
-    private func row(icon: ClaudeGlyph, title: String, subtitle: String, projectIcon: Bool = false, selected: Bool? = nil) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            Group {
-                if let selected {
-                    (selected ? ClaudeGlyph.selectedCircle : .circle).sized(ClaudeGlyph.Size.emphasis)
-                } else {
-                    icon.sized(projectIcon ? ClaudeGlyph.Size.inline : 18)
+    private func row(icon: ClaudeGlyph?, title: String, subtitle: String, projectIcon: Bool = false, selected: Bool? = nil) -> some View {
+        let showsLeading = selected != nil || icon != nil
+        return HStack(alignment: .center, spacing: 14) {
+            if showsLeading {
+                Group {
+                    if let selected {
+                        (selected ? ClaudeGlyph.selectedCircle : .circle).sized(ClaudeGlyph.Size.emphasis)
+                    } else if let icon {
+                        icon.sized(projectIcon ? ClaudeGlyph.Size.inline : 18)
+                    }
                 }
+                .foregroundStyle(selected == true ? BoardTheme.accent : ClaudePalette.mutedInk)
+                .frame(width: 24, height: 24)
+                .background(projectIcon ? ClaudePalette.composerPlusFill : .clear, in: .rect(cornerRadius: 7))
+                .accessibilityHidden(true)
             }
-            .foregroundStyle(ClaudePalette.mutedInk)
-            .frame(width: 24, height: 24)
-            .background(projectIcon ? ClaudePalette.composerPlusFill : .clear, in: .rect(cornerRadius: 7))
-            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(BoardFont.isolatingFallbacks(title))
-                    .font(BoardFont.sans(16))
+                    .font(BoardFont.sans(16, weight: icon == nil ? .medium : .regular))
                     .foregroundStyle(ClaudePalette.ink)
                     .lineLimit(1)
                 Text(subtitle)
                     .font(BoardFont.sans(13))
                     .foregroundStyle(ClaudePalette.placeholderInk)
+                    .monospacedDigit()
             }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
-        .padding(.top, 12)
-        .frame(height: 70, alignment: .top)
+        .padding(.vertical, icon == nil ? 11 : 12)
+        .frame(minHeight: icon == nil ? 62 : 70, alignment: icon == nil ? .center : .top)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected == true ? .isSelected : [])

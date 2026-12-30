@@ -44,6 +44,279 @@ struct MacFileContent: Decodable, Sendable {
     }
 }
 
+struct FileDownloadProgress: Equatable, Sendable {
+    let receivedBytes: Int64
+    let totalBytes: Int64?
+    let bytesPerSecond: Double
+
+    var fraction: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(1, max(0, Double(receivedBytes) / Double(totalBytes)))
+    }
+
+    var percentText: String? {
+        guard let fraction else { return nil }
+        return "\(Int((fraction * 100).rounded()))%"
+    }
+
+    var speedText: String {
+        Self.formatSpeed(bytesPerSecond)
+    }
+
+    var sizeText: String {
+        let received = Self.formatByteCount(receivedBytes)
+        if let totalBytes, totalBytes > 0 {
+            return "\(received)/\(Self.formatByteCount(totalBytes))"
+        }
+        return received
+    }
+
+    static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return "0 KB/s" }
+        let kb = bytesPerSecond / 1024
+        if kb < 1 {
+            return "\(Int(bytesPerSecond.rounded())) B/s"
+        }
+        let mb = kb / 1024
+        if mb < 1 {
+            return kb < 100
+                ? "\(trimTrailingZeros(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), kb))) KB/s"
+                : "\(Int(kb.rounded())) KB/s"
+        }
+        let gb = mb / 1024
+        if gb < 1 {
+            return "\(trimTrailingZeros(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), mb))) MB/s"
+        }
+        return "\(trimTrailingZeros(String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), gb))) GB/s"
+    }
+
+    static func formatByteCount(_ bytes: Int64) -> String {
+        let value = max(0, bytes)
+        if value < 1024 {
+            return "\(value) B"
+        }
+        let kb = Double(value) / 1024
+        let mb = kb / 1024
+        if mb < 1 {
+            return "\(Int(kb.rounded())) KB"
+        }
+        let gb = mb / 1024
+        if gb < 1 {
+            let formatted = mb < 10
+                ? String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), mb)
+                : String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), mb)
+            return "\(trimTrailingZeros(formatted)) MB"
+        }
+        let formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), gb)
+        return "\(trimTrailingZeros(formatted)) GB"
+    }
+
+    private static func trimTrailingZeros(_ text: String) -> String {
+        guard text.contains(".") else { return text }
+        var result = text
+        while result.last == "0" { result.removeLast() }
+        if result.last == "." { result.removeLast() }
+        return result
+    }
+}
+
+enum StreamingHTTPDownloadError: Error {
+    case sizeLimitExceeded(Int)
+}
+
+/// 共享流式 HTTP 下载器：通过 URLSessionDataDelegate 按数据块累积字节并计算平滑瞬时网速。
+final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = StreamingHTTPDownloader()
+
+    private final class Transfer: @unchecked Sendable {
+        var response: URLResponse?
+        var data = Data()
+        var receivedBytes: Int64 = 0
+        var totalBytes: Int64?
+        var reportsProgress = false
+        let maxBytes: Int?
+        let onProgress: (@Sendable (FileDownloadProgress) -> Void)?
+        var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        var lastReportedAt: CFAbsoluteTime = 0
+        var samples: [(time: CFAbsoluteTime, bytes: Int64)]
+        var customError: Error?
+
+        init(maxBytes: Int?, onProgress: (@Sendable (FileDownloadProgress) -> Void)?) {
+            self.maxBytes = maxBytes
+            self.onProgress = onProgress
+            self.samples = [(CFAbsoluteTimeGetCurrent(), 0)]
+        }
+
+        func currentSpeed(now: CFAbsoluteTime) -> Double {
+            let window: CFAbsoluteTime = 0.8
+            while samples.count > 2, now - samples[0].time > window {
+                samples.removeFirst()
+            }
+            guard let anchor = samples.first else { return 0 }
+            let deltaBytes = receivedBytes - anchor.bytes
+            guard deltaBytes > 0 else { return 0 }
+            let deltaTime = max(now - anchor.time, 0.05)
+            return Double(deltaBytes) / deltaTime
+        }
+
+        func emitProgress(now: CFAbsoluteTime, force: Bool) {
+            guard reportsProgress, let onProgress else { return }
+            guard force || now - lastReportedAt >= 0.08 else { return }
+            lastReportedAt = now
+            let reportedTotal: Int64? = totalBytes.map { max($0, receivedBytes) }
+            onProgress(FileDownloadProgress(
+                receivedBytes: receivedBytes,
+                totalBytes: reportedTotal,
+                bytesPerSecond: currentSpeed(now: now)
+            ))
+        }
+    }
+
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 30
+        config.httpMaximumConnectionsPerHost = 6
+        let queue = OperationQueue()
+        queue.name = "TokenBoard.StreamingHTTPDownloader"
+        queue.maxConcurrentOperationCount = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }()
+
+    func fetch(
+        request: URLRequest,
+        maxBytes: Int? = nil,
+        onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
+    ) async throws -> (Data, URLResponse) {
+        let task = session.dataTask(with: request)
+        let taskId = task.taskIdentifier
+        let transfer = Transfer(maxBytes: maxBytes, onProgress: onProgress)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                transfer.continuation = continuation
+                transfers[taskId] = transfer
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.finishTransfer(taskId: taskId, task: task, result: .failure(CancellationError()))
+        }
+    }
+
+    private func finishTransfer(
+        taskId: Int,
+        task: URLSessionTask? = nil,
+        result: Result<(Data, URLResponse), Error>
+    ) {
+        lock.lock()
+        let transfer = transfers.removeValue(forKey: taskId)
+        let continuation = transfer?.continuation
+        transfer?.continuation = nil
+        lock.unlock()
+        task?.cancel()
+        continuation?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        let transfer = transfers[dataTask.taskIdentifier]
+        lock.unlock()
+        guard let transfer else {
+            completionHandler(.cancel)
+            return
+        }
+        transfer.response = response
+        let http = response as? HTTPURLResponse
+        let isSuccess = http.map { (200..<300).contains($0.statusCode) } ?? true
+        let isDir = http?.value(forHTTPHeaderField: "X-TB-File-Kind")?.lowercased() == "dir"
+        transfer.reportsProgress = isSuccess && !isDir
+
+        let headerSize = http?.value(forHTTPHeaderField: "X-TB-File-Size").flatMap(Int64.init)
+        let hasContentEncoding = (http?.value(forHTTPHeaderField: "Content-Encoding") ?? "").isEmpty == false
+        let expected: Int64?
+        if hasContentEncoding, let headerSize, headerSize > 0 {
+            expected = headerSize
+        } else if response.expectedContentLength > 0 {
+            expected = response.expectedContentLength
+        } else if let headerSize, headerSize > 0 {
+            expected = headerSize
+        } else {
+            expected = nil
+        }
+        transfer.totalBytes = expected
+
+        if isSuccess, let maxBytes = transfer.maxBytes, let expected, expected > Int64(maxBytes) {
+            transfer.customError = StreamingHTTPDownloadError.sizeLimitExceeded(maxBytes)
+            completionHandler(.cancel)
+            return
+        }
+        if isSuccess, let expected, expected > 0, expected <= 64 * 1024 * 1024 {
+            transfer.data.reserveCapacity(Int(expected))
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        transfer.samples = [(now, 0)]
+        transfer.emitProgress(now: now, force: true)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let transfer = transfers[dataTask.taskIdentifier]
+        lock.unlock()
+        guard let transfer else { return }
+        if let maxBytes = transfer.maxBytes, transfer.data.count + data.count > maxBytes {
+            transfer.customError = StreamingHTTPDownloadError.sizeLimitExceeded(maxBytes)
+            dataTask.cancel()
+            return
+        }
+        transfer.data.append(data)
+        transfer.receivedBytes += Int64(data.count)
+        let now = CFAbsoluteTimeGetCurrent()
+        transfer.samples.append((now, transfer.receivedBytes))
+        transfer.emitProgress(now: now, force: false)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let transfer = transfers.removeValue(forKey: task.taskIdentifier)
+        let continuation = transfer?.continuation
+        transfer?.continuation = nil
+        lock.unlock()
+        guard let transfer, let continuation else { return }
+        if let customError = transfer.customError {
+            continuation.resume(throwing: customError)
+            return
+        }
+        if let error {
+            continuation.resume(throwing: error)
+            return
+        }
+        guard let response = transfer.response ?? task.response else {
+            continuation.resume(throwing: MacFileError.invalidResponse)
+            return
+        }
+        transfer.emitProgress(now: CFAbsoluteTimeGetCurrent(), force: true)
+        continuation.resume(returning: (transfer.data, response))
+    }
+}
+
 enum MacFileError: LocalizedError {
     case notConfigured
     case missingToken
@@ -130,9 +403,12 @@ actor MacFileClient {
         return try await performJSON(path: "api/v1/fs/list", query: path, as: MacFileListing.self)
     }
 
-    func read(path: String) async throws -> MacFileContent {
+    func read(
+        path: String,
+        onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
+    ) async throws -> MacFileContent {
         if !ConnectionSettings.configured && T3Settings.isConfigured {
-            switch try await T3CodeBackend.shared.readWorkspaceFile(path: path) {
+            switch try await T3CodeBackend.shared.readWorkspaceFile(path: path, onProgress: onProgress) {
             case .directory(let listing):
                 return MacFileContent(path: listing.path, name: (listing.path as NSString).lastPathComponent,
                                       kind: "dir", entries: listing.entries, parent: listing.parent)
@@ -153,7 +429,7 @@ actor MacFileClient {
             guard scope == currentGatewayScope() else { throw CancellationError() }
         }
         do {
-            let content = try await performRawRead(query: path, cached: cachedEntry)
+            let content = try await performRawRead(query: path, cached: cachedEntry, onProgress: onProgress)
             try checkScope()
             storeInCache(content, forKey: path)
             return content
@@ -193,7 +469,11 @@ actor MacFileClient {
         return (candidates, token)
     }
 
-    private func performRawRead(query: String, cached: MacFileContent?) async throws -> MacFileContent {
+    private func performRawRead(
+        query: String,
+        cached: MacFileContent?,
+        onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
+    ) async throws -> MacFileContent {
         let (candidates, token) = try await orderedCandidates()
         var lastError: Error = MacFileError.invalidResponse
         for (index, base) in candidates.enumerated() {
@@ -205,8 +485,8 @@ actor MacFileClient {
 
             let hasMoreCandidates = index + 1 < candidates.count
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-            // 有备用线路时，首条线路用 3 秒快速失败，避免死局域网 IP 长时间卡死转圈
-            request.timeoutInterval = hasMoreCandidates ? 3.5 : 30
+            // 有备用线路时，首条线路用 5 秒快速失败，避免死局域网 IP 长时间卡死转圈，同时兼顾大文件传输抖动
+            request.timeoutInterval = hasMoreCandidates ? 5 : 30
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("TokenBoard/1.0", forHTTPHeaderField: "User-Agent")
             request.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")
@@ -215,7 +495,10 @@ actor MacFileClient {
             }
 
             do {
-                let (data, response) = try await session.data(for: request)
+                let (data, response) = try await StreamingHTTPDownloader.shared.fetch(
+                    request: request,
+                    onProgress: onProgress
+                )
                 guard let http = response as? HTTPURLResponse else { throw MacFileError.invalidResponse }
                 lastWorkingBase = base
                 if http.statusCode == 304, let cached {

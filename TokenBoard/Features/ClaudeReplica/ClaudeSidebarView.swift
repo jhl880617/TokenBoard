@@ -274,13 +274,6 @@ struct ClaudeSidebarView: View {
             .listRowInsets(historyInsets)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                Button(role: .destructive) {
-                    store.sessionToDelete = session
-                } label: {
-                    Label("删除", image: "ClaudeIconTrash")
-                }
-            }
     }
 
     private func sessionRow(_ session: ClaudeChatSession) -> some View {
