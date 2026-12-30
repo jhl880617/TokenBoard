@@ -1,6 +1,27 @@
 import SwiftUI
 import UIKit
 
+enum ComposerAttachmentSource {
+    case camera, photos, files
+}
+
+extension View {
+    // 等待系统菜单和键盘退出。切换会话或离开输入框时取消尚未执行的请求。
+    func attachmentPresentation(
+        _ request: Binding<ComposerAttachmentSource?>,
+        present: @escaping @MainActor (ComposerAttachmentSource) -> Void
+    ) -> some View {
+        task(id: request.wrappedValue) { @MainActor in
+            guard let source = request.wrappedValue else { return }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard !Task.isCancelled, request.wrappedValue == source else { return }
+            request.wrappedValue = nil
+            present(source)
+        }
+        .onDisappear { request.wrappedValue = nil }
+    }
+}
+
 struct ClaudeComposerView: View {
     @Binding var draft: String
     var isStreaming: Bool
@@ -155,7 +176,8 @@ struct ClaudeComposerView: View {
             .lineLimit(1)
             .padding(.horizontal, 14)
             .frame(height: controlSize)
-            .background(Capsule(style: .continuous).fill(ClaudePalette.composerPlusFill))
+            .background(Capsule(style: .continuous).fill(ClaudePalette.composerControlFill))
+            .overlay(Capsule(style: .continuous).strokeBorder(ClaudePalette.composerControlBorder.opacity(0.65), lineWidth: 0.5))
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(ClaudePressButtonStyle(scale: 0.96))
@@ -172,7 +194,9 @@ struct ClaudeComposerView: View {
             }
         } label: {
             ZStack {
-                Circle().fill(ClaudePalette.composerPlusFill)
+                Circle()
+                    .fill(ClaudePalette.composerControlFill)
+                    .overlay(Circle().strokeBorder(ClaudePalette.composerControlBorder.opacity(0.65), lineWidth: 0.5))
                 ClaudePlusIcon(color: ClaudePalette.iconInk, size: ClaudeGlyph.Size.control)
             }
             .frame(width: controlSize, height: controlSize)

@@ -4349,7 +4349,8 @@ actor T3CodeBackend {
         let uploaded = try await upload(attachment, baseURL: baseURL, expectedHost: host)
         guard pairedHostKey == host, source === client else { throw T3CodeError.disconnected }
         guard let attachmentId = uploaded.t3String("id") else { throw T3CodeError.invalidResponse }
-        let sizeBytes = uploaded.t3Int("sizeBytes") ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
+        let localSize = attachment.localFileURL.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+        let sizeBytes = uploaded.t3Int("sizeBytes") ?? localSize ?? Data(base64Encoded: attachment.dataBase64)?.count ?? 0
         return (attachmentId, sizeBytes)
     }
 
@@ -4377,7 +4378,14 @@ actor T3CodeBackend {
     }
 
     private func upload(_ attachment: CodeAttachmentUpload, baseURL: URL, expectedHost: String) async throws -> CodeJSONValue {
-        guard let data = Data(base64Encoded: attachment.dataBase64) else { throw T3CodeError.invalidResponse }
+        let data: Data
+        if let localURL = attachment.localFileURL, let fileData = try? Data(contentsOf: localURL) {
+            data = fileData
+        } else if let decoded = Data(base64Encoded: attachment.dataBase64) {
+            data = decoded
+        } else {
+            throw T3CodeError.invalidResponse
+        }
         let isImage = attachment.kind == "image"
         let result = try await call(
             "attachments.createUploadUrl",

@@ -16,12 +16,14 @@ struct CodeSessionComposerHost: View {
     @FocusState.Binding var isComposerFocused: Bool
     let onOpenModelPicker: (Bool) -> Void
     var onPreviewImage: ((UIImage, String) -> Void)? = nil
+    var onPreviewVideo: ((URL, String) -> Void)? = nil
     let onSubmitted: () -> Void
 
     @State private var draft = ""
     @State private var pendingAttachments: [CodeAttachmentUpload] = []
     @State private var isSending = false
     @State private var isImportingPhotos = false
+    @State private var attachmentRequest: ComposerAttachmentSource?
     @State private var showsCamera = false
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
@@ -37,6 +39,7 @@ struct CodeSessionComposerHost: View {
     @AppStorage(ClaudeFeaturePreference.codeVoiceDictationKey) private var voiceDictationEnabled = false
 
     private static let attachmentLimit = 8 * 1024 * 1024
+    private static let videoAttachmentLimit = 45 * 1024 * 1024
     private static let attachmentCountLimit = 5
 
     private var isRunning: Bool { session?.running == true }
@@ -154,7 +157,7 @@ struct CodeSessionComposerHost: View {
 
             if !readOnly, !isRunning, draft.isEmpty, let suggestion = store.visiblePromptSuggestion {
                 promptSuggestionPill(suggestion)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -170,6 +173,7 @@ struct CodeSessionComposerHost: View {
         }
         .onAppear { draft = store.draft(for: sessionID) }
         .onChange(of: sessionID) { _, _ in
+            attachmentRequest = nil
             speechDictation.stop()
             cancelAllAttachmentUploads()
             pendingAttachments.removeAll()
@@ -212,11 +216,19 @@ struct CodeSessionComposerHost: View {
             }
             .ignoresSafeArea()
         }
+        .attachmentPresentation($attachmentRequest) { source in
+            guard !readOnly, !isSending, !isImportingPhotos else { return }
+            switch source {
+            case .camera: openCameraIfAuthorized()
+            case .photos: showsPhotoPicker = true
+            case .files: showsFileImporter = true
+            }
+        }
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $selectedPhotos,
             maxSelectionCount: Self.attachmentCountLimit,
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .onChange(of: selectedPhotos) { _, items in
             guard !items.isEmpty else { return }
@@ -229,10 +241,19 @@ struct CodeSessionComposerHost: View {
                         attachmentError = "每条消息最多可附加 5 项。"
                         break
                     }
-                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                    let isVideoItem = item.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+                    if isVideoItem {
+                        if let picked = try? await item.loadTransferable(type: CodePickedVideoFile.self) {
+                            await importVideo(url: picked.url)
+                        } else {
+                            attachmentError = "无法读取所选视频。"
+                        }
+                    } else if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
                         importPhoto(image)
+                    } else if let picked = try? await item.loadTransferable(type: CodePickedVideoFile.self) {
+                        await importVideo(url: picked.url)
                     } else {
-                        attachmentError = "无法读取所选照片。"
+                        attachmentError = "无法读取所选照片或视频。"
                     }
                 }
             }
@@ -759,8 +780,8 @@ struct CodeSessionComposerHost: View {
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ClaudePalette.canvas)
-                    .frame(width: 26, height: 26)
+                    .foregroundStyle(Color.white)
+                    .frame(width: 28, height: 28)
                     .background(BoardTheme.accent, in: Circle())
             }
             .buttonStyle(.plain)
@@ -772,17 +793,17 @@ struct CodeSessionComposerHost: View {
                 store.dismissActivePromptSuggestion()
             } label: {
                 ClaudeGlyph.close.sized(11)
-                    .foregroundStyle(ClaudePalette.secondaryInk)
-                    .frame(width: 24, height: 24)
+                    .foregroundStyle(ClaudePalette.tertiaryInk)
+                    .frame(width: 26, height: 26)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("忽略建议")
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .padding(.vertical, 8)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous))
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: ClaudeRadius.composer, style: .continuous))
     }
 
     private func submit(_ text: String, attachments: [CodeAttachmentUpload], fileQuotes: [CodeFileQuote], mode: String) {
@@ -871,25 +892,25 @@ struct CodeSessionComposerHost: View {
     private var attachmentActions: some View {
         Button {
             isComposerFocused = false
-            openCameraIfAuthorized()
+            attachmentRequest = .camera
         } label: {
             Label("拍照", image: "CodeMenuCamera")
         }
-        .disabled(!canSubmit || isImportingPhotos || currentModel?.supportsImages == false || !UIImagePickerController.isSourceTypeAvailable(.camera))
+        .disabled(readOnly || isSending || isImportingPhotos || currentModel?.supportsImages == false || !UIImagePickerController.isSourceTypeAvailable(.camera))
         Button {
             isComposerFocused = false
-            showsPhotoPicker = true
+            attachmentRequest = .photos
         } label: {
-            Label("从相册选取", image: "CodeMenuPhoto")
+            Label("照片与视频", image: "CodeMenuPhoto")
         }
-        .disabled(!canSubmit || isImportingPhotos || currentModel?.supportsImages == false)
+        .disabled(readOnly || isSending || isImportingPhotos)
         Button {
             isComposerFocused = false
-            showsFileImporter = true
+            attachmentRequest = .files
         } label: {
             Label("选择文件", image: "ClaudeIconFolder")
         }
-        .disabled(!canSubmit || isImportingPhotos)
+        .disabled(readOnly || isSending || isImportingPhotos)
 
         Divider()
 
@@ -958,12 +979,12 @@ struct CodeSessionComposerHost: View {
     }()
 
     private func previewUIImage(for item: CodeAttachmentUpload) -> UIImage? {
-        guard item.kind == "image" else { return nil }
+        guard item.kind == "image" || item.isVideo else { return nil }
         let key = item.id.uuidString as NSString
         if let cached = Self.previewImageCache.object(forKey: key) {
             return cached
         }
-        let rawData = item.previewData ?? Data(base64Encoded: item.dataBase64, options: .ignoreUnknownCharacters)
+        let rawData = item.previewData ?? (item.kind == "image" ? Data(base64Encoded: item.dataBase64, options: .ignoreUnknownCharacters) : nil)
         guard let rawData, let image = UIImage(data: rawData) else { return nil }
         Self.previewImageCache.setObject(image, forKey: key)
         return image
@@ -974,6 +995,13 @@ struct CodeSessionComposerHost: View {
         ClaudeHaptics.selection()
         isComposerFocused = false
         onPreviewImage?(image, item.name)
+    }
+
+    private func openVideoPreview(for item: CodeAttachmentUpload) {
+        guard let url = item.localFileURL else { return }
+        ClaudeHaptics.selection()
+        isComposerFocused = false
+        onPreviewVideo?(url, item.name)
     }
 
     private var attachmentStrip: some View {
@@ -1026,6 +1054,44 @@ struct CodeSessionComposerHost: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("预览图片 \(item.name)")
+                        } else if item.isVideo, item.localFileURL != nil {
+                            Button {
+                                openVideoPreview(for: item)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    ZStack {
+                                        if let previewImg {
+                                            Image(uiImage: previewImg)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 22, height: 22)
+                                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(ClaudePalette.border)
+                                                .frame(width: 22, height: 22)
+                                        }
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(Color.black.opacity(0.35))
+                                            .frame(width: 22, height: 22)
+                                        if case .uploading = item.uploadState {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .tint(.white)
+                                        } else {
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    Text(item.name)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("预览视频 \(item.name)")
                         } else {
                             HStack(spacing: 6) {
                                 Group {
@@ -1057,6 +1123,9 @@ struct CodeSessionComposerHost: View {
                             attachmentUploadTasks[item.id]?.cancel()
                             attachmentUploadTasks.removeValue(forKey: item.id)
                             Self.previewImageCache.removeObject(forKey: item.id.uuidString as NSString)
+                            if let localURL = item.localFileURL {
+                                try? FileManager.default.removeItem(at: localURL)
+                            }
                             pendingAttachments.removeAll { $0.id == item.id }
                         } label: {
                             ClaudeGlyph.close.sized(11)
@@ -1202,6 +1271,66 @@ struct CodeSessionComposerHost: View {
         addAttachment(data: jpeg, name: "图片-\(UUID().uuidString.prefix(8)).jpg", mimeType: "image/jpeg", isImage: true)
     }
 
+    private func importVideo(url: URL, preferredName: String? = nil) async {
+        guard pendingAttachments.count < Self.attachmentCountLimit else {
+            attachmentError = "每条消息最多可附加 5 项。"
+            return
+        }
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard fileSize > 0 else {
+            attachmentError = "无法读取所选视频。"
+            return
+        }
+        guard fileSize <= Self.videoAttachmentLimit else {
+            attachmentError = "所选视频超过 45 MB，请裁剪或压缩后再上传。"
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
+        let mimeType = UTType(filenameExtension: ext)?.preferredMIMEType
+            ?? (ext == "mov" ? "video/quicktime" : "video/mp4")
+        let name = preferredName ?? "视频-\(UUID().uuidString.prefix(8)).\(ext)"
+        let thumbData = await Self.generateVideoThumbnail(url: url)
+
+        let item = CodeAttachmentUpload(
+            kind: "file",
+            name: name,
+            mimeType: mimeType,
+            dataBase64: "",
+            previewData: thumbData,
+            localFileURL: url
+        )
+        pendingAttachments.append(item)
+        #if DEBUG
+        if store.isDebugDemoMode {
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == item.id }) {
+                pendingAttachments[idx].uploadState = .uploaded
+            }
+            return
+        }
+        #endif
+        if store.linkPhase.isConnected {
+            startBackgroundUpload(for: item.id)
+        }
+    }
+
+    private nonisolated static func generateVideoThumbnail(url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        return await withCheckedContinuation { continuation in
+            generator.generateCGImageAsynchronously(for: .zero) { cgImage, _, _ in
+                if let cgImage {
+                    let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.72)
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
     private func importFiles(_ urls: [URL]) {
         for url in urls {
             guard pendingAttachments.count < Self.attachmentCountLimit else {
@@ -1216,11 +1345,25 @@ struct CodeSessionComposerHost: View {
                     attachmentError = "请选择普通文件。"
                     continue
                 }
+                let type = info.contentType ?? UTType(filenameExtension: url.pathExtension)
+                let isVideo = type?.conforms(to: .movie) == true || type?.conforms(to: .video) == true
+                if isVideo {
+                    guard count <= Self.videoAttachmentLimit else {
+                        attachmentError = "\(url.lastPathComponent) 超过 45 MB。"
+                        continue
+                    }
+                    if let copiedURL = CodePickedVideoFile.copyToTemp(from: url) {
+                        let fileName = url.lastPathComponent
+                        Task { await importVideo(url: copiedURL, preferredName: fileName) }
+                    } else {
+                        attachmentError = "无法读取 \(url.lastPathComponent)。"
+                    }
+                    continue
+                }
                 guard count <= Self.attachmentLimit else {
                     attachmentError = "\(url.lastPathComponent) 超过 8 MB。"
                     continue
                 }
-                let type = info.contentType ?? UTType(filenameExtension: url.pathExtension)
                 addAttachment(
                     data: try Data(contentsOf: url),
                     name: url.lastPathComponent,
@@ -1230,6 +1373,33 @@ struct CodeSessionComposerHost: View {
             } catch {
                 attachmentError = "无法读取 \(url.lastPathComponent)。"
             }
+        }
+    }
+}
+
+private struct CodePickedVideoFile: Transferable {
+    let url: URL
+
+    static func copyToTemp(from source: URL) -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tb-picked-media", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ext = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
+        let dest = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.copyItem(at: source, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            guard let copied = copyToTemp(from: received.file) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return Self(url: copied)
         }
     }
 }

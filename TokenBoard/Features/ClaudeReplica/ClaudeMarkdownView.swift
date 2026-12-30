@@ -62,6 +62,7 @@ struct ClaudeMarkdownView: View, Equatable {
                 blockView(block)
             }
         }
+        .tint(ClaudePalette.linkInk)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -197,6 +198,9 @@ private enum ClaudeInlineMarkdown {
                     attr[run.range].font = BoardFont.font(baseSize, weight: .semibold)
                 } else {
                     attr[run.range].font = BoardFont.font(baseSize, weight: defaultWeight)
+                }
+                if run.link != nil {
+                    attr[run.range].foregroundColor = ClaudePalette.linkInk
                 }
             }
             if let key {
@@ -377,7 +381,7 @@ private struct ClaudeTableBlock: View, Equatable {
     let rows: [[String]]
     private let columns: Int
     private let columnMaxUnits: [CGFloat]
-    @State private var availableWidth: CGFloat = 384
+    @State private var availableWidth: CGFloat = 358
 
     init(header: [String], aligns: [ClaudeTableAlign], rows: [[String]]) {
         self.header = header
@@ -1021,9 +1025,29 @@ private final class ClaudeInlineMediaImageCache: @unchecked Sendable {
         c.totalCostLimit = 160 * 1024 * 1024
         return c
     }()
+    private let sizeLock = NSLock()
+    private var aspectRatios: [String: CGFloat] = [:]
+
+    func cachedAspectRatio(forKey key: String) -> CGFloat? {
+        sizeLock.lock()
+        defer { sizeLock.unlock() }
+        return aspectRatios[key]
+    }
+
+    func rememberSize(_ size: CGSize, forKey key: String) {
+        guard size.width > 1, size.height > 1 else { return }
+        let ratio = size.width / size.height
+        sizeLock.lock()
+        if aspectRatios.count > 400 { aspectRatios.removeAll(keepingCapacity: true) }
+        aspectRatios[key] = ratio
+        sizeLock.unlock()
+    }
 
     func image(forKey key: String) -> UIImage? {
-        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let hit = cache.object(forKey: key as NSString) {
+            rememberSize(hit.size, forKey: key)
+            return hit
+        }
         if let data = MediaDiskCache.shared.loadData(forKey: "inline-preview:\(key)")
             ?? MediaDiskCache.shared.loadData(forKey: "inline:\(key)"),
            let decoded = UIImage(data: data) {
@@ -1034,7 +1058,11 @@ private final class ClaudeInlineMediaImageCache: @unchecked Sendable {
     }
 
     func memoryImage(forKey key: String) -> UIImage? {
-        cache.object(forKey: key as NSString)
+        if let hit = cache.object(forKey: key as NSString) {
+            rememberSize(hit.size, forKey: key)
+            return hit
+        }
+        return nil
     }
 
     func store(_ image: UIImage, forKey key: String) {
@@ -1061,6 +1089,7 @@ private final class ClaudeInlineMediaImageCache: @unchecked Sendable {
     }
 
     private func storeMemory(_ image: UIImage, forKey key: String) {
+        rememberSize(image.size, forKey: key)
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
     }
@@ -1109,6 +1138,23 @@ private struct ClaudeInlineMediaCard: View {
             }
         }
         return "媒体"
+    }
+
+    private var placeholderHeight: CGFloat {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = "\(fileRoot ?? "")|\(trimmed)"
+        if let ratio = ClaudeInlineMediaImageCache.shared.cachedAspectRatio(forKey: cacheKey), ratio > 0.1 {
+            return min(340, max(120, 354 / ratio))
+        }
+        return 220
+    }
+
+    private func setImageWithoutBounce(_ newImage: UIImage?) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            image = newImage
+        }
     }
 
     var body: some View {
@@ -1212,16 +1258,16 @@ private struct ClaudeInlineMediaCard: View {
                 }
                 .buttonStyle(.plain)
             } else if isLoading {
-                HStack(spacing: 8) {
+                VStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("正在加载 \(displayCaption)…")
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
+                        .font(BoardFont.sans(12.5))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(maxWidth: .infinity)
+                .frame(height: placeholderHeight)
+                .background(ClaudePalette.softCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(ClaudePalette.border.opacity(0.65), lineWidth: 0.8)
@@ -1288,7 +1334,7 @@ private struct ClaudeInlineMediaCard: View {
         defer { isLoading = false }
 
         if !forceReload, let cached = ClaudeInlineMediaImageCache.shared.image(forKey: cacheKey) {
-            image = cached
+            setImageWithoutBounce(cached)
             return
         }
         image = nil
@@ -1299,7 +1345,7 @@ private struct ClaudeInlineMediaCard: View {
             if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
                let img = UIImage(data: data) {
                 ClaudeInlineMediaImageCache.shared.store(img, forKey: cacheKey)
-                image = img
+                setImageWithoutBounce(img)
                 return
             }
         }
@@ -1316,7 +1362,7 @@ private struct ClaudeInlineMediaCard: View {
                 fileName: displayCaption,
                 mimeType: "image/png"
             ), let img = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
-                image = img
+                setImageWithoutBounce(img)
                 return
             }
             failedMessage = "无法加载上下文图片"
@@ -1338,7 +1384,7 @@ private struct ClaudeInlineMediaCard: View {
                     return
                 }
                 if let decoded = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
-                    image = decoded
+                    setImageWithoutBounce(decoded)
                     return
                 }
                 failedMessage = "无法解码本地媒体"
@@ -1359,7 +1405,7 @@ private struct ClaudeInlineMediaCard: View {
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
                 if let img = await ClaudeInlineMediaImageCache.shared.storeCompressedPreview(rawData: data, forKey: cacheKey) {
-                    image = img
+                    setImageWithoutBounce(img)
                     return
                 }
                 failedMessage = "无法解码网络图片"

@@ -552,7 +552,7 @@ struct ClaudeReplicaRootView: View {
         return isRootTab && !isComposerFocused && !selectingRecent && !isProjectSearching && !isCodeSearching
     }
 
-    private var bottomDockBar: some View {
+    private func bottomDockBar(bottomInset: CGFloat) -> some View {
         LiquidGlassDockBar(
             tabs: visibleDockTabs,
             selectedTab: store.mode.dockTab,
@@ -569,9 +569,10 @@ struct ClaudeReplicaRootView: View {
                 }
             }
         )
-        .padding(.top, 4)
-        .padding(.bottom, 2)
+        .padding(.top, 2)
+        .padding(.bottom, -min(16, max(0, bottomInset - 12)))
         .frame(maxWidth: .infinity)
+        .background(ClaudePalette.canvas.ignoresSafeArea(edges: .bottom))
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
         }
@@ -605,7 +606,7 @@ struct ClaudeReplicaRootView: View {
         let tabs = visibleDockTabs
         let tabCount = max(1, tabs.count)
         let tabIndex = tabs.firstIndex(of: tab) ?? 0
-        let itemWidth = LiquidGlassDockBar.slotWidth
+        let itemWidth = LiquidGlassDockBar.slotWidth(for: tabCount)
         let itemSpacing: CGFloat = 0
         let totalDockWidth = CGFloat(tabCount) * itemWidth + LiquidGlassDockBar.barHorizontalPadding * 2
         let dockLeading = max(0, (viewportWidth - totalDockWidth) / 2) + LiquidGlassDockBar.barHorizontalPadding
@@ -787,52 +788,67 @@ struct ClaudeReplicaRootView: View {
         open: Bool,
         initialVelocity: Double = 0,
         feedback: Bool = false,
-        alongside action: () -> Void = {},
+        alongside action: (() -> Void)? = nil,
         completion: @escaping () -> Void = {}
     ) {
-        if feedback && store.isSidebarOpen != open {
+        let wasEffectivelyOpen = sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
+        if feedback && wasEffectivelyOpen != open {
             ClaudeHaptics.impact()
         }
         if open {
-            isComposerFocused = false
-            isProjectSearching = false
-            isCodeSearching = false
-            dockMenuTab = nil
+            if isComposerFocused { isComposerFocused = false }
+            if isProjectSearching { isProjectSearching = false }
+            if isCodeSearching { isCodeSearching = false }
+            if dockMenuTab != nil { dockMenuTab = nil }
         }
-        var instant = Transaction()
-        instant.disablesAnimations = true
-        let startProgress = sidebarMotion.progress(isOpen: store.isSidebarOpen)
         let targetProgress: CGFloat = open ? 1 : 0
-        let shouldAnimate = !reduceMotion && (store.isSidebarOpen != open || sidebarMotion.dragProgress != nil)
+        let shouldAnimate = !reduceMotion && (wasEffectivelyOpen != open || sidebarMotion.dragProgress != nil)
         sidebarMotion.generation &+= 1
         let animationGeneration = sidebarMotion.generation
-        withTransaction(instant) {
-            action()
-            if shouldAnimate {
-                // 先锁定视觉进度到当前值，再无动画切换业务状态（避免键盘安全区/搜索收起/列表状态跟着弹簧一起跳）。
-                sidebarMotion.dragProgress = startProgress
-                sidebarMotion.isAnimating = true
-            } else {
+
+        if !shouldAnimate {
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                action?()
                 sidebarMotion.dragProgress = nil
+                sidebarMotion.targetOpen = nil
                 sidebarMotion.isAnimating = false
+                if store.isSidebarOpen != open {
+                    store.isSidebarOpen = open
+                }
             }
-            store.isSidebarOpen = open
-        }
-        guard shouldAnimate else {
             completion()
             return
         }
+
+        // 导航切换（点侧栏项）需在关栏前无动画生效；纯开关侧栏时不改 store.isSidebarOpen，
+        // 彻底避免第 0 帧触发根视图/当前页面/键盘安全区全量重建导致掉帧。
+        if let action {
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                action()
+            }
+        }
+        sidebarMotion.targetOpen = open
+        sidebarMotion.isAnimating = true
+
         let animation = Animation.interpolatingSpring(
-            duration: 0.165, bounce: 0, initialVelocity: initialVelocity
+            duration: 0.28, bounce: 0, initialVelocity: initialVelocity
         )
-        withAnimation(animation, completionCriteria: .removed) {
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
             sidebarMotion.dragProgress = targetProgress
         } completion: {
             guard sidebarMotion.generation == animationGeneration else { return }
             var finish = Transaction()
             finish.disablesAnimations = true
             withTransaction(finish) {
+                if store.isSidebarOpen != open {
+                    store.isSidebarOpen = open
+                }
                 sidebarMotion.dragProgress = nil
+                sidebarMotion.targetOpen = nil
                 sidebarMotion.isAnimating = false
             }
             completion()
@@ -868,8 +884,11 @@ struct ClaudeReplicaRootView: View {
                     isOpen: store.isSidebarOpen,
                     sidebarWidth: sidebarWidth
                 ))
-                .allowsHitTesting(store.isSidebarOpen)
-                .accessibilityHidden(!store.isSidebarOpen)
+                .modifier(ClaudeSidebarInteractive(
+                    motion: sidebarMotion,
+                    isOpen: store.isSidebarOpen,
+                    activeWhenOpen: true
+                ))
 
                 pageLayers(
                     viewportWidth: viewportWidth, insets: geo.safeAreaInsets,
@@ -895,14 +914,21 @@ struct ClaudeReplicaRootView: View {
                             )
                         }
                     }
-                    .accessibilityHidden(store.isSidebarOpen)
+                    .modifier(ClaudeSidebarMainPaneAccessibility(
+                        motion: sidebarMotion,
+                        isOpen: store.isSidebarOpen
+                    ))
                     .contentShape(Rectangle())
                     .gesture(pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth))
                     .background {
                         if store.mode.codeSessionID != nil {
                             ClaudeCodePagePan(
-                                enabled: !store.isSidebarOpen,
-                                canBegin: { !returnMotion.isSettling && !returnMotion.isPushing },
+                                enabled: true,
+                                canBegin: {
+                                    !sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
+                                        && !returnMotion.isSettling
+                                        && !returnMotion.isPushing
+                                },
                                 update: pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth).update
                             )
                         }
@@ -913,7 +939,11 @@ struct ClaudeReplicaRootView: View {
                             .onTapGesture {
                                 setSidebar(open: false, feedback: true)
                             }
-                            .allowsHitTesting(store.isSidebarOpen)
+                            .modifier(ClaudeSidebarInteractive(
+                                motion: sidebarMotion,
+                                isOpen: store.isSidebarOpen,
+                                activeWhenOpen: true
+                            ))
                     }
                     .allowsHitTesting(!isClosingSidebarForNavigation)
                     .modifier(ClaudeReturnHitTesting(motion: returnMotion))
@@ -927,8 +957,12 @@ struct ClaudeReplicaRootView: View {
             }
             .background {
                 ClaudeSidebarClosePan(
-                    enabled: store.isSidebarOpen && !isClosingSidebarForNavigation,
-                    canBegin: { !returnMotion.isSettling && !returnMotion.isPushing }
+                    enabled: !isClosingSidebarForNavigation,
+                    canBegin: {
+                        sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
+                            && !returnMotion.isSettling
+                            && !returnMotion.isPushing
+                    }
                 ) { deltaX, velocityX, state in
                     handleSidebarClosePan(deltaX: deltaX, velocityX: velocityX, state: state, sidebarWidth: sidebarWidth)
                 }
@@ -961,7 +995,7 @@ struct ClaudeReplicaRootView: View {
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !hidesOccludedDuplicateChat && showsDock(for: rootPage) {
-                        bottomDockBar
+                        bottomDockBar(bottomInset: insets.bottom)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -992,8 +1026,6 @@ struct ClaudeReplicaRootView: View {
                     .modifier(ClaudeReturnTransform(
                         motion: returnMotion,
                         width: viewportWidth,
-                        sidebarMotion: sidebarMotion,
-                        isSidebarOpen: store.isSidebarOpen,
                         isFront: front,
                         isBehindFront: behindFront,
                         parallax: behindFront && chatFromRecent && entry.mode == .recent,
@@ -1010,8 +1042,12 @@ struct ClaudeReplicaRootView: View {
 
     private func pagePan(viewportWidth: CGFloat, sidebarWidth: CGFloat) -> ClaudePagePan {
         ClaudePagePan(
-            enabled: store.mode.codeSessionID == nil && !store.isSidebarOpen,
-            canBegin: { !returnMotion.isSettling && !returnMotion.isPushing }
+            enabled: store.mode.codeSessionID == nil,
+            canBegin: {
+                !sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
+                    && !returnMotion.isSettling
+                    && !returnMotion.isPushing
+            }
         ) { translation, projected, phase in
             guard !returnMotion.isSettling else { return }
             if let destination = returnDestination {
@@ -1114,11 +1150,39 @@ struct ClaudeReplicaRootView: View {
 @Observable
 private final class ClaudeSidebarMotion {
     var dragProgress: CGFloat?
+    var targetOpen: Bool?
     var isAnimating: Bool = false
     @ObservationIgnored var generation: Int = 0
 
     func progress(isOpen: Bool) -> CGFloat {
         dragProgress ?? (isOpen ? 1 : 0)
+    }
+
+    func effectiveOpen(isOpen: Bool) -> Bool {
+        targetOpen ?? isOpen
+    }
+}
+
+private struct ClaudeSidebarInteractive: ViewModifier {
+    let motion: ClaudeSidebarMotion
+    let isOpen: Bool
+    let activeWhenOpen: Bool
+
+    func body(content: Content) -> some View {
+        let open = motion.effectiveOpen(isOpen: isOpen)
+        let active = activeWhenOpen ? open : !open
+        content
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+    }
+}
+
+private struct ClaudeSidebarMainPaneAccessibility: ViewModifier {
+    let motion: ClaudeSidebarMotion
+    let isOpen: Bool
+
+    func body(content: Content) -> some View {
+        content.accessibilityHidden(motion.effectiveOpen(isOpen: isOpen))
     }
 }
 
@@ -1128,8 +1192,7 @@ private struct ClaudeSidebarShadeLayer: ViewModifier {
 
     func body(content: Content) -> some View {
         let progress = motion.progress(isOpen: isOpen)
-        // 从 0→1 线性轻柔退去，避免旧版在 0~0.52 长时间压着 0.33 纯黑遮罩、快速呼出时出现“先黑后白”闪烁。
-        let shade = 0.08 * max(0, 1 - progress)
+        let shade = 0.14 * max(0, 1 - progress)
         content.opacity(Double(shade))
     }
 }
@@ -1144,24 +1207,23 @@ private struct ClaudeSidebarPaneTransform: ViewModifier {
     func body(content: Content) -> some View {
         let progress = motion.progress(isOpen: isOpen)
         let sidebarOffset = sidebarWidth * progress
-        let paneWash = 0.60 * max(0, (progress - 0.45) / 0.55)
-        let paneShape = RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
+        let paneWash = 0.45 * max(0, (progress - 0.35) / 0.65)
+        let edgeOpacity = min(1, max(0, progress * 3.5))
 
         content
-            .modifier(ClaudePaneCornerMask(
-                active: motion.isAnimating || progress > 0.001,
-                shadowOpacity: Double(0.12 * progress),
-                topInset: topInset,
-                bottomInset: bottomInset
-            ))
             .overlay {
-                paneShape.fill(ClaudePalette.canvas.opacity(paneWash))
+                ClaudePalette.canvas.opacity(paneWash)
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            .geometryGroup()
+            .modifier(ClaudePaneEdgeShadow(
+                opacity: Double(edgeOpacity),
+                shadowStrength: 0.12,
+                topInset: topInset,
+                bottomInset: bottomInset
+            ))
             .offset(x: sidebarOffset)
     }
 }
@@ -1242,8 +1304,6 @@ private struct ClaudeRootReturnBackdrop: ViewModifier {
 private struct ClaudeReturnTransform: ViewModifier {
     let motion: ClaudeReturnMotion
     let width: CGFloat
-    let sidebarMotion: ClaudeSidebarMotion
-    let isSidebarOpen: Bool
     let isFront: Bool
     let isBehindFront: Bool
     let parallax: Bool
@@ -1252,15 +1312,12 @@ private struct ClaudeReturnTransform: ViewModifier {
 
     func body(content: Content) -> some View {
         let progress = motion.progress(in: width)
-        let sidebarProgress = isFront ? sidebarMotion.progress(isOpen: isSidebarOpen) : 0
         let isSettling = motion.isSettling
         let isPushing = motion.isPushing
-        let active = isFront && (isPushing || isSettling || motion.offset > 0.5 || sidebarProgress > 0.001)
         let exitFade: CGFloat = isFront ? max(0, min(1, (1 - progress) / 0.14)) : 1
         let shadowStrength: CGFloat = isFront
             ? (isPushing ? 1 : (isSettling ? exitFade : (motion.offset > 0.5 ? min(1, motion.offset / 22) * exitFade : 0)))
             : 0
-        let shadowOpacity = isFront ? Double(active ? max(0.12 * sidebarProgress, 0.22 * shadowStrength) : 0) : 0
         let offsetX: CGFloat = if isFront {
             motion.offset
         } else if isBehindFront && parallax {
@@ -1277,9 +1334,9 @@ private struct ClaudeReturnTransform: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .modifier(ClaudeReturnCornerMask(
-                active: active,
-                shadowOpacity: shadowOpacity,
+            .modifier(ClaudePaneEdgeShadow(
+                opacity: Double(shadowStrength),
+                shadowStrength: 0.18,
                 topInset: topInset,
                 bottomInset: bottomInset
             ))
@@ -1287,75 +1344,28 @@ private struct ClaudeReturnTransform: ViewModifier {
     }
 }
 
-/// 主面板侧栏滑开时的全屏连续圆角与轮廓阴影（仅对单层圆角轮廓绘制阴影，不重算子视图阴影，无 AnimatableModifier）。
-private struct ClaudePaneCornerMask: ViewModifier {
-    let active: Bool
-    let shadowOpacity: Double
+/// 整页连同安全区一起裁剪，圆角不随返回进度缩小。
+private struct ClaudePaneEdgeShadow: ViewModifier {
+    let opacity: Double
+    let shadowStrength: Double
     let topInset: CGFloat
     let bottomInset: CGFloat
 
-    private static let maxShadowOpacity: Double = 0.12
-
     func body(content: Content) -> some View {
-        let maskOutline = RoundedRectangle(
-            cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
-            style: .continuous
-        )
-        let shadowOutline = RoundedRectangle(
-            cornerRadius: ClaudePalette.paneCornerRadius,
-            style: .continuous
-        )
-        let normalizedOpacity = active ? min(1, max(0, shadowOpacity / Self.maxShadowOpacity)) : 0
+        let outline = RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
         content
             .mask {
-                maskOutline
+                outline
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
             }
             .background {
-                shadowOutline
+                outline
                     .fill(ClaudePalette.canvas)
-                    .shadow(color: .black.opacity(Self.maxShadowOpacity), radius: 10, x: -4)
+                    .shadow(color: .black.opacity(shadowStrength), radius: 9, x: -3)
                     .padding(.top, -topInset)
                     .padding(.bottom, -bottomInset)
-                    .opacity(normalizedOpacity)
-                    .allowsHitTesting(false)
-            }
-    }
-}
-
-/// 前景页返回/推入时的全屏连续圆角与轮廓阴影（仅对单层圆角轮廓绘制阴影，不重算子视图阴影，无 AnimatableModifier）。
-private struct ClaudeReturnCornerMask: ViewModifier {
-    let active: Bool
-    let shadowOpacity: Double
-    let topInset: CGFloat
-    let bottomInset: CGFloat
-
-    private static let maxShadowOpacity: Double = 0.22
-
-    func body(content: Content) -> some View {
-        let maskOutline = RoundedRectangle(
-            cornerRadius: active ? ClaudePalette.paneCornerRadius : 0,
-            style: .continuous
-        )
-        let shadowOutline = RoundedRectangle(
-            cornerRadius: ClaudePalette.paneCornerRadius,
-            style: .continuous
-        )
-        let normalizedOpacity = active ? min(1, max(0, shadowOpacity / Self.maxShadowOpacity)) : 0
-        content
-            .mask {
-                maskOutline
-                    .padding(.top, -topInset)
-                    .padding(.bottom, -bottomInset)
-            }
-            .background {
-                shadowOutline
-                    .fill(ClaudePalette.canvas)
-                    .shadow(color: .black.opacity(Self.maxShadowOpacity), radius: 10, x: -4)
-                    .padding(.top, -topInset)
-                    .padding(.bottom, -bottomInset)
-                    .opacity(normalizedOpacity)
+                    .opacity(opacity)
                     .allowsHitTesting(false)
             }
     }
@@ -1455,8 +1465,10 @@ private struct ClaudeSidebarReveal: ViewModifier {
     let sidebarWidth: CGFloat
 
     func body(content: Content) -> some View {
-        let offset = sidebarWidth * motion.progress(isOpen: isOpen)
-        content.opacity(Double(min(1, max(0, offset / ClaudePalette.sidebarFadeDistance))))
+        // 保持侧栏恒定 opacity = 1（避免 CoreAnimation 的 allowsGroupOpacity 整页离屏合成），
+        // 改用轻盈视差位移与上层单色压暗层过渡，彻底消除侧栏呼出首帧卡顿。
+        let progress = motion.progress(isOpen: isOpen)
+        content.offset(x: -24 * max(0, 1 - progress))
     }
 }
 
@@ -1532,8 +1544,9 @@ private struct ClaudePagePan: UIGestureRecognizerRepresentable {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
             let velocity = pan.velocity(in: pan.view)
             let translation = pan.translation(in: pan.view)
-            guard velocity.x > 75 && velocity.x > abs(velocity.y) * 2.0 else { return false }
-            if translation != .zero, abs(translation.x) < abs(translation.y) * 1.25 { return false }
+            let movingRight = (velocity.x > 40 || translation.x > 8) && velocity.x >= 0
+            guard movingRight && velocity.x >= abs(velocity.y) * 1.5 else { return false }
+            if translation != .zero, translation.x <= 0 || abs(translation.x) < abs(translation.y) * 1.25 { return false }
             activeVerticalScrollView = nil
             if let hit = pan.view?.hitTest(pan.location(in: pan.view), with: nil) {
                 if isInsidePushedNavigationStack(from: hit) { return false }
@@ -1558,6 +1571,7 @@ private struct ClaudePagePan: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard canBegin() else { return false }
             if let scope {
                 guard scope.bounds.contains(touch.location(in: scope)) else { return false }
                 var responder: UIResponder? = scope
@@ -1710,6 +1724,7 @@ private struct ClaudeSidebarClosePan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard canBegin() else { return false }
             if let scope {
                 guard scope.bounds.contains(touch.location(in: scope)) else { return false }
                 var responder: UIResponder? = scope
@@ -1780,101 +1795,3 @@ private struct ClaudeSidebarClosePan: UIViewRepresentable {
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     }
 }
-
-private struct ClaudeDockIconKeyframe {
-    var scale: CGFloat = 1
-    var yOffset: CGFloat = 0
-    var rotationDegrees: Double = 0
-}
-
-private struct ClaudeDockIconView: View {
-    let tab: ClaudeDockTab
-    let selected: Bool
-    let trigger: Int
-    let reduceMotion: Bool
-
-    var body: some View {
-        let iconSize: CGFloat = tab == .code ? 23 : 22
-        let baseIcon = ZStack {
-            Image(tab.dockLinearAssetName)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: iconSize, height: iconSize)
-                .foregroundStyle(ClaudePalette.mutedInk.opacity(0.68))
-                .opacity(selected ? 0 : 1)
-                .scaleEffect(selected ? 0.82 : 1)
-
-            Image(tab.dockAssetName)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: iconSize, height: iconSize)
-                .foregroundStyle(ClaudePalette.heroDark)
-                .opacity(selected ? 1 : 0)
-                .scaleEffect(selected ? 1 : 0.82)
-        }
-        .frame(width: 24, height: 24)
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.78), value: selected)
-
-        if reduceMotion {
-            baseIcon
-        } else {
-            baseIcon.keyframeAnimator(
-                initialValue: ClaudeDockIconKeyframe(),
-                trigger: trigger
-            ) { content, value in
-                content
-                    .scaleEffect(value.scale)
-                    .offset(y: value.yOffset)
-                    .rotationEffect(.degrees(value.rotationDegrees))
-            } keyframes: { _ in
-                let minScale: CGFloat = switch tab {
-                case .chat: 0.84
-                case .projects: 0.86
-                case .code: 0.80
-                case .usage: 0.86
-                }
-                let peakScale: CGFloat = switch tab {
-                case .chat: 1.13
-                case .projects: 1.09
-                case .code: 1.14
-                case .usage: 1.10
-                }
-                let dropY: CGFloat = switch tab {
-                case .chat: 0
-                case .projects: 2.5
-                case .code: 0
-                case .usage: 3.0
-                }
-                let liftY: CGFloat = switch tab {
-                case .chat: 0
-                case .projects: -2.5
-                case .code: 0
-                case .usage: -2.0
-                }
-                let tiltA: Double = tab == .chat ? -7 : 0
-                let tiltB: Double = tab == .chat ? 3.5 : 0
-
-                KeyframeTrack(\.scale) {
-                    SpringKeyframe(minScale, duration: 0.08, spring: .snappy)
-                    SpringKeyframe(peakScale, duration: 0.16, spring: .bouncy)
-                    SpringKeyframe(1.0, duration: 0.22, spring: .smooth)
-                }
-                KeyframeTrack(\.yOffset) {
-                    SpringKeyframe(dropY, duration: 0.08, spring: .snappy)
-                    SpringKeyframe(liftY, duration: 0.16, spring: .bouncy)
-                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
-                }
-                KeyframeTrack(\.rotationDegrees) {
-                    SpringKeyframe(tiltA, duration: 0.10, spring: .snappy)
-                    SpringKeyframe(tiltB, duration: 0.16, spring: .bouncy)
-                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
-                }
-            }
-        }
-    }
-}
-
-
-

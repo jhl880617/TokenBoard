@@ -576,9 +576,14 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
     let mimeType: String
     let dataBase64: String
     var previewData: Data? = nil
+    var localFileURL: URL? = nil
     var uploadedAttachmentId: String? = nil
     var uploadedSizeBytes: Int? = nil
     var uploadState: CodeAttachmentUploadState = .idle
+
+    var isVideo: Bool {
+        mimeType.lowercased().hasPrefix("video/")
+    }
 
     init(
         id: UUID = UUID(),
@@ -587,6 +592,7 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         mimeType: String,
         dataBase64: String,
         previewData: Data? = nil,
+        localFileURL: URL? = nil,
         uploadedAttachmentId: String? = nil,
         uploadedSizeBytes: Int? = nil,
         uploadState: CodeAttachmentUploadState = .idle
@@ -597,6 +603,7 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         self.mimeType = mimeType
         self.dataBase64 = dataBase64
         self.previewData = previewData
+        self.localFileURL = localFileURL
         self.uploadedAttachmentId = uploadedAttachmentId
         self.uploadedSizeBytes = uploadedSizeBytes
         self.uploadState = uploadedAttachmentId != nil ? .uploaded : uploadState
@@ -608,6 +615,7 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         case name
         case mimeType
         case dataBase64
+        case localFileURL
         case uploadedAttachmentId
         case uploadedSizeBytes
     }
@@ -619,6 +627,7 @@ struct CodeAttachmentUpload: Codable, Identifiable, Equatable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         mimeType = try c.decode(String.self, forKey: .mimeType)
         dataBase64 = try c.decode(String.self, forKey: .dataBase64)
+        localFileURL = try c.decodeIfPresent(URL.self, forKey: .localFileURL)
         uploadedAttachmentId = try c.decodeIfPresent(String.self, forKey: .uploadedAttachmentId)
         uploadedSizeBytes = try c.decodeIfPresent(Int.self, forKey: .uploadedSizeBytes)
         previewData = nil

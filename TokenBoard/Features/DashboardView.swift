@@ -12,6 +12,7 @@ struct DashboardView: View {
     @State private var showsLinkPairing = false
     @State private var showsT3Pairing = false
     var onOpenSidebar: (() -> Void)? = nil
+    @State private var heroPeriod: UsagePeriod = .today
     @State private var detailPeriod: UsagePeriod?
     @State private var showsPricingPage = false
     @State private var pricingInitialTab: ModelPricingView.PageTab = .prices
@@ -42,19 +43,37 @@ struct DashboardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if onOpenSidebar != nil {
-                        Text("用量")
-                            .font(BoardFont.sans(28, weight: .semibold))
-                            .foregroundStyle(ClaudePalette.ink)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 6)
-                            .padding(.bottom, 16)
-                            .accessibilityAddTraits(.isHeader)
+                        HStack(alignment: .center, spacing: 12) {
+                            Text("用量")
+                                .font(BoardFont.sans(28, weight: .semibold))
+                                .foregroundStyle(ClaudePalette.ink)
+                                .accessibilityAddTraits(.isHeader)
+                            Spacer(minLength: 8)
+                            if !(stage == .unpaired && store.snapshot?.isDemo != true),
+                               store.snapshot?.usageSummary(for: heroPeriod) != nil {
+                                ClaudeSegmentedPicker(
+                                    options: UsagePeriod.allCases,
+                                    selection: $heroPeriod,
+                                    compact: true,
+                                    usesCardTrack: true,
+                                    title: \.rawValue
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.top, 6)
+                        .padding(.bottom, 16)
                     }
                     topNotice
                     if stage == .unpaired && store.snapshot?.isDemo != true {
                         onboardingCard
                     } else if let snapshot = store.snapshot {
-                        UsageHeroSection(snapshot: snapshot, hideAmounts: hideAmounts) { selectedPeriod in
+                        UsageHeroSection(
+                            snapshot: snapshot,
+                            period: $heroPeriod,
+                            showsInlinePeriodPicker: onOpenSidebar == nil,
+                            hideAmounts: hideAmounts
+                        ) { selectedPeriod in
                             detailPeriod = selectedPeriod
                         }
                         if let directBalance = store.directBalance {
@@ -65,25 +84,22 @@ struct DashboardView: View {
                                 .padding(.top, 12)
                         }
                         if !snapshot.accounts.isEmpty {
-                            ClaudeSectionHeader(title: "订阅额度", leading: 4, top: 22, bottom: 8)
-                            VStack(spacing: 0) {
-                                ForEach(Array(snapshot.accounts.enumerated()), id: \.element.id) { index, account in
+                            ClaudeSectionHeader(title: "订阅额度", leading: 4, top: 24, bottom: 10)
+                            VStack(spacing: 12) {
+                                ForEach(snapshot.accounts) { account in
                                     NavigationLink {
                                         UsageView(store: store, fixedProvider: account)
                                     } label: {
                                         ProviderGroupedRow(account: account)
+                                            .claudeCard()
                                     }
                                     .buttonStyle(PressFeedback())
                                     .accessibilityIdentifier("account.\(account.id)")
-                                    if index + 1 < snapshot.accounts.count {
-                                        ClaudeDivider(leading: 20, trailing: 20)
-                                    }
                                 }
                             }
-                            .claudeCard()
                         }
                         if stage != .directOnly {
-                            ClaudeSectionHeader(title: "积分与余额", leading: 4, top: 22, bottom: 8)
+                            ClaudeSectionHeader(title: "积分与余额", leading: 4, top: 24, bottom: 10)
                             if !snapshot.balances.isEmpty {
                                 BalanceOverviewGrid(store: store, balances: snapshot.balances, hideAmounts: hideAmounts)
                             } else {
@@ -418,52 +434,72 @@ struct ConnectionNoticeBanner: View {
     }
 }
 
+private enum UsageAQuotaTone {
+    static func barColor(remaining: Double) -> Color {
+        switch QuotaLevel.forRemaining(remaining) {
+        case .normal: BoardTheme.accent.opacity(0.86)
+        case .caution: BoardTheme.accent
+        case .warning, .exhausted: BoardTheme.quotaColor(remaining: remaining)
+        case nil: ClaudePalette.tertiaryInk
+        }
+    }
+
+    static func percentColor(remaining: Double) -> Color {
+        switch QuotaLevel.forRemaining(remaining) {
+        case .normal, .caution: ClaudePalette.secondaryInk
+        case .warning, .exhausted: BoardTheme.quotaColor(remaining: remaining)
+        case nil: ClaudePalette.tertiaryInk
+        }
+    }
+}
+
 private struct ProviderGroupedRow: View {
     let account: ProviderAccount
+    @AppStorage(BoardPreference.hideAmounts, store: SharedStorage.preferences) private var hideAmounts = false
 
     var body: some View {
         let windows = account.visibleWindows
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 11) {
-                ProviderIcon(id: account.id, symbol: account.symbol, color: account.id == "claude" ? BoardTheme.accent : ClaudePalette.ink, size: 32)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(account.displayName)
-                        .font(BoardFont.sans(17, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.ink)
-                    if let plan = account.displayPlan {
-                        Text(plan)
-                            .font(BoardFont.sans(12))
-                            .foregroundStyle(ClaudePalette.tertiaryInk)
-                    }
+            HStack(spacing: 10) {
+                ProviderIcon(id: account.id, symbol: account.symbol, color: account.id == "claude" ? BoardTheme.accent : ClaudePalette.ink, size: 28)
+                Text(account.displayName)
+                    .font(BoardFont.sans(15.5, weight: .semibold))
+                    .foregroundStyle(ClaudePalette.ink)
+                if let plan = account.displayPlan {
+                    Text(plan)
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
                 }
                 Spacer()
                 ClaudeGlyph.chevron.sized(11)
-                    .foregroundStyle(ClaudePalette.tertiaryInk)
+                    .foregroundStyle(ClaudePalette.placeholderInk)
             }
             if windows.isEmpty {
                 QuotaStatusPlaceholderRow(account: account)
             } else {
-                VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(windows.enumerated()), id: \.element.id) { idx, window in
                         let hasTrackChange = idx > 0 &&
                             windows[idx - 1].quotaTrackKey(for: account.id) != window.quotaTrackKey(for: account.id)
                         CompactQuotaRow(window: window, providerID: account.id)
-                            .padding(.top, hasTrackChange ? 4 : 0)
+                            .padding(.top, hasTrackChange ? 2 : 0)
                     }
                 }
             }
             if account.id == "kiro" {
+                ClaudeDivider()
                 HStack {
                     Text("套餐剩余积分").foregroundStyle(ClaudePalette.secondaryInk)
                     Spacer()
-                    Text(account.creditRemaining.map { $0.formatted(.number.precision(.fractionLength(0...2))) } ?? "暂不可用")
+                    Text(hideAmounts ? "••••" : (account.creditRemaining.map { "\($0.formatted(.number.precision(.fractionLength(0...2)))) 积分" } ?? "暂不可用"))
                         .monospacedDigit()
                         .foregroundStyle(ClaudePalette.ink)
-                }.font(BoardFont.sans(13))
+                        .familyStealth(hidden: hideAmounts)
+                }.font(BoardFont.sans(12.5))
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 18)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
         .contentShape(Rectangle())
     }
 }
@@ -502,29 +538,32 @@ private struct CompactQuotaRow: View {
     var body: some View {
         let title = window.displayTitle(for: providerID)
         let fraction = QuotaDisplay.fraction(remaining: window.remaining, showUsed: true)
-        let percentText = QuotaDisplay.percentage(remaining: window.remaining, showUsed: true).map { "\($0)%" } ?? "—"
-        let barColor = BoardTheme.quotaColor(remaining: window.remaining)
+        let pct = QuotaDisplay.percentage(remaining: window.remaining, showUsed: true)
+        let barColor = UsageAQuotaTone.barColor(remaining: window.remaining)
+        let textColor = UsageAQuotaTone.percentColor(remaining: window.remaining)
 
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title)
-                    .font(BoardFont.sans(14, weight: .medium))
+                    .font(BoardFont.sans(14.5, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    Text(window.resetText(at: context.date))
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                }
-                Text(percentText)
-                    .font(BoardFont.sans(15, weight: .semibold))
+                Text(pct.map { "已用 \($0)%" } ?? "暂不可用")
+                    .font(BoardFont.sans(13.5, weight: pct == 100 ? .semibold : .medium))
                     .monospacedDigit()
-                    .foregroundStyle(barColor)
-                    .frame(minWidth: 40, alignment: .trailing)
+                    .foregroundStyle(textColor)
             }
             if let fraction {
                 ClaudeProgressBar(fraction: fraction, tint: barColor, height: 6)
+            }
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let reset = window.resetText(at: context.date).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reset.isEmpty {
+                    Text(reset)
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                }
             }
         }
     }
@@ -567,12 +606,12 @@ private struct CompactBalanceRow: View {
     let hideAmounts: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 11) {
-                ProviderIcon(id: account.id, symbol: account.symbol, color: ClaudePalette.ink, size: 32)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 12) {
+                ProviderIcon(id: account.id, symbol: account.symbol, color: ClaudePalette.ink, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.name)
-                        .font(BoardFont.sans(17, weight: .semibold))
+                        .font(BoardFont.sans(15, weight: .medium))
                         .foregroundStyle(ClaudePalette.ink)
                     Text(account.caption)
                         .font(BoardFont.sans(12))
@@ -587,34 +626,40 @@ private struct CompactBalanceRow: View {
                         .familyStealth(hidden: hideAmounts)
                     Text(account.unit)
                         .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                        .foregroundStyle(ClaudePalette.secondaryInk)
                 }
                 ClaudeGlyph.chevron.sized(11)
-                    .foregroundStyle(ClaudePalette.tertiaryInk)
+                    .foregroundStyle(ClaudePalette.placeholderInk)
             }
             if let remaining = account.remainingFraction {
                 ClaudeProgressBar(
                     fraction: remaining,
-                    tint: hideAmounts ? ClaudePalette.tertiaryInk : BoardTheme.quotaColor(remaining: remaining),
-                    height: 6
+                    tint: hideAmounts ? ClaudePalette.tertiaryInk : UsageAQuotaTone.barColor(remaining: remaining),
+                    height: 5
                 )
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 18)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .contentShape(Rectangle())
     }
 }
 
 private struct UsageHeroSection: View {
     let snapshot: DashboardSnapshot
+    @Binding var period: UsagePeriod
+    var showsInlinePeriodPicker = false
     let hideAmounts: Bool
     let onOpenDetail: (UsagePeriod) -> Void
-    @State private var period: UsagePeriod = .today
 
     var body: some View {
         if let usage = snapshot.usageSummary(for: period) {
-            UsageHero(summary: usage, period: $period, hideAmounts: hideAmounts) {
+            UsageHero(
+                summary: usage,
+                period: $period,
+                showsInlinePeriodPicker: showsInlinePeriodPicker,
+                hideAmounts: hideAmounts
+            ) {
                 onOpenDetail(period)
             }
         }
@@ -624,47 +669,36 @@ private struct UsageHeroSection: View {
 struct UsageHero: View {
     let summary: UsageSummary
     @Binding var period: UsagePeriod
+    var showsInlinePeriodPicker = false
     let hideAmounts: Bool
     var onOpenDetail: (() -> Void)? = nil
 
+    @State private var breakdownExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Button {
-                    onOpenDetail?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("用量概览")
-                            .font(BoardFont.sans(16, weight: .semibold))
-                            .foregroundStyle(ClaudePalette.ink)
-                        if onOpenDetail != nil {
-                            ClaudeGlyph.chevron.sized(11)
-                                .foregroundStyle(ClaudePalette.tertiaryInk)
-                        }
-                    }
-                    .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 14) {
+            if showsInlinePeriodPicker {
+                HStack {
+                    Spacer()
+                    ClaudeSegmentedPicker(
+                        options: UsagePeriod.allCases,
+                        selection: $period,
+                        compact: true,
+                        usesCardTrack: true,
+                        title: \.rawValue
+                    )
                 }
-                .buttonStyle(.plain)
-                .disabled(onOpenDetail == nil)
-                Spacer(minLength: 8)
-                ClaudeSegmentedPicker(
-                    options: UsagePeriod.allCases,
-                    selection: $period,
-                    compact: true,
-                    title: \.rawValue
-                )
             }
 
             Button {
                 onOpenDetail?()
             } label: {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .bottom, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(hideAmounts ? "••••" : summary.tokens)
-                                .font(BoardTheme.number(38))
+                                .font(BoardTheme.number(44))
                                 .tracking(0.3)
                                 .minimumScaleFactor(0.75)
                                 .lineLimit(1)
@@ -673,25 +707,35 @@ struct UsageHero: View {
                                 .familyStealth(hidden: hideAmounts)
                                 .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.tokenCount)
                                 .accessibilityIdentifier("usage.total")
-                            Text("Tokens")
-                                .font(BoardFont.sans(12))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
+                            HStack(spacing: 6) {
+                                Text("\(period.rawValue) Tokens")
+                                    .font(BoardFont.sans(13))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                if onOpenDetail != nil {
+                                    Text("·")
+                                        .foregroundStyle(ClaudePalette.placeholderInk)
+                                    HStack(spacing: 2) {
+                                        Text("查看详情")
+                                        ClaudeGlyph.chevron.sized(10)
+                                    }
+                                    .font(BoardFont.sans(12.5, weight: .medium))
+                                    .foregroundStyle(BoardTheme.accent)
+                                }
+                            }
                         }
                         Spacer(minLength: 8)
                         MiniBarChart(values: summary.bars, highlighted: true)
-                            .frame(width: 112, height: 46)
-                            .padding(.bottom, 3)
+                            .frame(width: 118, height: 48)
+                            .padding(.bottom, 4)
                             .accessibilityLabel("\(period.rawValue)用量趋势")
                     }
 
-                    ClaudeDivider()
-
-                    HStack {
-                        HStack(spacing: 6) {
-                            Text(summary.hasUnpricedModels ? "估算费用 · 部分待填写" : "估算费用")
+                    HStack(spacing: 12) {
+                        HStack(spacing: 5) {
+                            Text(summary.hasUnpricedModels ? "\(period.rawValue)估算 · 部分待填写" : "\(period.rawValue)估算")
                                 .foregroundStyle(ClaudePalette.secondaryInk)
                             CurrencyCostText(amount: summary.estimatedCost, hideAmounts: hideAmounts)
-                                .font(BoardFont.sans(13, weight: .medium))
+                                .font(BoardFont.sans(13.5, weight: .semibold))
                                 .foregroundStyle(ClaudePalette.ink)
                         }
                         Spacer()
@@ -702,18 +746,24 @@ struct UsageHero: View {
                             .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: summary.requestCount)
                     }
                     .font(BoardFont.sans(13))
-
-                    if !breakdownItems.isEmpty {
-                        ClaudeDivider()
-                        UsageBreakdownSection(items: breakdownItems, hideAmounts: hideAmounts)
-                    }
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(FamilyCardPressStyle(scale: 0.985, pressedOpacity: 0.95))
+            .buttonStyle(.plain)
             .disabled(onOpenDetail == nil)
+
+            if !breakdownItems.isEmpty {
+                UsageBreakdownSection(
+                    items: breakdownItems,
+                    hideAmounts: hideAmounts,
+                    expanded: $breakdownExpanded
+                )
+            }
+
+            ClaudeDivider()
+                .padding(.top, 2)
         }
-        .claudeCard(padded: true)
+        .padding(.horizontal, 4)
         .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: period)
     }
 
@@ -761,6 +811,7 @@ struct UsageHero: View {
 private struct UsageBreakdownSection: View {
     let items: [(id: String, label: String, tokens: Int, color: Color)]
     let hideAmounts: Bool
+    @Binding var expanded: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -768,12 +819,14 @@ private struct UsageBreakdownSection: View {
         max(1, items.reduce(0) { $0 + $1.tokens })
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("构成明细")
-                .font(BoardFont.sans(12))
-                .foregroundStyle(ClaudePalette.secondaryInk)
+    private func shortLabel(_ raw: String) -> String {
+        if raw.contains("OpenAI") { return "OpenAI" }
+        if raw.contains("WorkBuddy") { return "WorkBuddy" }
+        return raw
+    }
 
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
             GeometryReader { proxy in
                 let count = items.count
                 let gap: CGFloat = count > 1 ? 3 : 0
@@ -795,32 +848,81 @@ private struct UsageBreakdownSection: View {
             .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: items.map(\.tokens))
             .accessibilityHidden(true)
 
-            VStack(spacing: 6) {
-                ForEach(items, id: \.id) { item in
-                    let pct = Int((Double(item.tokens) / Double(total) * 100).rounded())
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(item.color)
-                            .frame(width: 6, height: 6)
-                        Text(item.label)
-                            .font(BoardFont.sans(13))
-                            .foregroundStyle(ClaudePalette.ink)
-                        Spacer()
-                        Text(hideAmounts ? "••%" : "\(pct)%")
-                            .font(BoardFont.sans(12))
-                            .monospacedDigit()
-                            .foregroundStyle(ClaudePalette.placeholderInk)
-                            .familyStealth(hidden: hideAmounts)
-                        Text(hideAmounts ? "••••" : UsageFormat.tokens(item.tokens))
-                            .font(BoardFont.sans(13, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(ClaudePalette.secondaryInk)
-                            .familyStealth(hidden: hideAmounts)
-                            .frame(minWidth: 52, alignment: .trailing)
+            if expanded {
+                VStack(spacing: 6) {
+                    ForEach(items, id: \.id) { item in
+                        let pct = Int((Double(item.tokens) / Double(total) * 100).rounded())
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(item.color)
+                                .frame(width: 6, height: 6)
+                            Text(item.label)
+                                .font(BoardFont.sans(13))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Spacer()
+                            Text(hideAmounts ? "••%" : "\(pct)%")
+                                .font(BoardFont.sans(12))
+                                .monospacedDigit()
+                                .foregroundStyle(ClaudePalette.placeholderInk)
+                                .familyStealth(hidden: hideAmounts)
+                            Text(hideAmounts ? "••••" : UsageFormat.tokens(item.tokens))
+                                .font(BoardFont.sans(13, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                                .familyStealth(hidden: hideAmounts)
+                                .frame(minWidth: 52, alignment: .trailing)
+                        }
                     }
                 }
+                .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: items.map(\.id))
+
+                Button {
+                    ClaudeHaptics.impact()
+                    withAnimation(FamilySpring.resolve(FamilySpring.tray, reduceMotion: reduceMotion)) {
+                        expanded = false
+                    }
+                } label: {
+                    Text("收起来源构成")
+                        .font(BoardFont.sans(12, weight: .medium))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    ClaudeHaptics.impact()
+                    withAnimation(FamilySpring.resolve(FamilySpring.tray, reduceMotion: reduceMotion)) {
+                        expanded = true
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        ForEach(items.prefix(3), id: \.id) { item in
+                            let pct = Int((Double(item.tokens) / Double(total) * 100).rounded())
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(item.color)
+                                    .frame(width: 6, height: 6)
+                                Text(hideAmounts ? shortLabel(item.label) : "\(shortLabel(item.label)) \(pct)%")
+                                    .font(BoardFont.sans(12))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        HStack(spacing: 2) {
+                            if items.count > 3 {
+                                Text("+\(items.count - 3)")
+                            }
+                            ClaudeGlyph.down.sized(9)
+                        }
+                        .font(BoardFont.sans(11.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("展开完整来源构成")
             }
-            .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: items.map(\.id))
         }
     }
 }
@@ -902,26 +1004,30 @@ struct QuotaRow: View {
     var body: some View {
         let label = window.displayTitle(for: providerID)
         let fraction = QuotaDisplay.fraction(remaining: window.remaining, showUsed: showUsedQuota)
-        let barColor = BoardTheme.quotaColor(remaining: window.remaining)
-        VStack(alignment: .leading, spacing: 8) {
+        let pct = QuotaDisplay.percentage(remaining: window.remaining, showUsed: showUsedQuota)
+        let barColor = UsageAQuotaTone.barColor(remaining: window.remaining)
+        let textColor = UsageAQuotaTone.percentColor(remaining: window.remaining)
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(label)
-                    .font(BoardFont.sans(14, weight: .medium))
+                    .font(BoardFont.sans(14.5, weight: .medium))
                     .foregroundStyle(ClaudePalette.ink)
-                Spacer()
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    Text(window.resetText(at: context.date))
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
-                }
-                Text(QuotaDisplay.percentage(remaining: window.remaining, showUsed: showUsedQuota).map { "\($0)%" } ?? "—")
-                    .font(BoardFont.sans(15, weight: .semibold))
+                Spacer(minLength: 8)
+                Text(pct.map { "已用 \($0)%" } ?? "暂不可用")
+                    .font(BoardFont.sans(13.5, weight: pct == 100 ? .semibold : .medium))
                     .monospacedDigit()
-                    .foregroundStyle(barColor)
-                    .frame(minWidth: 40, alignment: .trailing)
+                    .foregroundStyle(textColor)
             }
             if let fraction {
                 ClaudeProgressBar(fraction: fraction, tint: barColor, height: 6)
+            }
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let reset = window.resetText(at: context.date).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reset.isEmpty {
+                    Text(reset)
+                        .font(BoardFont.sans(12))
+                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                }
             }
         }.accessibilityElement(children: .ignore)
             .accessibilityLabel(quotaAccessibilityLabel)

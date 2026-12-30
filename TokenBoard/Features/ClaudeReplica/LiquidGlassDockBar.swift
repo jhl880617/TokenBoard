@@ -1,12 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// 对齐 X「弹性玻璃折射」底部导航栏的物理弹簧运动学模型与原生 iOS 26 液态玻璃组件。
-/// 运动学方程参考 bilalgursen/liquid-glass（MIT License, glass-tab-bar-motion.ts）：
-/// - 按下/切换时选中指示器膨胀抬升（+16pt）成为透明凸面玻璃透镜，悬停至接近目标后回落；
-/// - 透镜沿运动速度与加速度方向产生弹性拉伸/压缩（squash & stretch）；
-/// - 透镜裁剪区域内的图标实时放大 1.16× 并过渡为实心高亮，形成真实折射观感；
-/// - 外层液态玻璃胶囊按下微膨、越界拖拉产生果冻弹性形变与回弹。
+/// 贴底非悬浮 + 120fps 液态玻璃折射透镜切换底部导航栏：
+/// - 外层贴底平铺（无悬浮大药丸、无刺眼顶部分割线，由外层 `ClaudePalette.canvas` 承托不穿底）；
+/// - 静止态呈现克制的柔和选中胶囊底 + 实心高亮图标；
+/// - 点击切页与手指拖滑切页均触发 120fps 二阶弹簧液态玻璃透镜动画：
+///   抬升为原生 iOS 26 `.glassEffect(.clear, in: .capsule)` 凸面折射透镜，
+///   沿速度与加速度产生真实果冻拉伸（squash & stretch），图标在玻璃上方独立高亮，
+///   飞抵目标后短暂停悬再平滑回落；同时通过 `@GestureState` 防止系统打断导致透镜卡死或错位。
 struct LiquidGlassDockBar: View {
     let tabs: [ClaudeDockTab]
     let selectedTab: ClaudeDockTab?
@@ -15,21 +16,22 @@ struct LiquidGlassDockBar: View {
     let onSelect: (ClaudeDockTab) -> Void
     let onLongPress: (ClaudeDockTab) -> Void
 
-    static let slotWidth: CGFloat = 72
-    static let barHorizontalPadding: CGFloat = 5
-    static let barVerticalPadding: CGFloat = 5
+    static func slotWidth(for count: Int) -> CGFloat { count == 3 ? 86 : 80 }
+    static let barHorizontalPadding: CGFloat = 6
     static let barHeight: CGFloat = 56
-    static let restingPillHeight: CGFloat = 46
+    static let restingPillWidth: CGFloat = 66
+    static let restingPillHeight: CGFloat = 41
 
     @State private var controller = LiquidGlassDockController()
     @State private var longPressTask: Task<Void, Never>?
     @State private var activeTouchStart: CGPoint?
     @State private var longPressFired = false
     @State private var lastHapticOverIndex: Int?
+    @GestureState private var isGestureActive = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var barWidth: CGFloat {
-        CGFloat(max(1, tabs.count)) * Self.slotWidth + Self.barHorizontalPadding * 2
+        CGFloat(max(1, tabs.count)) * Self.slotWidth(for: tabs.count) + Self.barHorizontalPadding * 2
     }
 
     private var selectedIndex: Int {
@@ -57,50 +59,32 @@ struct LiquidGlassDockBar: View {
         .onChange(of: reduceMotion) { _, reduced in
             controller.configure(tabCount: tabs.count, selectedIndex: selectedIndex, reduceMotion: reduced)
         }
+        .onChange(of: isGestureActive) { _, active in
+            // 触摸被截屏、通知栏或侧滑中断时，自动释放 hold 并回落到真实 selectedTab，防止透镜卡死。
+            guard !active else { return }
+            Task { @MainActor in
+                await Task.yield()
+                guard !isGestureActive, activeTouchStart != nil else { return }
+                resetTouchTracking()
+                controller.cancelPress(alignTo: selectedIndex)
+            }
+        }
         .onDisappear {
-            longPressTask?.cancel()
-            longPressTask = nil
+            resetTouchTracking()
+            controller.cancelPress(alignTo: selectedIndex)
         }
     }
 
     @ViewBuilder
     private func dockContent(frame: LiquidGlassDockFrame) -> some View {
         let up = reduceMotion ? 0 : frame.up
-        let lensWidth = max(44, frame.lensWidth)
-        let lensHeight = max(36, (Self.restingPillHeight + frame.lensGrow) * frame.lensScaleY)
+        // 严格约束抬升后高度 <= 52pt（barHeight = 56pt），绝不顶出容器被裁切。
+        let lensWidth = max(48, frame.lensWidth)
+        let lensHeight = min(Self.barHeight - 4, max(36, (Self.restingPillHeight + frame.lensGrow) * frame.lensScaleY))
         let lensCenterX = frame.lensCenterX
-        let magnify = 1.0 + 0.16 * up
 
         ZStack {
-            // 1. 外层悬浮液态玻璃胶囊（iOS 26 原生 Liquid Glass，折射背后页面内容）
-            Capsule(style: .continuous)
-                .fill(
-                    colorScheme == .dark
-                        ? Color.white.opacity(0.04)
-                        : Color.white.opacity(0.18)
-                )
-                .frame(width: barWidth, height: Self.barHeight)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.24), Color.white.opacity(0.06), Color.white.opacity(0.14)]
-                                    : [Color.white.opacity(0.85), Color.black.opacity(0.06), Color.white.opacity(0.55)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.75
-                        )
-                )
-                .shadow(
-                    color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.10),
-                    radius: 18,
-                    y: 7
-                )
-
-            // 2. 静止态柔和选中胶囊底（透镜抬起时平滑淡出，让位给清澈折射凸镜）
+            // 1. 静止态柔和选中胶囊底（透镜抬起时平滑淡出，让位给清澈折射透镜）
             if up < 0.995 {
                 Capsule(style: .continuous)
                     .fill(restingSelectionFill)
@@ -110,41 +94,29 @@ struct LiquidGlassDockBar: View {
                     .allowsHitTesting(false)
             }
 
-            // 3. 常规未选中线框图标层
-            iconStrip(selectedStyle: false)
-                .frame(width: barWidth, height: Self.barHeight)
-                .allowsHitTesting(false)
-
-            // 4. 透镜折射层：实心高亮图标在透镜覆盖区域内实时放大 1.16× 并被透镜胶囊精确裁剪
-            iconStrip(selectedStyle: true)
-                .frame(width: barWidth, height: Self.barHeight)
-                .scaleEffect(
-                    magnify,
-                    anchor: UnitPoint(
-                        x: barWidth > 0 ? lensCenterX / barWidth : 0.5,
-                        y: 0.5
-                    )
-                )
-                .mask {
-                    Capsule(style: .continuous)
-                        .frame(width: lensWidth, height: lensHeight)
-                        .position(x: lensCenterX, y: Self.barHeight / 2)
-                }
-                .allowsHitTesting(false)
-
-            // 5. 抬升态清澈液态玻璃凸透镜表面（菲涅耳高光边 + 顶部球面反光 + 悬浮投影）
+            // 玻璃只折射背景，避免把图标复制到透镜边缘。
             if up > 0.005 {
                 refractionLensSurface(width: lensWidth, height: lensHeight, up: up)
                     .position(x: lensCenterX, y: Self.barHeight / 2)
                     .allowsHitTesting(false)
             }
 
-            // 6. 无障碍语音按钮层（不拦截拖动，确保 VoiceOver 可逐项点选）
+            // 两层图标在玻璃上方共用同一条边界，动画只变换图标，不移动裁剪区域。
+            let lens = CGRect(x: lensCenterX - lensWidth / 2, y: (Self.barHeight - lensHeight) / 2,
+                              width: lensWidth, height: lensHeight)
+            iconStrip(filled: false)
+                .clipShape(DockIconClip(lens: lens, outside: true), style: FillStyle(eoFill: true))
+                .allowsHitTesting(false)
+            iconStrip(filled: true)
+                .clipShape(DockIconClip(lens: lens, outside: false))
+                .allowsHitTesting(false)
+
+            // 无障碍按钮层（不拦截拖动）
             HStack(spacing: 0) {
                 ForEach(tabs) { tab in
                     let isSelected = tab == selectedTab
                     Color.clear
-                        .frame(width: Self.slotWidth, height: Self.barHeight)
+                        .frame(width: Self.slotWidth(for: tabs.count), height: Self.barHeight)
                         .contentShape(Rectangle())
                         .accessibilityElement()
                         .accessibilityLabel(tab.title)
@@ -158,11 +130,12 @@ struct LiquidGlassDockBar: View {
             .frame(width: barWidth, height: Self.barHeight)
         }
         .frame(width: barWidth, height: Self.barHeight)
-        .scaleEffect(x: frame.barScaleX, y: frame.barScaleY)
-        .offset(x: frame.barOffsetX, y: frame.barOffsetY)
-        .contentShape(Capsule(style: .continuous).inset(by: -10))
+        .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .updating($isGestureActive) { _, active, _ in
+                    active = true
+                }
                 .onChanged { value in
                     handleDragChanged(value)
                 }
@@ -174,28 +147,24 @@ struct LiquidGlassDockBar: View {
 
     private var restingSelectionFill: Color {
         if colorScheme == .dark {
-            return Color.white.opacity(0.15)
+            return Color.white.opacity(0.14)
         }
-        return Color.black.opacity(0.068)
+        return Color.black.opacity(0.065)
     }
 
     @ViewBuilder
     private func refractionLensSurface(width: CGFloat, height: CGFloat, up: CGFloat) -> some View {
-        let rimTop = colorScheme == .dark ? Color.white.opacity(0.62 * up) : Color.white.opacity(0.95 * up)
-        let rimMid = colorScheme == .dark ? Color.white.opacity(0.10 * up) : Color.black.opacity(0.06 * up)
-        let rimBottom = colorScheme == .dark ? Color.white.opacity(0.32 * up) : Color.white.opacity(0.75 * up)
-        let sheen = colorScheme == .dark ? Color.white.opacity(0.16 * up) : Color.white.opacity(0.38 * up)
+        let rimTop = colorScheme == .dark ? Color.white.opacity(0.34 * up) : Color.white.opacity(0.88 * up)
+        let rimMid = colorScheme == .dark ? Color.white.opacity(0.05 * up) : Color.black.opacity(0.05 * up)
+        let rimBottom = colorScheme == .dark ? Color.white.opacity(0.18 * up) : Color.white.opacity(0.55 * up)
+        let topSheen = colorScheme == .dark ? Color.white.opacity(0.06 * up) : Color.white.opacity(0.18 * up)
 
         Capsule(style: .continuous)
             .fill(
                 LinearGradient(
-                    colors: [
-                        sheen,
-                        Color.clear,
-                        colorScheme == .dark ? Color.white.opacity(0.05 * up) : Color.white.opacity(0.14 * up),
-                    ],
+                    colors: [topSheen, .clear],
                     startPoint: .top,
-                    endPoint: .bottom
+                    endPoint: .center
                 )
             )
             .frame(width: width, height: height)
@@ -208,41 +177,25 @@ struct LiquidGlassDockBar: View {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.15
-                    )
-            )
-            .overlay(
-                // 透镜顶部柔和内折射高光弧
-                Capsule(style: .continuous)
-                    .inset(by: 1.2)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity((colorScheme == .dark ? 0.30 : 0.65) * up),
-                                Color.clear,
-                            ],
-                            startPoint: .top,
-                            endPoint: .center
-                        ),
-                        lineWidth: 1.0
+                        lineWidth: 0.75
                     )
             )
             .shadow(
-                color: Color.black.opacity((colorScheme == .dark ? 0.42 : 0.14) * up),
-                radius: 14 * up,
-                y: 5 * up
+                color: Color.black.opacity((colorScheme == .dark ? 0.32 : 0.10) * up),
+                radius: 10 * up,
+                y: 3 * up
             )
             .opacity(Double(up))
     }
 
-    private func iconStrip(selectedStyle: Bool) -> some View {
+    private func iconStrip(filled: Bool) -> some View {
         HStack(spacing: 0) {
             ForEach(tabs) { tab in
                 let iconSize: CGFloat = tab == .code ? 23 : 22
-                let assetName = selectedStyle ? tab.dockAssetName : tab.dockLinearAssetName
-                let foreground: Color = selectedStyle
+                let assetName = filled ? tab.dockAssetName : tab.dockLinearAssetName
+                let foreground: Color = filled
                     ? ClaudePalette.heroDark
-                    : ClaudePalette.mutedInk.opacity(colorScheme == .dark ? 0.74 : 0.72)
+                    : ClaudePalette.mutedInk.opacity(colorScheme == .dark ? 0.72 : 0.70)
 
                 Image(assetName)
                     .renderingMode(.template)
@@ -250,7 +203,8 @@ struct LiquidGlassDockBar: View {
                     .scaledToFit()
                     .frame(width: iconSize, height: iconSize)
                     .foregroundStyle(foreground)
-                    .frame(width: Self.slotWidth, height: Self.barHeight)
+                    .modifier(ClaudeDockIconMotion(tab: tab, trigger: triggers[tab, default: 0], reduceMotion: reduceMotion))
+                    .frame(width: Self.slotWidth(for: tabs.count), height: Self.barHeight)
             }
         }
         .padding(.horizontal, Self.barHorizontalPadding)
@@ -270,15 +224,15 @@ struct LiquidGlassDockBar: View {
                         try? await Task.sleep(for: .milliseconds(350))
                         guard !Task.isCancelled, activeTouchStart != nil else { return }
                         longPressFired = true
-                        controller.cancelPress()
+                        resetTouchTracking()
+                        controller.cancelPress(alignTo: selectedIndex)
                         onLongPress(pressedTab)
                     }
                 }
             }
         } else if !longPressFired {
             let start = activeTouchStart ?? value.startLocation
-            let moved = hypot(value.location.x - start.x, value.location.y - start.y)
-            if moved >= 8 {
+            if hypot(value.location.x - start.x, value.location.y - start.y) >= 8 {
                 longPressTask?.cancel()
                 longPressTask = nil
             }
@@ -291,12 +245,8 @@ struct LiquidGlassDockBar: View {
     }
 
     private func handleDragEnded(_ value: DragGesture.Value) {
-        longPressTask?.cancel()
-        longPressTask = nil
         let firedMenu = longPressFired
-        activeTouchStart = nil
-        longPressFired = false
-        lastHapticOverIndex = nil
+        resetTouchTracking()
         guard !firedMenu else { return }
 
         let landedIndex = controller.release(choose: true)
@@ -304,17 +254,104 @@ struct LiquidGlassDockBar: View {
             onSelect(tabs[landedIndex])
         }
     }
+
+    private func resetTouchTracking() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        activeTouchStart = nil
+        longPressFired = false
+        lastHapticOverIndex = nil
+    }
 }
 
-// MARK: - 120fps 二阶弹簧物理状态机
+private struct DockIconClip: Shape {
+    let lens: CGRect
+    let outside: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        if outside { path.addRect(rect) }
+        path.addPath(Capsule(style: .continuous).path(in: lens))
+        return path
+    }
+}
+
+private struct ClaudeDockIconKeyframe {
+    var scale: CGFloat = 1
+    var yOffset: CGFloat = 0
+    var rotationDegrees: Double = 0
+}
+
+private struct ClaudeDockIconMotion: ViewModifier {
+    let tab: ClaudeDockTab
+    let trigger: Int
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+        } else {
+            content.keyframeAnimator(
+                initialValue: ClaudeDockIconKeyframe(),
+                trigger: trigger
+            ) { content, value in
+                content
+                    .scaleEffect(value.scale)
+                    .offset(y: value.yOffset)
+                    .rotationEffect(.degrees(value.rotationDegrees))
+            } keyframes: { _ in
+                let minScale: CGFloat = switch tab {
+                case .chat: 0.84
+                case .projects: 0.86
+                case .code: 0.80
+                case .usage: 0.86
+                }
+                let peakScale: CGFloat = switch tab {
+                case .chat: 1.13
+                case .projects: 1.09
+                case .code: 1.14
+                case .usage: 1.10
+                }
+                let dropY: CGFloat = switch tab {
+                case .chat: 0
+                case .projects: 2.5
+                case .code: 0
+                case .usage: 3.0
+                }
+                let liftY: CGFloat = switch tab {
+                case .chat: 0
+                case .projects: -2.5
+                case .code: 0
+                case .usage: -2.0
+                }
+                let tiltA: Double = tab == .chat ? -7 : 0
+                let tiltB: Double = tab == .chat ? 3.5 : 0
+
+                KeyframeTrack(\.scale) {
+                    SpringKeyframe(minScale, duration: 0.08, spring: .snappy)
+                    SpringKeyframe(peakScale, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(1.0, duration: 0.22, spring: .smooth)
+                }
+                KeyframeTrack(\.yOffset) {
+                    SpringKeyframe(dropY, duration: 0.08, spring: .snappy)
+                    SpringKeyframe(liftY, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
+                }
+                KeyframeTrack(\.rotationDegrees) {
+                    SpringKeyframe(tiltA, duration: 0.10, spring: .snappy)
+                    SpringKeyframe(tiltB, duration: 0.16, spring: .bouncy)
+                    SpringKeyframe(0, duration: 0.22, spring: .smooth)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 120fps 二阶弹簧液态玻璃透镜状态机
 
 struct LiquidGlassDockFrame: Equatable {
-    var barOffsetX: CGFloat = 0
-    var barOffsetY: CGFloat = 0
-    var barScaleX: CGFloat = 1
-    var barScaleY: CGFloat = 1
     var lensCenterX: CGFloat = 0
-    var lensWidth: CGFloat = 72
+    var lensWidth: CGFloat = LiquidGlassDockBar.restingPillWidth
     var lensGrow: CGFloat = 0
     var lensScaleY: CGFloat = 1
     var up: CGFloat = 0
@@ -338,13 +375,6 @@ final class LiquidGlassDockController {
         let width: Double
     }
 
-    private struct Weight {
-        let scale: Double
-        let threshold: Double
-        let hold: Period
-        let release: Period
-    }
-
     private struct HoldState {
         let startIndex: Int
         let from: CGPoint
@@ -353,35 +383,31 @@ final class LiquidGlassDockController {
     }
 
     private enum Constants {
-        static let settle = Period(response: 0.40, damping: 0.85)
-        static let follow = Period(response: 0.20, damping: 0.85)
-        static let size = Period(response: 0.25, damping: 1.0)
-        static let lift: Double = 16.0
-        static let rise = Period(response: 0.25, damping: 1.0)
-        static let fade = Period(response: 0.40, damping: 1.0)
-        static let hang: Double = 0.22
+        static let settle = Period(response: 0.36, damping: 0.84)
+        static let follow = Period(response: 0.18, damping: 0.85)
+        static let size = Period(response: 0.24, damping: 1.0)
+        static let lift: Double = 10.0
+        static let rise = Period(response: 0.22, damping: 1.0)
+        static let fade = Period(response: 0.34, damping: 1.0)
+        static let hang: Double = 0.18
         static let near: Double = 8.0
-        static let pull: Double = 32.0
     }
 
     private(set) var frame = LiquidGlassDockFrame()
     private(set) var isAnimating = false
 
     @ObservationIgnored private var barWidth: Double = 0
-    @ObservationIgnored private var barHeight: Double = Double(LiquidGlassDockBar.barHeight)
     @ObservationIgnored private var slots: [Slot] = []
     @ObservationIgnored private var selectedIndex: Int = 0
     @ObservationIgnored private var reduceMotion = false
     @ObservationIgnored private var lastTimestamp: Date?
 
-    // 选区位移与宽度弹簧
     @ObservationIgnored private var lensX = SpringState(x: 0)
-    @ObservationIgnored private var lensW = SpringState(x: Double(LiquidGlassDockBar.slotWidth))
+    @ObservationIgnored private var lensW = SpringState(x: Double(LiquidGlassDockBar.restingPillWidth))
     @ObservationIgnored private var goalX: Double = 0
-    @ObservationIgnored private var goalW: Double = Double(LiquidGlassDockBar.slotWidth)
+    @ObservationIgnored private var goalW: Double = Double(LiquidGlassDockBar.restingPillWidth)
     @ObservationIgnored private var travelPeriod: Period = Constants.settle
 
-    // 抬升与通透过渡弹簧
     @ObservationIgnored private var liftSpring = SpringState(x: 0)
     @ObservationIgnored private var clearSpring = SpringState(x: 0)
     @ObservationIgnored private var raised = false
@@ -389,14 +415,14 @@ final class LiquidGlassDockController {
     @ObservationIgnored private var lowering = false
     @ObservationIgnored private var arriving = false
 
-    // 加速度拉伸（squash & stretch）状态
+    // 速度与加速度驱动的果冻拉伸（squash & stretch）
     @ObservationIgnored private var flexWidth = SpringState(x: 1)
     @ObservationIgnored private var flexHeight = SpringState(x: 1)
     @ObservationIgnored private var flexDrift = SpringState(x: 0)
     @ObservationIgnored private var flexTargetW: Double = 1
     @ObservationIgnored private var flexTargetH: Double = 1
     @ObservationIgnored private var flexTargetX: Double = 0
-    @ObservationIgnored private var flexPeriod = Period(response: 0.444, damping: 0.56)
+    @ObservationIgnored private var flexPeriod = Period(response: 0.42, damping: 0.60)
     @ObservationIgnored private var flexLastAt: Double?
     @ObservationIgnored private var flexSpeed: Double = 0
     @ObservationIgnored private var flexAccel: Double = 0
@@ -404,35 +430,18 @@ final class LiquidGlassDockController {
     @ObservationIgnored private var flexSince: Double = 0
     @ObservationIgnored private var bending = false
 
-    // 外层胶囊果冻按压与拉扯弹簧
-    @ObservationIgnored private var weight = Weight(
-        scale: 1.04,
-        threshold: 6000,
-        hold: Period(response: 0.31, damping: 0.625),
-        release: Period(response: 0.36, damping: 0.60)
-    )
-    @ObservationIgnored private var growSpring = SpringState(x: 1)
-    @ObservationIgnored private var pullXSpring = SpringState(x: 0)
-    @ObservationIgnored private var pullYSpring = SpringState(x: 0)
-    @ObservationIgnored private var strainSpring = SpringState(x: 0)
-    @ObservationIgnored private var targetGrow: Double = 1
-    @ObservationIgnored private var targetPullX: Double = 0
-    @ObservationIgnored private var targetPullY: Double = 0
-    @ObservationIgnored private var targetStrain: Double = 0
-
     @ObservationIgnored private var hold: HoldState?
 
     func configure(tabCount: Int, selectedIndex: Int, reduceMotion: Bool) {
         self.reduceMotion = reduceMotion
         let count = max(1, tabCount)
         let pad = Double(LiquidGlassDockBar.barHorizontalPadding)
-        let sw = Double(LiquidGlassDockBar.slotWidth)
+        let sw = Double(LiquidGlassDockBar.slotWidth(for: count))
+        let pillW = Double(LiquidGlassDockBar.restingPillWidth)
         barWidth = Double(count) * sw + pad * 2
-        barHeight = Double(LiquidGlassDockBar.barHeight)
         slots = (0..<count).map { idx in
-            Slot(centerX: pad + (Double(idx) + 0.5) * sw, width: sw)
+            Slot(centerX: pad + (Double(idx) + 0.5) * sw, width: pillW)
         }
-        weight = computeWeight(w: barWidth, h: barHeight)
 
         let clamped = min(max(0, selectedIndex), count - 1)
         self.selectedIndex = clamped
@@ -448,7 +457,12 @@ final class LiquidGlassDockController {
         if reduceMotion {
             rest(at: index)
         } else {
+            // 外部切页（如侧边栏切换 Tab）也触发短暂液态玻璃透镜飞跃切换
             travel(to: index, targetX: slots[index].centerX, by: Constants.settle)
+            raised = true
+            raisedFor = 0
+            arriving = abs(lensX.x - goalX) >= Constants.near
+            lowering = !arriving
             startAnimation()
         }
     }
@@ -467,7 +481,6 @@ final class LiquidGlassDockController {
         arriving = false
         lowering = false
         hold = HoldState(startIndex: idx, from: point, overIndex: idx, dragged: false)
-        updatePull(to: point)
         travel(to: idx, targetX: slots[idx].centerX, by: Constants.settle)
         raised = true
         raisedFor = 0
@@ -485,15 +498,15 @@ final class LiquidGlassDockController {
             hold = current
             return next
         }
-        if way != 0 || current.dragged {
+        if abs(way) > 0.5 || current.dragged {
             current.dragged = true
-            let half = slots[next].width / 2
+            let minX = slots.first?.centerX ?? 0
+            let maxX = slots.last?.centerX ?? barWidth
             let startCenter = slots[current.startIndex].centerX
-            let clampedX = clamp(startCenter + way, low: half, high: max(half, barWidth - half))
+            let clampedX = clamp(startCenter + way, low: minX, high: max(minX, maxX))
             travel(to: next, targetX: clampedX, by: Constants.follow)
         }
         hold = current
-        updatePull(to: point)
         startAnimation()
         return next
     }
@@ -501,10 +514,6 @@ final class LiquidGlassDockController {
     func release(choose: Bool) -> Int {
         guard let current = hold else { return selectedIndex }
         hold = nil
-        targetGrow = 1
-        targetPullX = 0
-        targetPullY = 0
-        targetStrain = 0
         if choose, slots.indices.contains(current.overIndex) {
             selectedIndex = current.overIndex
         }
@@ -519,8 +528,21 @@ final class LiquidGlassDockController {
         return selectedIndex
     }
 
-    func cancelPress() {
-        _ = release(choose: false)
+    func cancelPress(alignTo realSelectedIndex: Int) {
+        hold = nil
+        if slots.indices.contains(realSelectedIndex) {
+            selectedIndex = realSelectedIndex
+        }
+        if reduceMotion {
+            rest(at: selectedIndex)
+            return
+        }
+        guard slots.indices.contains(selectedIndex) else { return }
+        travel(to: selectedIndex, targetX: slots[selectedIndex].centerX, by: Constants.settle)
+        raised = false
+        arriving = false
+        lowering = false
+        startAnimation()
     }
 
     func step(at now: Date) {
@@ -545,29 +567,15 @@ final class LiquidGlassDockController {
         let c = stepSpring(&liftSpring, target: raised ? 1 : 0, period: Constants.rise, dt: dt, unit: Constants.lift)
         let d = stepSpring(&clearSpring, target: raised ? 1 : 0, period: raised ? Constants.rise : Constants.fade, dt: dt, unit: 2)
 
-        let barPeriod = hold != nil ? weight.hold : weight.release
-        let e = stepSpring(&growSpring, target: targetGrow, period: barPeriod, dt: dt, unit: barWidth)
-        let f = stepSpring(&pullXSpring, target: targetPullX, period: barPeriod, dt: dt)
-        let g = stepSpring(&pullYSpring, target: targetPullY, period: barPeriod, dt: dt)
-        let h = stepSpring(&strainSpring, target: targetStrain, period: barPeriod, dt: dt, unit: barWidth)
-
-        let sx = max(0.01, growSpring.x + strainSpring.x)
-        let sy = max(0.01, growSpring.x - strainSpring.x)
-
         if raised || c || d || bending {
-            let drawnX = barWidth / 2 + pullXSpring.x * sx + (lensX.x - barWidth / 2) * sx
             let targetLensW = goalW + (raised ? Constants.lift : 0)
             let targetLensH = Double(LiquidGlassDockBar.restingPillHeight) + (raised ? Constants.lift : 0)
-            bending = stepFlex(dt: dt, x: drawnX, w: targetLensW, h: targetLensH)
+            bending = stepFlex(dt: dt, x: lensX.x, w: targetLensW, h: targetLensH)
         } else {
             resetFlex()
         }
 
         frame = LiquidGlassDockFrame(
-            barOffsetX: CGFloat(pullXSpring.x * sx),
-            barOffsetY: CGFloat(pullYSpring.x * sy),
-            barScaleX: CGFloat(sx),
-            barScaleY: CGFloat(sy),
             lensCenterX: CGFloat(lensX.x + flexDrift.x * flexWidth.x),
             lensWidth: CGFloat((lensW.x + Constants.lift * liftSpring.x) * flexWidth.x),
             lensGrow: CGFloat(Constants.lift * liftSpring.x),
@@ -575,117 +583,76 @@ final class LiquidGlassDockController {
             up: CGFloat(clamp(clearSpring.x, low: 0, high: 1))
         )
 
-        let moving = a || b || c || d || e || f || g || h || bending || arriving || lowering || hold != nil
+        let moving = a || b || c || d || bending || arriving || lowering || hold != nil
         if !moving {
-            isAnimating = false
-            lastTimestamp = nil
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func startAnimation() {
-        if !isAnimating {
-            lastTimestamp = Date()
-            isAnimating = true
+            stopAnimation()
         }
     }
 
     private func rest(at index: Int) {
-        let center = slots.indices.contains(index) ? slots[index].centerX : barWidth / 2
-        let width = slots.indices.contains(index) ? slots[index].width : Double(LiquidGlassDockBar.slotWidth)
-        goalX = center
-        goalW = width
-        lensX = SpringState(x: center)
-        lensW = SpringState(x: width)
+        guard slots.indices.contains(index) else { return }
+        let slot = slots[index]
+        lensX = SpringState(x: slot.centerX)
+        lensW = SpringState(x: slot.width)
+        goalX = slot.centerX
+        goalW = slot.width
         liftSpring = SpringState(x: 0)
         clearSpring = SpringState(x: 0)
-        growSpring = SpringState(x: 1)
-        pullXSpring = SpringState(x: 0)
-        pullYSpring = SpringState(x: 0)
-        strainSpring = SpringState(x: 0)
-        targetGrow = 1
-        targetPullX = 0
-        targetPullY = 0
-        targetStrain = 0
         raised = false
+        raisedFor = 0
         lowering = false
         arriving = false
         resetFlex()
-        isAnimating = false
-        lastTimestamp = nil
         frame = LiquidGlassDockFrame(
-            barOffsetX: 0,
-            barOffsetY: 0,
-            barScaleX: 1,
-            barScaleY: 1,
-            lensCenterX: CGFloat(center),
-            lensWidth: CGFloat(width),
+            lensCenterX: CGFloat(slot.centerX),
+            lensWidth: CGFloat(slot.width),
             lensGrow: 0,
             lensScaleY: 1,
             up: 0
         )
+        stopAnimation()
     }
 
     private func travel(to index: Int, targetX: Double, by period: Period) {
+        guard slots.indices.contains(index) else { return }
         goalX = targetX
-        if slots.indices.contains(index) {
-            goalW = slots[index].width
-        }
+        goalW = slots[index].width
         travelPeriod = period
     }
 
-    private func tabIndex(at px: Double) -> Int? {
-        func contains(_ slot: Slot) -> Bool {
-            px >= slot.centerX - slot.width / 2 && px < slot.centerX + slot.width / 2
+    private func startAnimation() {
+        if !isAnimating {
+            lastTimestamp = nil
+            isAnimating = true
         }
-        if slots.indices.contains(selectedIndex), contains(slots[selectedIndex]) {
-            return selectedIndex
-        }
-        return slots.firstIndex(where: contains)
     }
 
-    private func nearestTabIndex(to px: Double) -> Int {
+    private func stopAnimation() {
+        isAnimating = false
+        lastTimestamp = nil
+    }
+
+    private func tabIndex(at x: Double) -> Int? {
+        guard !slots.isEmpty else { return nil }
+        let pad = Double(LiquidGlassDockBar.barHorizontalPadding)
+        let sw = Double(LiquidGlassDockBar.slotWidth(for: slots.count))
+        let raw = Int(floor((x - pad) / sw))
+        guard raw >= 0, raw < slots.count else { return nil }
+        return raw
+    }
+
+    private func nearestTabIndex(to x: Double) -> Int {
+        guard !slots.isEmpty else { return 0 }
         var best = 0
-        var bestDist = Double.greatestFiniteMagnitude
-        for (idx, slot) in slots.enumerated() {
-            let d = abs(slot.centerX - px)
-            if d < bestDist {
-                bestDist = d
+        var bestDist = abs(x - slots[0].centerX)
+        for idx in 1..<slots.count {
+            let dist = abs(x - slots[idx].centerX)
+            if dist < bestDist {
+                bestDist = dist
                 best = idx
             }
         }
         return best
-    }
-
-    private func computeWeight(w: Double, h: Double) -> Weight {
-        let long = max(w, h)
-        let small = long < 120
-        let t = small ? 0 : clamp((min(w, h) - 44) / 116, low: 0, high: 1)
-        let s = small ? 0 : clamp((long - 44) / 116, low: 0, high: 1)
-        return Weight(
-            scale: long > 0 ? 1 + (16 - 12 * t) / long : 1,
-            threshold: small ? 2000 : 6000 + 18000 * t,
-            hold: Period(response: 0.262 + 0.052 * s, damping: 0.625),
-            release: Period(response: 0.4 - 0.04 * s, damping: 0.375 + 0.225 * s)
-        )
-    }
-
-    private func updatePull(to point: CGPoint) {
-        guard let current = hold else { return }
-        func along(now: Double, start: Double, length: Double) -> Double {
-            let way = now - start
-            let inside = clamp(now, low: 0, high: length) - clamp(start, low: 0, high: length)
-            let raw = (abs(way) - 0.75 * abs(inside)) / weight.threshold
-            let mag = min(Constants.pull / max(1, length), max(0, raw))
-            return (way < 0 ? -1 : 1) * mag
-        }
-        let dx = along(now: Double(point.x), start: Double(current.from.x), length: barWidth)
-        let dy = along(now: Double(point.y), start: Double(current.from.y), length: barHeight)
-        targetGrow = weight.scale
-        targetPullX = dx * barWidth
-        targetPullY = dy * barHeight
-        targetStrain = abs(dx) - abs(dy)
     }
 
     private func resetFlex() {
@@ -729,8 +696,8 @@ final class LiquidGlassDockController {
 
         let t = clamp((min(w, h) - 37) / 33, low: 0, high: 1)
         let room = 10 + 90 * t
-        let low = 0.9 - 0.15 * t
-        let high = 1.1 + 0.05 * t
+        let low = 0.90 - 0.12 * t
+        let high = 1.08 + 0.04 * t
         let push = abs(flexAccel) < 0.001 ? 0 : flexAccel / (2000 + 500 * t)
         let widest = min(high, 1 + room / max(1, w))
         let thinnest = max(low, 1 - room / max(1, h))
@@ -740,7 +707,7 @@ final class LiquidGlassDockController {
         flexTargetW = sx
         flexTargetH = sy
         flexTargetX = (((1 - sx) * w) / 2) * (flexSpeed < -0.001 ? -1 : 1)
-        flexPeriod = Period(response: 0.444 + 0.056 * t, damping: 0.56 + 0.34 * t)
+        flexPeriod = Period(response: 0.44 + 0.05 * t, damping: 0.58 + 0.30 * t)
 
         return a || b || c || abs(sx - flexWidth.x) > 1e-4 || abs(sy - flexHeight.x) > 1e-4
     }
@@ -754,7 +721,6 @@ final class LiquidGlassDockController {
     ) -> Bool {
         let omega = (2 * Double.pi) / max(0.01, period.response)
         let zeta = max(0.01, period.damping)
-        // 半隐式欧拉分 2 子步，确保 60~120Hz 严格稳定
         let subSteps = 2
         let h = dt / Double(subSteps)
         for _ in 0..<subSteps {

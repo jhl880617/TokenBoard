@@ -197,10 +197,8 @@ struct CodeNewSessionSheet: View {
                 Button {
                     guard !isSelected else { return }
                     ClaudeHaptics.impact()
-                    guard selectedCwd != item.cwd else { return }
-                    followsDefault = true
                     selectedCwd = item.cwd
-                    selectDefaultEngine()
+                    if followsDefault { selectDefaultEngine() }
                 } label: {
                     HStack(spacing: 12) {
                         CodeProjectIconView(

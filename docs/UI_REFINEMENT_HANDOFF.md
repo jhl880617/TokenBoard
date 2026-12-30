@@ -1,77 +1,80 @@
-# TokenBoard UI 精修交接
+# TokenBoard 第二轮 UI 交接 · Code 与用量
 
-给 Gemini · 2026-12-30 · 基于 14 张 Simless 截图
+给 Gemini · 2026-12-30
 
-**先改用量详情和 Code 会话列表。** 打开用量详情时，用户应当一眼看懂当前数字对应哪个时间范围。打开 Code 时，用户应当先看见哪条会话在等自己处理。
+**请直接做完 Code A、Code B、用量 A、用量 B 四个可运行的 SwiftUI 方案，配齐对应详情页，一次性附上 Simless 实际截图。** 两个首页各有两种新布局，当前版只作对照。四个方案都要做，过程中无需用户先选方向。最终让用户看图，Code 和用量可以分别选 A 或 B。
 
-本轮只调整移动端视觉呈现，沿用现有字体、陶土橙、圆角和原生玻璃组件。遵循[项目开发指南](../AGENTS.md)，保留工作区已有修改。Code 的状态、分组、排序和操作结果继续以 T3 为准。用量统计、计费、额度口径和刷新逻辑保持不变。
+本轮交付到可看图、可复现的阶段。保留四版可运行的实现，等用户选定后再把选中的方案合入正式界面。不要替用户选定默认方案、改动正式包、打包 IPA 或安装到手机。
 
-| 优先级 | 页面 | 改完后应该看到什么 |
+## 从第一版完成后的状态出发
+
+第一轮精修已完成，核对时的提交为 `e4e437f`。以接手时的工作区为准，不要回退到该提交或覆盖后续修改。早先那组 14 张图拍于第一轮精修之前，**本轮请从当前代码重新截基准图**。
+
+| 已完成 | 第二轮需要保留的结果 |
+| --- | --- |
+| Code 列表 | 运行、准备与等待用户处理有明确区别。运行行已经去掉整行底色和描边，保留计时或状态文字。 |
+| 用量详情 | 全选只出现一个主数值，局部选区突出区间用量并交代全周期总量。费用与请求次数仍标明各自的统计周期。 |
+| 订阅与余额 | 名称和套餐已去重，更新时间可作尾注。保留深色耗尽状态的可读性、Cursor 与 Windsurf 独立图标及小组件映射。 |
+| Chat | 第一轮已调整最近会话列表。整个 Chat 保持现状，包括侧栏、对话、输入框和底栏交互。 |
+
+## 先看这两张参考图
+
+| 参考 | 观察重点 |
+| --- | --- |
+| [Claude Code 首页原图](https://techzei.com/wp-content/uploads/2026/11/claude-app-code-tab-devices-recent-sessions.jpg) · [TechZei 转载出处](https://techzei.com/claude-code-mobile-setup-remote-control/) | 看设备行、分区留白、会话标题和副标题的共同左边线、行尾状态。截图只展示了页面上部，底部沿用 TokenBoard 现有操作。 |
+| [Claude iOS 用量弹层原图](https://pbs.twimg.com/media/HRoUkanaQAEw5mA.jpg) · [TestingCatalog 出处](https://x.com/testingcatalog/status/2097011204157735329) | 看左侧名称、右侧已用比例、进度条、条下说明的阅读顺序。参考图展示单个账户，TokenBoard 需要同时容纳多个服务。 |
+
+用当前 Chat 校准页面边距、标题字重、图标尺寸、留白和玻璃控件。保留 Figtree、Newsreader、中文字体回退和陶土橙。用字号、对齐与间距区分主次，减少同一处同时出现底色、描边、图标和胶囊的情况。**A、B 应该能从布局和阅读顺序直接分辨。仅换色、调圆角或改间距不算第二版。**
+
+## Code 首页 · 让人先看到会话
+
+两版都要能快速找到「哪条在等我处理」和「从哪条继续工作」。保留设备状态、项目筛选、搜索、新建、分组、置顶和多选。会话的项目、引擎、分支、增删行数、草稿、子代理与状态仍应可辨认。长标题优先，辅助信息紧凑排列。
+
+| 位置 | Code A · 接近 Claude 的平铺列表 | Code B · 项目切换优先 |
 | --- | --- | --- |
-| P0 | 详细用量 | 默认只突出一个总量，缩小选区后能分清区间和全周期 |
-| P0 | Code 会话列表 | 多条任务同时运行时，待审批、待回答、待确认最醒目 |
-| P1 | 单个服务详情 | 名称和套餐不再占用重复的表格行，额度下面更快看到用量 |
-| P1 | 订阅额度 | 深色下读得清耗尽状态，Cursor、Windsurf 和中转余额能靠图标区分 |
-| P2 | Chat 最近会话 | 比较两种排版，优先保留长标题和多选操作的可读性 |
+| 顶部 | 保留 Code 标题和轻量的「设备」分区。在线设备只占一行，图标、状态点、设备名、切换入口。 | 将在线设备收成标题旁的设备选择器。腾出的空间给项目切换，当前项目和会话数一眼可见。 |
+| 项目 | 把项目选择收进顶栏筛选入口。筛选生效时在列表上方显示当前范围和清除入口。 | 保留可横滑的项目栏，以文字和选中标记区分项目。弱化未选项的边框，保留全部项目、无项目和更多入口。 |
+| 会话 | 以文字左边线组织列表。标题用常规字重，第二行放灰色项目与分支信息，引擎标记缩到副行。右侧单独留给状态或日期。 | 保留左侧引擎图标列，标题与副标题整体对齐。已限定单项目时减少行内项目名重复，给分支、增删行数和长标题更多空间。 |
+| 待处理 | 保持平铺，行尾用清晰的「待审批」「待回答」「待确认」文字和小标记。 | 仅需用户处理的行保留轻底色和文字标记。运行中的会话保留小圆点和计时，其余行不铺色。 |
 
-## P0 · 详细用量
+两版都要展示在线与离线。离线时保留缓存说明和重试入口，不能把错误藏进菜单。保留新建会话与底栏之间的安全距离。检查运行中 → 待回答 → 恢复运行 → 完成时的标题对齐与状态变化。不得靠改变 T3 排序或分组让截图显得整齐。
 
-在 `02-usage-detail-top.png` 中，「今日总用量 11.83M」下方又出现橙色的「选中区间 11.83M Token」。默认已选全天，两个醒目的数值让人以为还有另一项指标。主柱状图下方的小图承担区间选择功能，应保留拖动手柄，适当减轻底色和阴影。
+**Code 对话详情也做局部精修。** 让会话标题、项目和分支的层级呼应各自首页。弱化已完成的工具摘要，保留展开入口。正文、代码块、待审批卡片和输入框之间留出清晰间距。保留命令、风险说明、允许、拒绝及说明原因等现有操作。涉及共享组件时限定在 Code 内，避免影响 Chat。
 
-| 场景 | 推荐呈现 |
-| --- | --- |
-| 初次打开、恢复全选 | 保留大号衬线总量与周期标题。选区覆盖全部有效数据时，省去重复的区间总数，保留必要的时间刻度。 |
-| 拖动到部分时段 | 把选中时段和对应 Token 数放在一起。全周期总量仍可查，视觉上让位给选区。拖动时保持图表位置稳定，避免手柄上下跳动。 |
-| 切换今日、本周、本月或来源 | 标题、数值和选区共同反映新数据。按选区范围判断是否全选，部分时段的合计也可能恰好等于全天总量。 |
-| 费用和请求次数 | 保持原有统计范围。如果仍为全周期数据，用「本周估算费用」「本周请求」等短标签明确范围。 |
+## 用量首页 · 比较两种阅读顺序
 
-入口见 [UsageView.swift](../TokenBoard/Features/UsageView.swift) 的 `UsageSummaryCard` 和 `UsageRangeChart`。前者绘制总量，后者把选区传给 [RangeLens.swift](../TokenBoard/ThirdParty/SwiftPieces/RangeLens.swift)。先核对 `readout`、`detail`、`strip` 三部分的职责，优先在页面层处理重复信息。保留范围选择、隐藏金额、无数据和小时分布未更新时的提示。
+两版都保留衬线总数、小型趋势图、分期切换、估算费用、请求次数、来源构成、订阅额度和余额。移除顶部包住整份报表的大白卡，避免连续出现「用量」「用量概览」两个近义标题。保留进入详细用量的可见入口。
 
-**验收时**，依次全选、缩小选区、平移、恢复全选，检查数值与时间是否对应，选区操作是否流畅。再用单一服务和全部来源各测一次，确认「使用分析」「模型明细」仍可正常浏览。
-
-## P0 · Code 会话列表
-
-以 `05-code-mixed.png` 为准。截图中「待审批」「● 2:06」「● 运行中」三行都有近似的橙色底、描边和胶囊。第一行需要用户操作，却很容易混进后两行。
-
-| 状态 | 行背景与右侧标记 |
-| --- | --- |
-| 待审批、待回答、待确认 | 保留整行浅色强调、细描边和明确的文字标签。 |
-| 运行中、准备中 | 使用普通行背景，去掉整行描边。右侧保留小圆点和计时，无计时数据时显示「运行中」或「准备中」。优先试无底色的行内标记。 |
-| 普通、未读、失败、限额、稍后提醒 | 保留原有标记和操作。继续显示项目、分支与增删行数，避免状态切换造成标题左缘跳动。 |
-
-入口见 [ClaudeCodeModeView.swift](../TokenBoard/Features/ClaudeReplica/ClaudeCodeModeView.swift) 的 `CodeSessionRowLabel.body` 和 `statusTrailing`。当前 `highlightRow` 同时控制底色、描边、行高和内边距，调整时把视觉强调与尺寸分开处理。保留 `effectiveListStatus` 的判定和「进行中」分组。
-
-**验收时**，同屏放一条待审批、两条运行任务（有计时和无计时各一条）、一条普通会话。应当无需逐个读右侧标签就能找到待审批行。模拟运行中 → 待回答 → 恢复运行 → 完成，检查浅色、深色、长标题、置顶和多选状态。
-
-## P1 · 服务详情与订阅额度
-
-| 截图依据 | 调整方向 | 验收重点 |
+| 位置 | 用量 A · 先看消耗 | 用量 B · 先看额度 |
 | --- | --- | --- |
-| `02-usage-service-detail.png` 中 Antigravity 出现三次，Pro 出现两次 | 保留导航标题和带图标的服务卡。去掉下方「详情」里已展示的名称、套餐。若只剩更新时间，可作为卡片尾注。 | 重置次数、到期时间、数据暂不可用等信息仍有位置。共享详情组件的余额页面、横屏布局不丢字段。 |
-| `01-usage-home-dark.png` 中耗尽的 100% 是暗红色，比正常的 48% 更难看清 | 给耗尽状态单独适配深色文字和进度条颜色。保留横条、套餐位置和右侧百分比对齐。 | 对照正常、接近耗尽、已用 100%、暂时未知四种状态。区分未知和零值，同时检查首页与详情。 |
-| `01-usage-home-scrolled.png` 和 `01-usage-home-balances.png` 中 Cursor、Windsurf 与中转余额共用云朵 | 核对可用品牌资源，给两家服务独立映射。已有 `CodeHarnessCursor` 可先核对图形是否适合复用。保留中转余额和未知服务的兜底图标。 | 检查浅色、深色下的尺寸和辨识度。核对小组件的独立图标映射与资源可用性，不改变服务选择。 |
+| 第一眼 | 让本周期 Token 总数直接落在页面背景上，右侧配趋势图。将今日、本周、本月融入页头，费用与请求次数紧随其后。 | 标题下直接展示订阅额度，优先读出服务、已用比例和重置时间。页头保留轻量的本期总量与跳转入口，方便直达统计。 |
+| 来源构成 | 保留一条紧凑的占比条和简短图例，完整来源、占比及 Token 数可展开查看。 | 把完整用量统计放到订阅区之后，周期切换紧贴统计区，保留趋势图与来源明细。无订阅时统计区自然上移。 |
+| 订阅额度 | 使用轻量分组。每个服务一组，名称和套餐只写一次。每个窗口左侧名称、右侧「已用 48%」，下方横条，条下显示重置说明。 | 按服务名和图标组织紧凑列表。多窗口共用服务头，Gemini 与 Claude & GPT 分组清楚。将百分比对齐成列，让用户能纵向扫读多个服务。 |
+| 余额 | 积分与余额沿用轻量列表，数值和单位对齐。 | 服务额度与余额分区明确。剩余积分、金额、剩余流量均要带清楚的单位或描述，避免与已用百分比混读。 |
 
-入口见 [DashboardView.swift](../TokenBoard/Features/DashboardView.swift) 的 `ProviderCard`、`ProviderDetailsCard`、`CompactQuotaRow`、`QuotaRow`，以及 [UsageView.swift](../TokenBoard/Features/UsageView.swift) 的服务与余额分支。颜色、服务图标见 [BoardTheme.swift](../TokenBoard/UI/BoardTheme.swift)，小组件见 [WidgetContent.swift](../TokenBoard/Core/WidgetContent.swift)。
+常规额度统一用低调的主色，接近耗尽和已耗尽再提高强调程度。明确区分已用 0%、已用 100%、暂时未知和过期缓存。保留隐藏金额、部分价格缺失、单个来源超时等提示。周期筛选仅作用于原本统计的内容，不让用户误以为订阅额度也随周期变化。
 
-## P2 · Chat 最近会话
+**用量详情跟随各自首页一起做。** 统一详细用量、单服务详情与余额详情的标题、数字、服务头、进度条和说明文字。保留区间手柄、来源筛选、每日活动、月度用量、使用分析和模型明细等已有入口。检查全选、局部选区、平移、恢复全选及切换来源。不要重复第一轮已解决的双总量或重复套餐问题。
 
-参考 `04-chat-recent-list.png`。先比较现有两行布局与去掉重复气泡图标的版本，再单独试时间右对齐。用中英文长标题、不同长度的相对时间和一屏以上的记录对照。若右置时间让标题更早截断，保留时间在第二行。多选时保留选择圆圈，检查搜索、长按预览和归档入口。
+## 实现与复现
 
-入口见 [ClaudeBrowseView.swift](../TokenBoard/Features/ClaudeReplica/ClaudeBrowseView.swift) 的 `row(icon:title:subtitle:projectIcon:selected:)`。本项仅针对「最近」页面，不联动修改侧栏和项目列表。
+遵循[项目开发指南](../AGENTS.md)。在独立临时副本或仅供 Simless 使用的预览入口中实现，保持正式版本和真实偏好不变。使用原生 SwiftUI 视图和模拟数据，保留可复现四版的源码或补丁和启动方式。现有业务规则、T3 接口、状态来源、权限、用量计算和小组件逻辑保持不变。
 
-## 看图后决定保留的设计
-
-- **用量首页**。带底栏的 `05-usage-dock.png` 仍能看到五行来源和首个服务的三项额度读数。保留衬线总数、迷你趋势图、构成明细和现有导航。第三根进度条贴近悬浮底栏，复查能否滚动看全即可。
-- **Chat 与 Code 对话详情**。保留正文和标题字号、代码块、工具调用摘要、审批卡片、输入框与空白新对话。静态截图无法验证玻璃折射、动效和手势手感。
-
-## 复现与交付
-
-本轮基线为 Simless 的 iPhone 默认字号、804 × 1748 像素、模拟数据。原图暂存于 `/tmp/tb-simless-20261230/shots/`，完整包为 `/tmp/tb-simless-20261230/tokenboard-simless-all.zip`。临时目录可能清空，届时按下表复现。补拍图使用原生底栏和默认标签顺序，仅验证布局。
-
-| 场景 | 复现方式 |
+| 范围 | 入口与模拟条件 |
 | --- | --- |
-| 用量与服务详情 | 在临时副本的 [SimlessFixtures.swift](../TokenBoard/Simless/SimlessFixtures.swift) 中接入 [ManySubscriptionsProofRepository](../TokenBoard/Core/DemoSnapshotRepository.swift)。分别展示用量首页、全部来源详情、Antigravity 详情。首页按 [ClaudeReplicaRootView.swift](../TokenBoard/Features/ClaudeReplica/ClaudeReplicaRootView.swift) 挂载原生底栏。 |
-| Code 混合状态 | 以 [CodeDemoFixtures.demoSessions](../TokenBoard/Features/Code/CodeModels.swift) 为基础。保留 `demo-pi-code-1` 待审批，将第 2、3 条 Pi 会话设为 `working`，仅一条提供 `activityStartedAt`。保留 Antigravity 普通行。 |
-| Chat | 使用 [ClaudeDemoFixtures](../TokenBoard/Features/ClaudeReplica/ClaudeChatModels.swift) 的 `proofSessions` 和 `demoMessages`。在模拟数据中补足长标题及多条记录。 |
+| Code | [ClaudeCodeModeView.swift](../TokenBoard/Features/ClaudeReplica/ClaudeCodeModeView.swift) 的 `deviceSection`、`projectPicker`、`CodeSessionRowLabel`，以及 [CodeSessionView.swift](../TokenBoard/Features/Code/CodeSessionView.swift)。用 [CodeDemoFixtures](../TokenBoard/Features/Code/CodeModels.swift) 保留一条待审批、两条运行中（有计时和无计时各一条）、一条普通会话，加入长标题。详情使用 `demoTimeline` 和 `demoApproval`。 |
+| 用量 | [DashboardView.swift](../TokenBoard/Features/DashboardView.swift) 的 `UsageHero`、`UsageBreakdownSection`、`ProviderGroupedRow`、`CompactQuotaRow`，以及 [UsageView.swift](../TokenBoard/Features/UsageView.swift) 的 `UsageSummaryCard`、`UsageRangeChart`。用 [ManySubscriptionsProofRepository](../TokenBoard/Core/DemoSnapshotRepository.swift) 覆盖多服务、多窗口、耗尽和余额。 |
+| 截图 | 参考 [SimlessFixtures.swift](../TokenBoard/Simless/SimlessFixtures.swift) 注册预览。首页按 [ClaudeReplicaRootView.swift](../TokenBoard/Features/ClaudeReplica/ClaudeReplicaRootView.swift) 使用真实 `LiquidGlassDockBar`、默认标签顺序与底部安全区。详情按真实导航层级显示，不额外挂首页底栏。 |
 
-交付时附同设备、同数据、同滚动位置的改前与改后截图，优先给出用量全选、局部选区、Code 混合状态和深色额度。列出实际修改文件、已验证场景和未验证项，分别说明编译、Simless 与真机结果。全程使用模拟数据，避免改动真实会话和偏好。
+## 最后直接给用户看图
+
+**四版及配套详情页全部完成、自查并修正明显问题后，一次交付。** 同一组使用同一设备、字号、数据、时刻、主题和滚动位置。先用 Simless 的 iPhone 默认字号，等加载和动画稳定再截图。只用演示数据，禁止展示真实项目、会话、凭据或余额。
+
+| 展示顺序 | 必须看到的画面 |
+| --- | --- |
+| 1. Code 首页 | 当前版、Code A、Code B 三列并排。在线、混合状态、项目入口、新建会话、底栏同屏。 |
+| 2. 用量首页 | 当前版、用量 A、用量 B 三列并排。相同周期与订阅数据，保留底栏，展示真实首屏能看到多少内容。 |
+| 3. 深色与下滑 | Code A/B 深色混合状态、离线重试和筛选生效。用量 A/B 深色首屏、多窗口、耗尽、来源构成与余额，可分屏展示。 |
+| 4. 详情 | Code A/B 的工具调用和待审批。用量 A/B 的全选、相同局部选区、分析与模型明细、单服务和余额详情。共享且完全相同的详情可只附一张，标明两版共用。 |
+
+直接在回复中展示两张首页对比图和详情对比图，标签写在画面外，按等宽等比例排版，保留屏幕上下沿。附全部原始 PNG 压缩包及方案源码或补丁路径。每组用一句话说明差异即可。标明模拟条件、没验证的场景和真机差异，不用长篇方案说明或只给文件路径。

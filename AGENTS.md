@@ -47,5 +47,8 @@
    - 主 App `Payload/TokenBoard.app` 嵌：`AR87SV64X8.com.taoxu.tokenboard` + `AR87SV64X8.com.taoxu.tokenboard.shared`
    - 命令形如 `codesign -f -s - --entitlements <plist> <路径>`，plist 里只放展开后的 `keychain-access-groups` 数组。
    - 签完重新 zip 成 IPA，用 `codesign -d --entitlements - <路径>` 回读验证主 App 与小组件两边的组都在。
-3. **覆盖 iCloud 成品**：核对新包大小、包内主 App 与 `PlugIns/TokenBoardWidget.appex` 齐全后，直接覆盖到 `/Users/tao-xu/Library/Mobile Documents/com~apple~CloudDocs/IPA/TokenBoard.ipa`（用户从手机「文件」里取这个包安装）。
+3. **导出到 iCloud（先删旧包、新包带版本号）**：同名覆盖 iCloud 可能不刷新、手机看不到新包，所以每次导出按以下做：
+   - 先把 iCloud 目录 `/Users/tao-xu/Library/Mobile Documents/com~apple~CloudDocs/IPA/` 里之前的 TokenBoard 包（`TokenBoard*.ipa`）移入废纸篓删掉（只删 TokenBoard 的，目录里 javdb、简喵的包不要动）。
+   - 新包文件名带版本号后缀，如 `TokenBoard-1.2.4.ipa`，放到同一 iCloud 目录。版本号不必与 App 真实版本一致，每次导出在上次基础上递增（+1 个小版本或 build 号，如 1.2.4 → 1.2.5），纯粹为了避免同名、强制 iCloud 刷新。
+   - 导出前核对新包大小、包内主 App 与 `PlugIns/TokenBoardWidget.appex` 齐全。用户从手机「文件」里取这个带版本号的包安装。
 4. **手机安装提示（交付时告诉用户）**：BariStore 选「安装」、自定 App ID 填 `com.taoxu.tokenboard`、「使用主描述文件」必须关。

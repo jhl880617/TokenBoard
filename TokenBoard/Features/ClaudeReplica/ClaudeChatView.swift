@@ -59,6 +59,7 @@ struct ClaudeChatView: View {
     @State private var greetingText = ClaudeChatView.nextGreeting()
     @State private var pendingAttachments: [ClaudeChatAttachment] = []
     @State private var isImportingPhotos = false
+    @State private var attachmentRequest: ComposerAttachmentSource?
     @State private var showsCamera = false
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
@@ -146,15 +147,18 @@ struct ClaudeChatView: View {
             }
         }
         .onChange(of: store.welcomeVisit) { _, _ in
+            attachmentRequest = nil
             greetingText = Self.nextGreeting(excluding: greetingText)
             cancelEditing()
             pendingAttachments.removeAll()
         }
         .onChange(of: store.isIncognito) { _, _ in
+            attachmentRequest = nil
             cancelEditing()
             pendingAttachments.removeAll()
         }
         .onChange(of: store.activeSessionId) { _, _ in
+            attachmentRequest = nil
             pendingAttachments.removeAll()
         }
         .onChange(of: store.failedEditID) { _, id in
@@ -208,11 +212,19 @@ struct ClaudeChatView: View {
             }
             .ignoresSafeArea()
         }
+        .attachmentPresentation($attachmentRequest) { source in
+            guard !store.isStreaming, !isImportingPhotos else { return }
+            switch source {
+            case .camera: openCameraIfAuthorized()
+            case .photos: showsPhotoPicker = true
+            case .files: showsFileImporter = true
+            }
+        }
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $selectedPhotos,
             maxSelectionCount: Self.attachmentCountLimit,
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .onChange(of: selectedPhotos) { _, items in
             guard !items.isEmpty else { return }
@@ -225,10 +237,31 @@ struct ClaudeChatView: View {
                         attachmentError = "每条消息最多可附加 5 项。"
                         break
                     }
-                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                    let isVideoItem = item.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+                    if isVideoItem {
+                        if let data = try? await item.loadTransferable(type: Data.self) {
+                            guard data.count <= Self.attachmentLimit else {
+                                attachmentError = "Chat 模式下视频超过 8 MB，请在 Code 会话中发送大视频。"
+                                continue
+                            }
+                            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "video/mp4"
+                            let ext = mime == "video/quicktime" ? "mov" : "mp4"
+                            pendingAttachments.append(
+                                ClaudeChatAttachment(
+                                    kind: .file,
+                                    name: "视频-\(UUID().uuidString.prefix(8)).\(ext)",
+                                    mimeType: mime,
+                                    sizeBytes: data.count,
+                                    dataBase64: data.base64EncodedString()
+                                )
+                            )
+                        } else {
+                            attachmentError = "无法读取所选视频。"
+                        }
+                    } else if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
                         importPhoto(image)
                     } else {
-                        attachmentError = "无法读取所选照片。"
+                        attachmentError = "无法读取所选照片或视频。"
                     }
                 }
             }
@@ -443,7 +476,7 @@ struct ClaudeChatView: View {
     private var chatAttachmentActions: some View {
         Button {
             isComposerFocused = false
-            openCameraIfAuthorized()
+            attachmentRequest = .camera
         } label: {
             Label("拍照", image: "CodeMenuCamera")
         }
@@ -451,7 +484,7 @@ struct ClaudeChatView: View {
 
         Button {
             isComposerFocused = false
-            showsPhotoPicker = true
+            attachmentRequest = .photos
         } label: {
             Label("从相册选取", image: "CodeMenuPhoto")
         }
@@ -459,7 +492,7 @@ struct ClaudeChatView: View {
 
         Button {
             isComposerFocused = false
-            showsFileImporter = true
+            attachmentRequest = .files
         } label: {
             Label("选择文件", image: "ClaudeIconFolder")
         }

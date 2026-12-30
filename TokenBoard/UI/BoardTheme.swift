@@ -303,17 +303,21 @@ struct BoardGlassGroup<Content: View>: View {
 }
 
 struct CardSurface: ViewModifier {
+    @Environment(\.boardCardBackground) private var cardBackground
     var padded: Bool = true
     func body(content: Content) -> some View {
         content
             .padding(padded ? 20 : 0)
-            .background(BoardTheme.card, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
+}
+
+extension EnvironmentValues {
+    @Entry var boardCardBackground: Color = BoardTheme.card
 }
 
 extension View {
     func boardCard(padded: Bool = true) -> some View { modifier(CardSurface(padded: padded)) }
-    func boardBackground() -> some View { background(BoardTheme.background.ignoresSafeArea()) }
 
     func boardGlassCapsule() -> some View {
         glassEffect(.clear.interactive(), in: .capsule)

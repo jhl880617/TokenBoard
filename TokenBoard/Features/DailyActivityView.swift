@@ -54,6 +54,8 @@ struct DailyActivityView: View {
         return length
     }
 
+    @Environment(\.boardCardBackground) private var cardBackground
+
     var body: some View {
         let dates = dates
         let counts = counts
@@ -78,8 +80,8 @@ struct DailyActivityView: View {
                     showsSummary: false,
                     selection: Binding(get: { selectedDate.flatMap(date) }, set: { selectedDate = $0.map(key) }),
                     messages: .init(title: "每日活动", noActivity: "暂无记录", today: "今天", less: "少", more: "多", previousWeek: "上一周", nextWeek: "下一周", dayAxis: "日期"),
-                    style: .init(accent: BoardTheme.accent, ground: BoardTheme.card,
-                                 empty: ClaudePalette.composerPlusFill, text: ClaudePalette.ink, secondary: ClaudePalette.secondaryInk,
+                    style: .init(accent: BoardTheme.accent, ground: cardBackground,
+                                 empty: ClaudePalette.usageChartTrack, text: ClaudePalette.ink, secondary: ClaudePalette.secondaryInk,
                                  cornerRadius: 2, spacing: 3, minimumCellSize: 6, maximumCellSize: 14),
                     valueLabel: { hideAmounts ? "••••" : UsageFormat.tokens(Int($0)) + " Token" }
                 ).environment(\.locale, Locale(identifier: "zh_CN"))

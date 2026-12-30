@@ -40,18 +40,19 @@ struct ClaudeProgressiveHeaderBlur: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
+        let baseColor = ClaudePalette.canvas
         Group {
             if reduceTransparency {
-                ClaudePalette.canvas
+                baseColor
             } else {
                 LinearGradient(
                     stops: [
-                        .init(color: ClaudePalette.canvas.opacity(1.0), location: 0.0),
-                        .init(color: ClaudePalette.canvas.opacity(1.0), location: 0.50),
-                        .init(color: ClaudePalette.canvas.opacity(0.94), location: 0.72),
-                        .init(color: ClaudePalette.canvas.opacity(0.52), location: 0.86),
-                        .init(color: ClaudePalette.canvas.opacity(0.16), location: 0.94),
-                        .init(color: ClaudePalette.canvas.opacity(0.0), location: 1.0)
+                        .init(color: baseColor.opacity(1.0), location: 0.0),
+                        .init(color: baseColor.opacity(1.0), location: 0.64),
+                        .init(color: baseColor.opacity(0.95), location: 0.78),
+                        .init(color: baseColor.opacity(0.62), location: 0.89),
+                        .init(color: baseColor.opacity(0.20), location: 0.96),
+                        .init(color: baseColor.opacity(0.0), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom

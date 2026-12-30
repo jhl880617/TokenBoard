@@ -210,6 +210,7 @@ struct UsageView: View {
             options: UsagePeriod.allCases,
             selection: $period,
             compact: false,
+            usesCardTrack: true,
             identifier: fixedProvider == nil && fixedBalance == nil ? "usage.period" : "provider.period",
             title: \.rawValue
         )
@@ -555,7 +556,7 @@ private struct UsageRangeChart: View {
                 messages: .init(average: "区间平均", total: "选中区间", maximum: "区间最高", minimum: "区间最低", averageMark: "均值", range: "选择区间", chart: "区间用量", dateAxis: "时间", empty: "暂无用量", widen: "扩大范围", narrow: "缩小范围", showAll: "显示全部", showPrevious: "返回原范围", hint: "左右滑动移动区间，拖动两端调整范围。"),
                 style: .init(accent: BoardTheme.accent, accentInk: .white, text: BoardTheme.accent,
                              secondary: ClaudePalette.secondaryInk, tertiary: ClaudePalette.placeholderInk, dim: BoardTheme.accent.opacity(0.24),
-                             grid: ClaudePalette.separator, track: ClaudePalette.composerPlusFill.opacity(0.42),
+                             grid: ClaudePalette.separator, track: ClaudePalette.usageChartTrack.opacity(0.42),
                              chartHeight: 140, numeralSize: 26, lensShadowOpacity: 0.025),
                 valueLabel: { UsageFormat.tokens(Int($0)) }
             )
@@ -773,7 +774,7 @@ struct UsageInsightsCard: View {
         return Canvas { context, size in
             guard !segments.isEmpty else {
                 context.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: size.height / 2),
-                             with: .color(ClaudePalette.composerPlusFill))
+                             with: .color(ClaudePalette.usageChartTrack))
                 return
             }
             let gap: CGFloat = segments.count > 1 ? 3 : 0

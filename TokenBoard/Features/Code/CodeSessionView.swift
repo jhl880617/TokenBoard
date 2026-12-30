@@ -1,3 +1,4 @@
+import AVKit
 import QuickLook
 import Observation
 import SwiftUI
@@ -50,6 +51,7 @@ struct CodeSessionView: View {
     @State private var sharingText: IdentifiableCodeText?
     @State private var isUpdatingConfig = false
     @State private var previewImage: IdentifiablePreviewImage?
+    @State private var previewVideo: IdentifiablePreviewVideo?
     @State private var previewFileURL: URL?
     @State private var previewPath: IdentifiableMacFilePath?
     @State private var showsSearchBar = false
@@ -221,7 +223,9 @@ struct CodeSessionView: View {
                 if followsLatest != nextFollows { followsLatest = nextFollows }
             } else if oldValue.contentBottomBucket != newValue.contentBottomBucket,
                       newValue.needsBottomPin,
-                      pinsBottomOnSizeChanges {
+                      pinsBottomOnSizeChanges,
+                      (!transcriptLanded || session?.running == true) {
+                // 仅在首次落地前或流式输出阶段手动贴底；已落地后的图片/表格异步解码交由系统 defaultScrollAnchor(.bottom, for: .sizeChanges) 稳定锚定，避免反复拉扯产生弹跳。
                 scrollToBottomImmediately(proxy)
             }
         }
@@ -353,7 +357,7 @@ struct CodeSessionView: View {
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             CodeSessionComposerHost(
                 store: store,
                 sessionID: sessionID,
@@ -369,6 +373,10 @@ struct CodeSessionView: View {
                 onPreviewImage: { image, title in
                     isComposerFocused = false
                     previewImage = IdentifiablePreviewImage(image: image, title: title)
+                },
+                onPreviewVideo: { url, title in
+                    isComposerFocused = false
+                    previewVideo = IdentifiablePreviewVideo(url: url, title: title)
                 },
                 onSubmitted: {
                     guard autoScrollEnabled else { return }
@@ -943,6 +951,14 @@ struct CodeSessionView: View {
         }
         .background {
             Color.clear
+                .fullScreenCover(item: $previewVideo) { item in
+                    FullscreenVideoViewer(url: item.url, title: item.title) {
+                        previewVideo = nil
+                    }
+                }
+        }
+        .background {
+            Color.clear
                 .quickLookPreview($previewFileURL)
         }
         .onChange(of: previewFileURL) { _, newURL in
@@ -1019,7 +1035,7 @@ struct CodeSessionView: View {
                         }
                     }
                     .font(BoardFont.mono(10.5))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .foregroundStyle(ClaudePalette.tertiaryInk)
                     .lineLimit(1)
                 }
             },
@@ -1527,5 +1543,64 @@ private struct CodeSubagentsSheet: View {
         if delta < 3600 { return "\(delta / 60) 分钟前" }
         if delta < 86_400 { return "\(delta / 3600) 小时前" }
         return ClaudeDateParser.formatMonthDay(date)
+    }
+}
+
+private struct IdentifiablePreviewVideo: Identifiable {
+    let id = UUID()
+    let url: URL
+    let title: String
+}
+
+private struct FullscreenVideoViewer: View {
+    let url: URL
+    let title: String
+    let onDismiss: () -> Void
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+            if let player {
+                VideoPlayer(player: player)
+                    .ignoresSafeArea()
+            } else {
+                ProgressView()
+                    .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    ClaudeHaptics.impact()
+                    player?.pause()
+                    onDismiss()
+                } label: {
+                    ClaudeGlyph.close.sized(15)
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭视频预览")
+
+                Text(title)
+                    .font(BoardFont.sans(14, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+        .onAppear {
+            let avPlayer = AVPlayer(url: url)
+            player = avPlayer
+            avPlayer.play()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
     }
 }

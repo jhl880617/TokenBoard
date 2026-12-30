@@ -648,7 +648,7 @@ private struct CodeResponseGroupRow: View, Equatable {
             : group.hasFoldedProcessCompleted
         let showsActivity = running || !tools.isEmpty || hasFoldedProcess
         let elapsed = running ? groupElapsedLabel(for: group.items) : group.elapsedLabel
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             if running {
                 ClaudeActivityRow(
                     title: liveActivityTitle(group: group, tools: tools),
@@ -656,7 +656,7 @@ private struct CodeResponseGroupRow: View, Equatable {
                     action: onOpenActivity
                 )
             } else if showsActivity {
-                ClaudeActivityRow(
+                CodeCompletedActivityRow(
                     title: activityTitle(
                         tools: tools,
                         isThinking: group.items.last.map {
@@ -665,13 +665,12 @@ private struct CodeResponseGroupRow: View, Equatable {
                         running: false,
                         elapsed: elapsed
                     ),
-                    isRunning: false,
                     action: onOpenActivity
                 )
             } else if let elapsed {
                 Text("耗时 \(elapsed)")
                     .font(BoardFont.sans(12))
-                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .foregroundStyle(ClaudePalette.tertiaryInk)
             }
             ForEach(group.items) { item in
                 if visibleIDs.contains(item.id) {
@@ -912,6 +911,32 @@ private struct CodeResponseGroupRow: View, Equatable {
 }
 
 /// 独立朗读按钮视图：只在本按钮内部观察全局朗读状态，不破坏 CodeResponseGroupRow 的 Equatable 快路径。
+private struct CodeCompletedActivityRow: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            ClaudeHaptics.impact()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(BoardFont.sans(13.5))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineLimit(1)
+                ClaudeGlyph.chevron.sized(10)
+                    .foregroundStyle(ClaudePalette.placeholderInk)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("轻点展开工具与过程详情")
+    }
+}
+
 private struct CodeReadAloudButton: View {
     let itemID: String
     let text: String

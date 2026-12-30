@@ -8,6 +8,7 @@ enum ClaudePalette {
     static let sidebarFadeDistance: CGFloat = 16
     static let canvas = adaptive(0xFFFFFF, 0x1C1C1B)
     static let groupedBackground = BoardTheme.background
+    static let usageChartTrack = adaptive(0xE6E6E6, 0x353531)
     static let softCard = adaptive(0xF6F6F6, 0x262624)
     static let sidebar = adaptive(0xFFFFFF, 0x181817)
     static let searchBackground = adaptive(0xF6F6F6, 0x212120)
@@ -16,10 +17,11 @@ enum ClaudePalette {
     static let surface = BoardTheme.card
     static let border = adaptive(0xECECEC, 0x45453F)
     static let ink = adaptive(0x181818, 0xF2F1ED)
-    static let secondaryInk = adaptive(0x6E6E6E, 0xA9A8A1)
-    static let tertiaryInk = adaptive(0x8E8E8E, 0x7A7872)
+    static let secondaryInk = adaptive(0x6B6B68, 0xA6A59E)
+    static let tertiaryInk = adaptive(0x8E8E8A, 0x7E7C76)
     static let mutedInk = adaptive(0x5C5C5C, 0xC1BFB7)
-    static let placeholderInk = adaptive(0x7A7A7A, 0xA6A49C)
+    static let placeholderInk = adaptive(0xA3A39E, 0x66645F)
+    static let linkInk = adaptive(0x1D68D8, 0x72AEFF)
     static let warmSand = adaptive(0xF3F3F3, 0x30302E)
     static let sidebarSelected = adaptive(0xF2F2F2, 0x333330)
     static let codeBackground = adaptive(0xF6F6F6, 0x1E1E1E)
@@ -37,7 +39,10 @@ enum ClaudePalette {
     static let heroDark = adaptive(0x141413, 0xF2F1ED)
     static let composerBorder = adaptive(0xE6E6E6, 0x45433D)
     static let composerPlusFill = adaptive(0xF4F4F4, 0x353531)
+    static let composerControlFill = adaptive(0xF2F2F0, 0x474742)
+    static let composerControlBorder = adaptive(0xE4E4E0, 0x5C5C56)
     static let segmentedTrack = adaptive(0xEAEAEA, 0x1F1F1D)
+    static let usagePeriodSelection = adaptive(0xDADAD8, 0x454542)
     static let segmentedSelection = adaptive(0xFFFFFF, 0x343431)
     static let disabledSendFill = adaptive(0xEBEBEB, 0x363633)
     static let disabledSendArrow = adaptive(0xA6A6A6, 0x787670)
@@ -394,6 +399,12 @@ enum ClaudeGlyph: String {
 }
 
 extension View {
+    // 用量页与其他主页共用画布，卡片配色仅在该页面内生效。
+    func boardBackground() -> some View {
+        background(ClaudePalette.canvas.ignoresSafeArea())
+            .environment(\.boardCardBackground, ClaudePalette.softCard)
+    }
+
     func claudeJoinedCapsule() -> some View {
         glassEffect(.regular.interactive(), in: .capsule)
     }
@@ -658,6 +669,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
     let options: [Option]
     @Binding var selection: Option
     var compact: Bool = false
+    var usesCardTrack: Bool = false
     var identifier: String? = nil
     let title: (Option) -> String
 
@@ -685,7 +697,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
                         .background {
                             if selected {
                                 Capsule(style: .continuous)
-                                    .fill(ClaudePalette.segmentedSelection)
+                                    .fill(usesCardTrack ? ClaudePalette.usagePeriodSelection : ClaudePalette.segmentedSelection)
                                     .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
                                     .matchedGeometryEffect(id: "claude.segmented.pill", in: pillNamespace)
                             }
@@ -700,7 +712,7 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
         .padding(3)
         .background(
             Capsule(style: .continuous)
-                .fill(ClaudePalette.segmentedTrack)
+                .fill(usesCardTrack ? ClaudePalette.softCard : ClaudePalette.segmentedTrack)
         )
         .accessibilityElement(children: .contain)
         .optionalAccessibilityIdentifier(identifier)
@@ -1019,6 +1031,7 @@ struct ClaudeNewButton: View {
     let title: String
     var height: CGFloat = 44
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: action) {
@@ -1027,12 +1040,20 @@ struct ClaudeNewButton: View {
                 Text(title).font(BoardFont.sans(15, weight: .medium))
             }
             .foregroundStyle(ClaudePalette.canvas)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .frame(height: height)
-            .glassEffect(.regular.tint(ClaudePalette.ink).interactive(), in: .capsule)
+            .background(ClaudePalette.heroDark, in: Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        Color.white.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                        lineWidth: 0.6
+                    )
+            }
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 10, y: 4)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.claudePress)
     }
 }
 
