@@ -1024,6 +1024,7 @@ struct ClaudeReplicaRootView: View {
                     .frame(maxHeight: .infinity)
                     .background(ClaudePalette.canvas.ignoresSafeArea())
                     .modifier(ClaudeReturnTransform(
+                        isCodeSession: entry.mode.codeSessionID != nil,
                         motion: returnMotion,
                         width: viewportWidth,
                         isFront: front,
@@ -1301,7 +1302,21 @@ private struct ClaudeRootReturnBackdrop: ViewModifier {
     }
 }
 
+// 将 Code 页的裁剪固定在内容层，拖动时仅平移页面、改变独立阴影的透明度。
+private struct CodePaneOutline: Shape {
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let bounds = CGRect(x: rect.minX, y: rect.minY - topInset, width: rect.width,
+                            height: rect.height + topInset + bottomInset)
+        return RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
+            .path(in: bounds)
+    }
+}
+
 private struct ClaudeReturnTransform: ViewModifier {
+    let isCodeSession: Bool
     let motion: ClaudeReturnMotion
     let width: CGFloat
     let isFront: Bool
@@ -1326,7 +1341,7 @@ private struct ClaudeReturnTransform: ViewModifier {
             0
         }
 
-        content
+        let page = content
             .overlay {
                 if isBehindFront {
                     Color.black.opacity(0.11 * (1 - progress))
@@ -1334,13 +1349,28 @@ private struct ClaudeReturnTransform: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .modifier(ClaudePaneEdgeShadow(
-                opacity: Double(shadowStrength),
-                shadowStrength: 0.18,
-                topInset: topInset,
-                bottomInset: bottomInset
-            ))
-            .offset(x: offsetX)
+
+        if isCodeSession {
+            let outline = CodePaneOutline(topInset: topInset, bottomInset: bottomInset)
+            page
+                .clipShape(outline)
+                .background {
+                    outline.fill(ClaudePalette.canvas)
+                        .shadow(color: .black.opacity(0.18), radius: 9, x: -3)
+                        .opacity(Double(shadowStrength))
+                        .allowsHitTesting(false)
+                }
+                .offset(x: offsetX)
+        } else {
+            page
+                .modifier(ClaudePaneEdgeShadow(
+                    opacity: Double(shadowStrength),
+                    shadowStrength: 0.18,
+                    topInset: topInset,
+                    bottomInset: bottomInset
+                ))
+                .offset(x: offsetX)
+        }
     }
 }
 

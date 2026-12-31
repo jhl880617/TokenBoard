@@ -66,6 +66,14 @@ struct CodeSessionView: View {
         var needsBottomPin = false
         var lastStreamScrollAt: Date = .distantPast
         var navigationRevision = 0
+        var landing: Task<Void, Never>?
+        var landingRevision = 0
+
+        func cancelLanding() {
+            landingRevision &+= 1
+            landing?.cancel()
+            landing = nil
+        }
     }
 
     private struct TranscriptScrollMetrics: Equatable {
@@ -223,6 +231,7 @@ struct CodeSessionView: View {
                 if followsLatest != nextFollows { followsLatest = nextFollows }
             } else if oldValue.contentBottomBucket != newValue.contentBottomBucket,
                       newValue.needsBottomPin,
+                      scrollRuntime.landing == nil,
                       pinsBottomOnSizeChanges,
                       (!transcriptLanded || session?.running == true) {
                 // 仅在首次落地前或流式输出阶段手动贴底；已落地后的图片/表格异步解码交由系统 defaultScrollAnchor(.bottom, for: .sizeChanges) 稳定锚定，避免反复拉扯产生弹跳。
@@ -270,9 +279,12 @@ struct CodeSessionView: View {
                     visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
                 }
                 if !debugScrollToTop && followsLatest && !isReadingWithGesture {
+                    let revision = scrollRuntime.landingRevision
                     Task {
+                        guard revision == scrollRuntime.landingRevision, store.activeSession?.id == sessionID else { return }
                         await settleToBottom(proxy)
-                        if !Task.isCancelled { revealTranscriptImmediately() }
+                        guard revision == scrollRuntime.landingRevision, store.activeSession?.id == sessionID else { return }
+                        revealTranscriptImmediately()
                     }
                 } else {
                     revealTranscriptImmediately()
@@ -286,13 +298,13 @@ struct CodeSessionView: View {
                 historyWindow = CodeTranscriptWindow(in: store.timelineGroups, startingAt: visibleGroupRange.lowerBound, fillPage: false)
             }
             guard pinsBottomOnSizeChanges else { return }
-            if scrollRuntime.needsBottomPin {
+            if scrollRuntime.landing == nil && scrollRuntime.needsBottomPin {
                 scrollToBottomImmediately(proxy)
             }
         }
         .onChange(of: store.timelineGroups.last?.id) { oldID, newID in
             guard newID != nil, oldID != newID else { return }
-            guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
+            guard autoScrollEnabled, pinsBottomOnSizeChanges, scrollRuntime.landing == nil else { return }
             if transcriptLanded && oldID != nil && session?.running == true {
                 withAnimation(reduceMotion ? nil : ClaudeMotion.quick) {
                     proxy.scrollTo(CodeSessionTranscriptContent.bottomAnchor, anchor: .bottom)
@@ -302,13 +314,15 @@ struct CodeSessionView: View {
             }
         }
         .onChange(of: store.streamScrollTick) { _, _ in
-            guard autoScrollEnabled, pinsBottomOnSizeChanges else { return }
+            guard autoScrollEnabled, pinsBottomOnSizeChanges, scrollRuntime.landing == nil else { return }
             let now = Date()
             guard now.timeIntervalSince(scrollRuntime.lastStreamScrollAt) >= 0.09 else { return }
             scrollRuntime.lastStreamScrollAt = now
             scrollToBottomImmediately(proxy)
         }
+        .onDisappear { scrollRuntime.cancelLanding() }
         .onChange(of: sessionID) { _, _ in
+            scrollRuntime.cancelLanding()
             historyWindow = nil
             visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             transcriptPosition = ScrollPosition()
@@ -657,17 +671,30 @@ struct CodeSessionView: View {
     /// 等待表格/输入区布局与滚动几何真正贴底后再显露内容。
     private func settleToBottom(_ proxy: ScrollViewProxy) async {
         guard !debugScrollToTop else { return }
-        for attempt in 0..<6 {
-            await Task.yield()
-            guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-            scrollToBottomImmediately(proxy)
-            let delayNs: UInt64 = attempt == 0 ? 35_000_000 : 45_000_000
-            try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled, followsLatest, !isReadingWithGesture else { return }
-            if scrollRuntime.hasMeasuredGeometry && !awayFromBottom && !scrollRuntime.needsBottomPin {
-                break
+        // 首批消息和 openSession 完成可能在同一帧到达，共用一次定位。
+        if let landing = scrollRuntime.landing {
+            await landing.value
+            return
+        }
+        let revision = scrollRuntime.landingRevision
+        let navigation = scrollRuntime.navigationRevision
+        let landing = Task { @MainActor in
+            for attempt in 0..<6 {
+                await Task.yield()
+                guard !Task.isCancelled, navigation == scrollRuntime.navigationRevision,
+                      followsLatest, !isReadingWithGesture else { return }
+                if scrollRuntime.hasMeasuredGeometry && !awayFromBottom && !scrollRuntime.needsBottomPin {
+                    return
+                }
+                scrollToBottomImmediately(proxy)
+                if attempt < 5 {
+                    try? await Task.sleep(nanoseconds: attempt == 0 ? 35_000_000 : 45_000_000)
+                }
             }
         }
+        scrollRuntime.landing = landing
+        await landing.value
+        if revision == scrollRuntime.landingRevision { scrollRuntime.landing = nil }
     }
 
     /// 用户主动回到底部或键盘弹出贴底；不手动覆写 awayFromBottom，由 onScrollGeometryChange 单一真源同步按钮显示状态。
