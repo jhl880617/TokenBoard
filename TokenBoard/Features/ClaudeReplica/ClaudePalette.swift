@@ -1149,12 +1149,14 @@ enum ClaudeTranscriptLayout {
 }
 
 /// 顶部渐隐与对话首项共用同一条边界，滚动时正文仍能滑入顶栏下方。
+/// 无标题页传 `compact: true`，对齐 ChatGPT 只保留状态栏至按钮上沿的极薄渐隐。
 struct ClaudeTopHeaderBackdrop: View {
     let topInset: CGFloat
+    var compact: Bool = false
 
     var body: some View {
-        ClaudeProgressiveHeaderBlur()
-            .frame(height: topInset + ClaudeTranscriptLayout.fadeEnd)
+        ClaudeProgressiveHeaderBlur(compact: compact)
+            .frame(height: topInset + (compact ? 18 : ClaudeTranscriptLayout.fadeEnd))
             .offset(y: -topInset)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -1211,6 +1213,7 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
     let leading: LeadingAction
     let alignsTitleLeading: Bool
     let showsBlurBackdrop: Bool
+    let compactBlurBackdrop: Bool
     @ViewBuilder var center: () -> Center
     @ViewBuilder var trailing: () -> Trailing
     @Environment(\.claudeDockVisibility) private var dockVisibility
@@ -1225,12 +1228,14 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         leading: LeadingAction,
         alignsTitleLeading: Bool = false,
         showsBlurBackdrop: Bool = false,
+        compactBlurBackdrop: Bool = false,
         @ViewBuilder center: @escaping () -> Center,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.leading = leading
         self.alignsTitleLeading = alignsTitleLeading
         self.showsBlurBackdrop = showsBlurBackdrop
+        self.compactBlurBackdrop = compactBlurBackdrop
         self.center = center
         self.trailing = trailing
     }
@@ -1260,9 +1265,13 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
         .padding(.bottom, 8)
         .background {
             if showsBlurBackdrop {
-                ClaudeProgressiveHeaderBlur()
-                    .ignoresSafeArea(edges: .top)
-                    .allowsHitTesting(false)
+                GeometryReader { geo in
+                    ClaudeProgressiveHeaderBlur(compact: compactBlurBackdrop)
+                        .frame(height: compactBlurBackdrop ? geo.safeAreaInsets.top + 18 : geo.size.height + geo.safeAreaInsets.top)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                        .offset(y: -geo.safeAreaInsets.top)
+                }
+                .allowsHitTesting(false)
             }
         }
         .onAppear {
@@ -1299,8 +1308,10 @@ struct ClaudeFloatingHeaderBar<Center: View, Trailing: View>: View {
 }
 
 extension ClaudeFloatingHeaderBar where Center == EmptyView {
-    init(leading: LeadingAction, showsBlurBackdrop: Bool = false, @ViewBuilder trailing: @escaping () -> Trailing) {
-        self.init(leading: leading, showsBlurBackdrop: showsBlurBackdrop, center: { EmptyView() }, trailing: trailing)
+    init(leading: LeadingAction, showsBlurBackdrop: Bool = false, compactBlurBackdrop: Bool = false,
+         @ViewBuilder trailing: @escaping () -> Trailing) {
+        self.init(leading: leading, showsBlurBackdrop: showsBlurBackdrop,
+                  compactBlurBackdrop: compactBlurBackdrop, center: { EmptyView() }, trailing: trailing)
     }
 }
 
@@ -1309,11 +1320,13 @@ extension ClaudeFloatingHeaderBar where Center == AnyView {
         title: String? = nil,
         leading: LeadingAction,
         showsBlurBackdrop: Bool? = nil,
+        compactBlurBackdrop: Bool = false,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.init(
             leading: leading,
             showsBlurBackdrop: showsBlurBackdrop ?? (title != nil),
+            compactBlurBackdrop: compactBlurBackdrop,
             center: {
                 AnyView(Group {
                     if let title {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// ChatGPT 式顶栏：左圆形液态玻璃按钮 + 居中标题 + 右圆形液态玻璃按钮。
 /// 用于所有「顶部有标题文字」的页面；对话页这类无居中标题的保持原样。
@@ -37,6 +38,7 @@ struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
 /// 渐进式顶栏渐变遮罩（配合 iOS 26 原生 `.scrollEdgeEffectStyle(.soft, for: .top)` 使用）。
 /// 不叠加 `.ultraThinMaterial`，避免深色/浅色模式、降低透明度、降低白点值或增强对比度下 Material 材质自带的亮度/色偏在画布顶部产生灰雾横带。
 struct ClaudeProgressiveHeaderBlur: View {
+    var compact: Bool = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
@@ -44,6 +46,18 @@ struct ClaudeProgressiveHeaderBlur: View {
         Group {
             if reduceTransparency {
                 baseColor
+            } else if compact {
+                // 无标题顶栏对齐 ChatGPT：仅状态栏至按钮上沿极薄渐隐，不糊白按钮下方正文。
+                LinearGradient(
+                    stops: [
+                        .init(color: baseColor.opacity(0.92), location: 0.0),
+                        .init(color: baseColor.opacity(0.76), location: 0.45),
+                        .init(color: baseColor.opacity(0.28), location: 0.78),
+                        .init(color: baseColor.opacity(0.0), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             } else {
                 LinearGradient(
                     stops: [
@@ -161,6 +175,56 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
             .onDisappear {
                 dockVisibility?.unregisterBackButton(backToken)
             }
+            .background(SheetHeaderTopInsetConfigurator(topInset: 14))
+    }
+}
+
+/// 大圆角（56pt）Modal Sheet 内，系统默认导航栏顶边距按小圆角计算，会导致关闭/更多按钮紧贴圆弧。
+/// 仅在 Sheet 容器内为所属 UINavigationController 增加顶部安全区留白，不影响全屏 Push 页面。
+private struct SheetHeaderTopInsetConfigurator: UIViewControllerRepresentable {
+    let topInset: CGFloat
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(topInset: topInset)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.topInset = topInset
+        controller.applyIfSheet()
+    }
+
+    final class Controller: UIViewController {
+        var topInset: CGFloat
+
+        init(topInset: CGFloat) {
+            self.topInset = topInset
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            applyIfSheet()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            applyIfSheet()
+        }
+
+        func applyIfSheet() {
+            guard let nav = navigationController else { return }
+            let isSheet = nav.sheetPresentationController != nil
+                || (nav.presentingViewController != nil
+                    && nav.modalPresentationStyle != .fullScreen
+                    && nav.modalPresentationStyle != .overFullScreen)
+            guard isSheet else { return }
+            if abs(nav.additionalSafeAreaInsets.top - topInset) > 0.5 {
+                nav.additionalSafeAreaInsets.top = topInset
+            }
+        }
     }
 }
 

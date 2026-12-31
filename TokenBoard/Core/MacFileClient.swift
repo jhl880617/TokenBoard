@@ -1,5 +1,11 @@
 import Foundation
 
+struct MacVideoStreamTarget: Sendable {
+    let url: URL
+    let headers: [String: String]
+    let isPreview: Bool
+}
+
 struct MacFileEntry: Decodable, Identifiable, Hashable, Sendable {
     let name: String
     let path: String
@@ -469,6 +475,29 @@ actor MacFileClient {
         return (candidates, token)
     }
 
+    func videoStreamTarget(path: String, preview: Bool) async throws -> MacVideoStreamTarget {
+        let (candidates, token) = try await orderedCandidates()
+        guard let base = candidates.first, var components = URLComponents(string: base) else {
+            throw MacFileError.notConfigured
+        }
+        let cleanBase = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.path = cleanBase.isEmpty ? "/api/v1/fs/raw" : "/\(cleanBase)/api/v1/fs/raw"
+        var items = [URLQueryItem(name: "path", value: path)]
+        if preview {
+            items.append(URLQueryItem(name: "preview", value: "1"))
+        }
+        components.queryItems = items
+        guard let url = components.url else { throw MacFileError.invalidResponse }
+        return MacVideoStreamTarget(
+            url: url,
+            headers: [
+                "Authorization": "Bearer " + token,
+                "User-Agent": "TokenBoard/1.0",
+            ],
+            isPreview: preview
+        )
+    }
+
     private func performRawRead(
         query: String,
         cached: MacFileContent?,
@@ -485,8 +514,8 @@ actor MacFileClient {
 
             let hasMoreCandidates = index + 1 < candidates.count
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-            // 有备用线路时，首条线路用 5 秒快速失败，避免死局域网 IP 长时间卡死转圈，同时兼顾大文件传输抖动
-            request.timeoutInterval = hasMoreCandidates ? 5 : 30
+            // 有备用线路时，首条线路用 5 秒快速失败，避免死局域网 IP 长时间卡死转圈；最终线路放宽到 120 秒避免原片保存超时
+            request.timeoutInterval = hasMoreCandidates ? 5 : 120
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("TokenBoard/1.0", forHTTPHeaderField: "User-Agent")
             request.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")

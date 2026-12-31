@@ -33,6 +33,9 @@ struct MacFilePreviewSheet: View {
     @State private var mediaPlayer: AVPlayer?
     @State private var mediaFileURL: URL?
     @State private var isAudioMedia = false
+    @State private var isStreamingVideo = false
+    @State private var usesPreviewVideo = true
+    @State private var isDownloadingOriginal = false
     @State private var rawBinaryData: Data?
     @State private var showsRawSource = false
     @State private var findTrigger = 0
@@ -68,16 +71,20 @@ struct MacFilePreviewSheet: View {
         ["md", "markdown", "mdx"].contains(fileExtension)
     }
 
+    private var isVideoFile: Bool {
+        ["mp4", "mov", "m4v", "webm", "mkv"].contains(fileExtension)
+    }
+
     private var canToggleSource: Bool {
         (isMarkdownFile && content?.text != nil) || svgSource != nil
     }
 
     private var canQuickLook: Bool {
-        rawBinaryData != nil || svgSource != nil || content?.text != nil
+        rawBinaryData != nil || svgSource != nil || content?.text != nil || isStreamingVideo
     }
 
     private var canSaveToPhotos: Bool {
-        image != nil || (mediaFileURL != nil && !isAudioMedia)
+        image != nil || (mediaFileURL != nil && !isAudioMedia) || isStreamingVideo
     }
 
     private var isShowingFindableText: Bool {
@@ -124,7 +131,7 @@ struct MacFilePreviewSheet: View {
             Color.clear
                 .quickLookPreview($quickLookURL)
         }
-        .task(id: currentPath) { await load() }
+        .task(id: "\(currentPath)|\(usesPreviewVideo)") { await load() }
         .alert("没有加到草稿", isPresented: $showsQuoteError) {
             Button("好", role: .cancel) {}
         } message: {
@@ -133,12 +140,28 @@ struct MacFilePreviewSheet: View {
     }
 
     private var hasHeaderTrailingControls: Bool {
-        isShowingFindableText || canToggleSource || canQuickLook || canSaveToPhotos
+        isShowingFindableText || canToggleSource || isStreamingVideo || canQuickLook || canSaveToPhotos
     }
 
     @ViewBuilder
     private var headerTrailingControls: some View {
         HStack(spacing: 8) {
+            if isStreamingVideo {
+                Button {
+                    ClaudeHaptics.selection()
+                    usesPreviewVideo.toggle()
+                } label: {
+                    Text(usesPreviewVideo ? "预览版" : "原片")
+                        .font(BoardFont.sans(13, weight: .medium))
+                        .foregroundStyle(usesPreviewVideo ? BoardTheme.accent : ClaudePalette.ink)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(ClaudePalette.warmSand, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(usesPreviewVideo ? "切换原片" : "切换预览版")
+            }
             if isShowingFindableText {
                 AppHeaderCircleButton(glyph: .search, label: "页内查找") {
                     findTrigger += 1
@@ -185,6 +208,9 @@ struct MacFilePreviewSheet: View {
                     try await PhotoLibrarySaver.saveImage(image)
                 } else if let mediaFileURL, !isAudioMedia {
                     try await PhotoLibrarySaver.saveVideo(at: mediaFileURL)
+                } else if isStreamingVideo {
+                    let originalURL = try await downloadOriginalVideoForExport()
+                    try await PhotoLibrarySaver.saveVideo(at: originalURL)
                 }
                 ClaudeHaptics.success()
                 showSaveToast("已保存到照片", isError: false)
@@ -194,6 +220,30 @@ struct MacFilePreviewSheet: View {
             }
             isSavingToPhotos = false
         }
+    }
+
+    private func downloadOriginalVideoForExport() async throws -> URL {
+        if let mediaFileURL { return mediaFileURL }
+        let targetPath = currentPath
+        isDownloadingOriginal = true
+        downloadProgress = nil
+        defer {
+            isDownloadingOriginal = false
+            downloadProgress = nil
+        }
+        let payload = try await MacFileClient.shared.read(path: targetPath) { progress in
+            Task { @MainActor in
+                guard currentPath == targetPath else { return }
+                downloadProgress = progress
+            }
+        }
+        guard let data = payload.rawData,
+              let fileURL = QuickLookPreviewCache.write(data: data, name: title, defaultExtension: fileExtension.isEmpty ? "mp4" : fileExtension) else {
+            throw MacFileError.invalidResponse
+        }
+        rawBinaryData = data
+        mediaFileURL = fileURL
+        return fileURL
     }
 
     private func showSaveToast(_ message: String, isError: Bool) {
@@ -210,7 +260,7 @@ struct MacFilePreviewSheet: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        if isLoading {
+        if isLoading || isDownloadingOriginal {
             downloadLoadingView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let errorText {
@@ -470,6 +520,15 @@ struct MacFilePreviewSheet: View {
         let name = title
         if let rawBinaryData {
             quickLookURL = QuickLookPreviewCache.write(data: rawBinaryData, name: name, defaultExtension: fileExtension.isEmpty ? "bin" : fileExtension)
+        } else if isStreamingVideo {
+            Task {
+                do {
+                    quickLookURL = try await downloadOriginalVideoForExport()
+                } catch {
+                    ClaudeHaptics.error()
+                    showSaveToast(error.localizedDescription, isError: true)
+                }
+            }
         } else if let svgSource, let data = svgSource.data(using: .utf8) {
             quickLookURL = QuickLookPreviewCache.write(data: data, name: name, defaultExtension: "svg")
         } else if let text = content?.text, let data = text.data(using: .utf8) {
@@ -489,12 +548,30 @@ struct MacFilePreviewSheet: View {
             mediaPlayer = nil
             mediaFileURL = nil
             isAudioMedia = false
+            isStreamingVideo = false
             rawBinaryData = nil
             showsRawSource = false
         }
 
-        // 先查内存缓存：命中直接 0ms 首帧显示，后台静默按 ETag 校验更新，避免反复转圈。
         let targetPath = currentPath
+        // 视频优先走 Mac 网关 Range 流式边下边播（默认 720p 预览版，秒开验收），无需等整包下载完。
+        if !forceRefresh, isVideoFile, ConnectionSettings.configured {
+            do {
+                let target = try await MacFileClient.shared.videoStreamTarget(path: targetPath, preview: usesPreviewVideo)
+                guard currentPath == targetPath else { return }
+                let asset = AVURLAsset(url: target.url, options: ["AVURLAssetHTTPHeaderFieldsKey": target.headers])
+                let item = AVPlayerItem(asset: asset)
+                let player = AVPlayer(playerItem: item)
+                player.automaticallyWaitsToMinimizeStalling = true
+                isStreamingVideo = true
+                isAudioMedia = false
+                mediaPlayer = player
+                player.play()
+                return
+            } catch {
+                // 流式地址构建失败时回退传统整包下载
+            }
+        }
         var hadCache = false
         downloadProgress = nil
         if !forceRefresh, let cached = await MacFileClient.shared.cached(path: targetPath) {

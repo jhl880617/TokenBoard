@@ -240,6 +240,41 @@ class NativeServerChecks(unittest.TestCase):
         self.assertEqual(res["accounts"], [])
         self.assertTrue(res["error"])
 
+    def test_fs_raw_supports_range_and_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "clip.mp4"
+            payload = bytes(range(256)) * 4  # 1024 bytes
+            sample.write_bytes(payload)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(StaticSource(), "test-secret"))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                from urllib.parse import quote
+                url = f"http://127.0.0.1:{server.server_port}/api/v1/fs/raw?path={quote(str(sample))}"
+                with patch("native_server._fs_resolve", return_value=(sample, None)):
+                    head_req = Request(url, headers={"Authorization": "Bearer test-secret"}, method="HEAD")
+                    with urlopen(head_req) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("Accept-Ranges"), "bytes")
+                        self.assertEqual(resp.headers.get("Content-Length"), str(len(payload)))
+                        self.assertEqual(resp.read(), b"")
+
+                    range_req = Request(url, headers={"Authorization": "Bearer test-secret", "Range": "bytes=10-29"})
+                    with urlopen(range_req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.headers.get("Content-Range"), f"bytes 10-29/{len(payload)}")
+                        self.assertEqual(resp.read(), payload[10:30])
+
+                    bad_req = Request(url, headers={"Authorization": "Bearer test-secret", "Range": "bytes=5000-6000"})
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(bad_req)
+                    self.assertEqual(err.exception.code, 416)
+                    err.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,15 @@
 
 优先用模拟配置做回归测试，避免改变用户的真实偏好和会话。交付时说明实际验证过的场景，区分编译通过、安装成功和真机行为验证。
 
+## 顶栏模糊规范（2026-12-31 起）
+
+| 顶栏类型 | 模糊与遮罩要求 | 适用页面 |
+| --- | --- | --- |
+| **有文字标题** | **保持现状**：使用完整渐进遮罩（`ClaudeProgressiveHeaderBlur()`），确保标题清晰可读、不与滚动内容打架 | 设置、详情页（`UsageView`、`DailyActivityView`、`ModelPricingView`、额度详情）、`CodeSessionView`、`.recent` / `.project` 详情、所有 `.appTitledHeader(...)` 页面 |
+| **无文字标题** | **对齐 ChatGPT 轻量渐隐**：仅保留状态栏至按钮上沿的极薄渐隐（`compactBlurBackdrop: true` / `ClaudeTopHeaderBackdrop(topInset:compact: true)`），**不得**大面积糊白或遮挡按钮之间与下方的滚动内容 | 用量一级页（`DashboardView`）、Chat 对话详情页（`ClaudeChatView`，无痕模式除外）、Code 一级页（`ClaudeCodeModeView`）、项目列表页（`ClaudeBrowseView` `.projects`） |
+
+新增或调整带滚动列表的页面时，必须按顶栏是否有文字标题对照本表选择对应档位；不得给无标题顶栏直接套用厚重的全高遮罩。
+
 ## 打包 IPA 给手机安装（BariStore，2026-12-30 起）
 
 手机上的 TokenBoard 由 BariStore 自签、每天凌晨自动续签。改完代码打包新版时，严格按以下步骤，不要用 Xcode 签名安装到手机（会与 BariStore 证书互吊），不要改包名。

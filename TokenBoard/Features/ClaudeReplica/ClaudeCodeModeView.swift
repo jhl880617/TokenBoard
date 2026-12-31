@@ -842,7 +842,7 @@ struct ClaudeCodeModeView: View {
     }
 
     private var header: some View {
-        ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true) {
+        ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true, compactBlurBackdrop: true) {
             ClaudeJoinedCapsule(
                 leading: {
                     Button {

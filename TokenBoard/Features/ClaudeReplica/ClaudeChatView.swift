@@ -329,7 +329,7 @@ struct ClaudeChatView: View {
                 transcriptScroll
                     .padding(.top, -topInset)
                     .overlay(alignment: .top) {
-                        ClaudeTopHeaderBackdrop(topInset: topInset)
+                        ClaudeTopHeaderBackdrop(topInset: topInset, compact: !store.isIncognito)
                     }
                     .overlay(alignment: .top) {
                         topBar

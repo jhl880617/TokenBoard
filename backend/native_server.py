@@ -6,6 +6,7 @@ from concurrent.futures import Future
 import base64
 import binascii
 import gzip
+import hashlib
 import hmac
 import json
 import math
@@ -410,6 +411,188 @@ def fs_file_etag(raw_path):
         return None
 
 
+_FS_MAX_STREAM = 512 * 1024 * 1024
+_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+_VIDEO_PREVIEW_THRESHOLD = 2 * 1024 * 1024
+_VIDEO_PREVIEW_DIR = Path("/tmp/tokenboard-video-preview")
+_VIDEO_PREVIEW_GUARD = threading.Lock()
+_VIDEO_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _guess_mime(path: Path) -> str:
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    suffix = path.suffix.lower()
+    if suffix == ".svg":
+        return "image/svg+xml"
+    if suffix == ".pdf":
+        return "application/pdf"
+    if suffix in (".md", ".markdown", ".mdx"):
+        return "text/markdown; charset=utf-8"
+    if suffix == ".mkv":
+        return "video/x-matroska"
+    if mime.startswith("text/") and "charset=" not in mime:
+        return mime + "; charset=utf-8"
+    return mime
+
+
+def _find_ffmpeg() -> str | None:
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("ffmpeg")
+
+
+def _prune_preview_cache(max_files: int = 24, keep: int = 16) -> None:
+    try:
+        items = [p for p in _VIDEO_PREVIEW_DIR.iterdir() if p.is_file() and p.suffix == ".mp4"]
+        if len(items) <= max_files:
+            return
+        items.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in items[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _ensure_video_preview(path: Path, st) -> Path | None:
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        return None
+    key_src = f"{path}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
+    key = hashlib.sha256(key_src).hexdigest()[:20]
+    with _VIDEO_PREVIEW_GUARD:
+        lock = _VIDEO_PREVIEW_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        _VIDEO_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        target = _VIDEO_PREVIEW_DIR / f"{key}.mp4"
+        if target.is_file() and target.stat().st_size > 0:
+            try:
+                os.utime(target, None)
+            except OSError:
+                pass
+            return target
+        tmp = _VIDEO_PREVIEW_DIR / f"{key}.{os.getpid()}.tmp.mp4"
+        commands = [
+            [
+                ffmpeg, "-y", "-v", "error", "-i", str(path),
+                "-vf", "scale='min(720,iw)':-2",
+                "-c:v", "h264_videotoolbox", "-b:v", "1000k", "-maxrate", "1400k", "-bufsize", "2000k",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k",
+                "-movflags", "+faststart",
+                str(tmp),
+            ],
+            [
+                ffmpeg, "-y", "-v", "error", "-i", str(path),
+                "-vf", "scale='min(720,iw)':-2",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k",
+                "-movflags", "+faststart",
+                str(tmp),
+            ],
+        ]
+        for cmd in commands:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+                if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    os.replace(tmp, target)
+                    _prune_preview_cache()
+                    return target
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+        return None
+
+
+def _parse_byte_range(header: str | None, total_size: int) -> tuple[int, int] | None | str:
+    """Return None if no Range header, (start, end) inclusive if valid, or 'invalid' for 416."""
+    if not header:
+        return None
+    raw = header.strip()
+    if not raw.lower().startswith("bytes="):
+        return "invalid"
+    spec = raw[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return "invalid"
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    if total_size <= 0:
+        return "invalid"
+    try:
+        if not start_s:
+            length = int(end_s)
+            if length <= 0:
+                return "invalid"
+            start = max(0, total_size - length)
+            end = total_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total_size - 1
+    except ValueError:
+        return "invalid"
+    if start < 0 or start >= total_size or end < start:
+        return "invalid"
+    end = min(end, total_size - 1)
+    return start, end
+
+
+def fs_raw_file_info(raw_path, *, preview: bool = False):
+    path, error = _fs_resolve(raw_path)
+    if path is None:
+        return None, error
+    if not path.exists():
+        return None, "路径不存在：" + str(path)
+    if path.is_dir():
+        return {"isDir": True, "path": str(path)}, None
+    try:
+        st = path.stat()
+        original_size = st.st_size
+    except OSError as exc:
+        return None, "无法读取文件：" + str(exc)
+    if original_size > _FS_MAX_STREAM:
+        return None, "文件太大（%.1f MB），上限 512 MB" % (original_size / 1048576.0)
+
+    is_preview = False
+    serve_path = path
+    serve_size = original_size
+    mime = _guess_mime(path)
+    etag = 'W/"%d-%d"' % (original_size, st.st_mtime_ns)
+
+    if preview and path.suffix.lower() in _VIDEO_EXTS and original_size > _VIDEO_PREVIEW_THRESHOLD:
+        preview_path = _ensure_video_preview(path, st)
+        if preview_path is not None:
+            try:
+                p_st = preview_path.stat()
+                serve_path = preview_path
+                serve_size = p_st.st_size
+                mime = "video/mp4"
+                is_preview = True
+                etag = 'W/"p-%s-%d"' % (preview_path.stem, serve_size)
+            except OSError:
+                pass
+
+    return {
+        "isDir": False,
+        "path": str(path),
+        "servePath": serve_path,
+        "name": path.name,
+        "size": serve_size,
+        "originalSize": original_size,
+        "isPreview": is_preview,
+        "mime": mime,
+        "etag": etag,
+    }, None
+
+
 def fs_raw_file(raw_path):
     path, error = _fs_resolve(raw_path)
     if path is None:
@@ -747,6 +930,69 @@ def make_handler(source, secret, chat_store=None, codex_quota_reader=None):
                 return None
             return body
 
+        def _send_file_stream(self, info, *, head_only=False):
+            total = int(info["size"])
+            range_result = _parse_byte_range(self.headers.get("Range"), total)
+            if range_result == "invalid":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store, private")
+                self.end_headers()
+                return
+
+            if range_result is None:
+                status = 200
+                start, end = 0, max(0, total - 1)
+            else:
+                status = 206
+                start, end = range_result
+            length = max(0, end - start + 1) if total > 0 else 0
+
+            self.send_response(status)
+            self.send_header("Content-Type", info["mime"])
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("ETag", info["etag"])
+            self.send_header("X-TB-File-Path", base64.b64encode(info["path"].encode("utf-8")).decode("ascii"))
+            self.send_header("X-TB-File-Name", base64.b64encode(info["name"].encode("utf-8")).decode("ascii"))
+            self.send_header("X-TB-File-Size", str(total))
+            self.send_header("X-TB-Original-Size", str(info["originalSize"]))
+            self.send_header("X-TB-Preview", "1" if info.get("isPreview") else "0")
+            self.send_header("Cache-Control", "no-store, private")
+            self.end_headers()
+
+            if head_only or length == 0:
+                return
+            try:
+                with open(info["servePath"], "rb") as fp:
+                    fp.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fp.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def do_HEAD(self):
+            parts = urlsplit(self.path)
+            if parts.path != "/api/v1/fs/raw":
+                return self._send(404, b"")
+            if not self._authorized():
+                return self._send(401, b"")
+            qs = parse_qs(parts.query)
+            target = (qs.get("path") or [""])[0]
+            want_preview = (qs.get("preview") or [""])[0].strip().lower() in ("1", "true", "yes")
+            info, error = fs_raw_file_info(target, preview=want_preview)
+            if info is None or info.get("isDir"):
+                return self._send(404, b"")
+            return self._send_file_stream(info, head_only=True)
+
         def do_GET(self):
             parts = urlsplit(self.path)
             path = parts.path
@@ -799,11 +1045,8 @@ def make_handler(source, secret, chat_store=None, codex_quota_reader=None):
             if path == "/api/v1/fs/raw":
                 qs = parse_qs(parts.query)
                 target = (qs.get("path") or [""])[0]
-                etag = fs_file_etag(target)
-                inm = (self.headers.get("If-None-Match") or "").strip()
-                if etag and inm and inm == etag:
-                    return self._send(304, b"", extra_headers={"ETag": etag})
-                info, error = fs_raw_file(target)
+                want_preview = (qs.get("preview") or [""])[0].strip().lower() in ("1", "true", "yes")
+                info, error = fs_raw_file_info(target, preview=want_preview)
                 if info is None:
                     return self._send_json(404, {"error": error or "路径不可用"})
                 if info.get("isDir"):
@@ -811,17 +1054,10 @@ def make_handler(source, secret, chat_store=None, codex_quota_reader=None):
                     if listing is None:
                         return self._send_json(404, {"error": lerr or "无法读取目录"})
                     return self._send_json(200, listing, extra_headers={"X-TB-File-Kind": "dir"})
-                return self._send(
-                    200,
-                    info["data"],
-                    content_type=info["mime"],
-                    extra_headers={
-                        "ETag": info["etag"],
-                        "X-TB-File-Path": base64.b64encode(info["path"].encode("utf-8")).decode("ascii"),
-                        "X-TB-File-Name": base64.b64encode(info["name"].encode("utf-8")).decode("ascii"),
-                        "X-TB-File-Size": str(info["size"]),
-                    },
-                )
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and not self.headers.get("Range") and inm == info["etag"]:
+                    return self._send(304, b"", extra_headers={"ETag": info["etag"]})
+                return self._send_file_stream(info, head_only=False)
             if path == "/api/v1/t3/pairing":
                 return self._send_json(200, t3_pairing.pairing_payload())
             if path == "/api/v1/t3/status":

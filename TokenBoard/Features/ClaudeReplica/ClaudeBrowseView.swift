@@ -149,7 +149,8 @@ struct ClaudeBrowseView: View {
         ClaudeFloatingHeaderBar(
             title: page == .projects ? nil : title,
             leading: hasBack ? .back(goBack) : .menu(openSidebar),
-            showsBlurBackdrop: true
+            showsBlurBackdrop: true,
+            compactBlurBackdrop: page == .projects
         ) {
             accessory
         }
