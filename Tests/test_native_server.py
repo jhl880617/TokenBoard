@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from native_server import SnapshotSource, make_handler, widget_snapshot
+from native_server import CodexLocalQuotaReader, SnapshotSource, make_handler, widget_snapshot
 
 
 class StaticSource:
@@ -166,6 +166,79 @@ class NativeServerChecks(unittest.TestCase):
             self.assertEqual(snap["usage"], [])
             self.assertEqual(snap["balances"][0]["remainingAmount"], 1)
             self.assertEqual(snap["matchKeys"], [{"normalizedHost": "x"}])
+
+    def test_codex_local_quota_endpoint_redacts_and_handles_unavailable(self):
+        sample = [
+            {
+                "label": "local-codex",
+                "source": "local_codex",
+                "email": "secret@example.com",
+                "plan_type": "plus",
+                "windows": [
+                    {"label": "5小时窗口", "used_percent": 20.0, "remaining_percent": 80.0, "window_seconds": 18000, "reset_at": 1800000000},
+                    {"label": "7天窗口", "used_percent": 35.0, "remaining_percent": 65.0, "window_seconds": 604800, "reset_at": 1800500000},
+                ],
+                "error": None,
+            },
+            {
+                "label": "b#1",
+                "source": "pool",
+                "email": "other@example.com",
+                "plan_type": "pro",
+                "windows": [
+                    {"label": "5小时窗口", "used_percent": 10.0, "remaining_percent": 90.0, "window_seconds": 18000, "reset_at": 1800000000},
+                ],
+                "error": None,
+            },
+        ]
+        calls = {"count": 0}
+
+        def runner(_binary):
+            calls["count"] += 1
+            return sample
+
+        reader = CodexLocalQuotaReader(cache_ttl=60.0, runner=runner, binary_finder=lambda: "/fake/easy-codex")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(StaticSource(), "test-secret", codex_quota_reader=reader))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            root = f"http://127.0.0.1:{server.server_port}"
+            with self.assertRaises(HTTPError) as error:
+                urlopen(root + "/api/v1/codex/quota")
+            self.assertEqual(error.exception.code, 401)
+            error.exception.close()
+
+            headers = {"Authorization": "Bearer test-secret"}
+            with urlopen(Request(root + "/api/v1/codex/quota", headers=headers)) as resp:
+                raw = resp.read().decode("utf-8")
+                self.assertNotIn("secret@example.com", raw)
+                self.assertNotIn("other@example.com", raw)
+                data = json.loads(raw)
+            self.assertTrue(data["available"])
+            self.assertEqual(data["accounts"][0]["id"], "codex")
+            self.assertEqual(data["accounts"][0]["plan"], "Plus")
+            self.assertAlmostEqual(data["accounts"][0]["windows"][0]["remaining"], 0.8)
+            self.assertEqual(data["accounts"][0]["windows"][0]["kind"], "fiveHour")
+            self.assertEqual(data["accounts"][0]["windows"][1]["kind"], "weekly")
+            self.assertEqual(data["accounts"][1]["id"], "codex@b%231")
+
+            with urlopen(Request(root + "/api/v1/codex/quota", headers=headers)) as resp:
+                self.assertTrue(json.load(resp)["available"])
+            self.assertEqual(calls["count"], 1)
+
+            with urlopen(Request(root + "/api/v1/codex/quota?force=1", headers=headers)) as resp:
+                self.assertTrue(json.load(resp)["available"])
+            self.assertEqual(calls["count"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        missing_reader = CodexLocalQuotaReader(binary_finder=lambda: None)
+        res = missing_reader.read(force=True)
+        self.assertFalse(res["available"])
+        self.assertEqual(res["accounts"], [])
+        self.assertTrue(res["error"])
 
 
 if __name__ == "__main__":

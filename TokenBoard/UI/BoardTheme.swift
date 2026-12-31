@@ -238,6 +238,7 @@ enum BoardPreference {
     static let exchangeRateFetchedAt = "exchangeRateFetchedAt"
     static let exchangeRateUpdatedAt = "exchangeRateUpdatedAt"
     static let dismissedStaleSources = "dismissedStaleSources"
+    static let useLocalCodexGateway = "useLocalCodexGateway"
 }
 
 enum BoardTheme {

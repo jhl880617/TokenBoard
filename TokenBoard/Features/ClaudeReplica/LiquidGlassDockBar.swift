@@ -84,13 +84,13 @@ struct LiquidGlassDockBar: View {
         let lensCenterX = frame.lensCenterX
 
         ZStack {
-            // 1. 静止态柔和选中胶囊底（透镜抬起时平滑淡出，让位给清澈折射透镜）
+            // 1. 静止态柔和选中胶囊底（透镜抬起时平滑让位，与浅色/深色玻璃保持同一中性色调，避免切换瞬间发白）
             if up < 0.995 {
                 Capsule(style: .continuous)
                     .fill(restingSelectionFill)
                     .frame(width: lensWidth, height: lensHeight)
                     .position(x: lensCenterX, y: Self.barHeight / 2)
-                    .opacity(Double(max(0, 1 - up)))
+                    .opacity(Double(max(0, 1 - up * 0.85)))
                     .allowsHitTesting(false)
             }
 
@@ -154,21 +154,17 @@ struct LiquidGlassDockBar: View {
 
     @ViewBuilder
     private func refractionLensSurface(width: CGFloat, height: CGFloat, up: CGFloat) -> some View {
-        let rimTop = colorScheme == .dark ? Color.white.opacity(0.34 * up) : Color.white.opacity(0.88 * up)
-        let rimMid = colorScheme == .dark ? Color.white.opacity(0.05 * up) : Color.black.opacity(0.05 * up)
-        let rimBottom = colorScheme == .dark ? Color.white.opacity(0.18 * up) : Color.white.opacity(0.55 * up)
-        let topSheen = colorScheme == .dark ? Color.white.opacity(0.06 * up) : Color.white.opacity(0.18 * up)
+        // 去掉叠在玻璃前的白色 topSheen 填充与过重白描边，改用中性微着色玻璃，彻底消除切换时发白/起雾。
+        let lensTint = colorScheme == .dark
+            ? Color.white.opacity(0.08 * up)
+            : Color.black.opacity(0.055 * up)
+        let rimTop = colorScheme == .dark ? Color.white.opacity(0.20 * up) : Color.black.opacity(0.09 * up)
+        let rimMid = colorScheme == .dark ? Color.white.opacity(0.05 * up) : Color.black.opacity(0.045 * up)
+        let rimBottom = colorScheme == .dark ? Color.white.opacity(0.11 * up) : Color.black.opacity(0.10 * up)
 
-        Capsule(style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: [topSheen, .clear],
-                    startPoint: .top,
-                    endPoint: .center
-                )
-            )
+        Color.clear
             .frame(width: width, height: height)
-            .glassEffect(.clear, in: .capsule)
+            .glassEffect(.clear.tint(lensTint), in: .capsule)
             .overlay(
                 Capsule(style: .continuous)
                     .strokeBorder(
@@ -177,13 +173,13 @@ struct LiquidGlassDockBar: View {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.75
+                        lineWidth: 0.5
                     )
             )
             .shadow(
-                color: Color.black.opacity((colorScheme == .dark ? 0.32 : 0.10) * up),
-                radius: 10 * up,
-                y: 3 * up
+                color: Color.black.opacity((colorScheme == .dark ? 0.28 : 0.08) * up),
+                radius: 8 * up,
+                y: 2 * up
             )
             .opacity(Double(up))
     }

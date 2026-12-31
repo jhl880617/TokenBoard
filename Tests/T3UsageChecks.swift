@@ -350,6 +350,17 @@ private actor PartialProbe: SnapshotRepository {
         try await Task.sleep(for: .milliseconds(80))
         let requested = await dashboardProbe.calls
         precondition(requested == [false, true] && dashboard.snapshot?.refreshingSources == nil)
+        // 验证开启本地网关时仅过滤 T3 传入的 Codex，保留其他 Provider
+        let window = QuotaWindow(id: "w", title: "Session", remaining: 0.5, resetDescription: "", kind: "fiveHour")
+        let gwCodex = ProviderAccount(id: "codex", name: "Codex", plan: "Plus", symbol: "terminal", windows: [window], observedAt: now, quotaSource: .gateway)
+        let t3Codex = ProviderAccount(id: "codex", name: "Codex", plan: "Plus", symbol: "terminal", windows: [QuotaWindow(id: "w", title: "Session", remaining: 0.1, resetDescription: "", kind: "fiveHour")], observedAt: now.addingTimeInterval(60), quotaSource: .t3)
+        let t3CodexWork = ProviderAccount(id: "codex@work", name: "Codex · work", plan: "Plus", symbol: "terminal", windows: [window], observedAt: now, quotaSource: .t3)
+        let t3Claude = ProviderAccount(id: "claude", name: "Claude", plan: "Pro", symbol: "sparkles", windows: [window], observedAt: now, quotaSource: .t3)
+        let merged = T3UsageStore.mergeAccounts([gwCodex], [t3Codex, t3CodexWork, t3Claude], now: now, excludeIncomingCodex: true)
+        precondition(merged.count == 2)
+        precondition(merged.first(where: { $0.id == "codex" })?.windows.first?.remaining == 0.5)
+        precondition(merged.first(where: { $0.id == "codex" })?.quotaSource == .gateway)
+        precondition(merged.first(where: { $0.id == "claude" })?.quotaSource == .t3)
         print("零额度、首次失败、刷新反馈、缓存与部分结果、切换主机、零用量恢复、强刷合并及补拉通过。")
     }
 

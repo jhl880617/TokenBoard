@@ -423,6 +423,7 @@ final class T3UsageStore {
         var ledger: T3UsageLedger?
         var accounts: [ProviderAccount]
         var savedAt: Date?
+        var localCodexAccounts: [ProviderAccount]? = nil
     }
 
     private let directory: URL
@@ -431,6 +432,10 @@ final class T3UsageStore {
     var pricingInfo: T3UsagePricingInfo? { ledger?.pricing }
     var unpricedModels: [T3UnpricedModel] { ledger?.unpricedModels ?? [] }
     private var providerAccounts: [ProviderAccount] = []
+    private(set) var localCodexAccounts: [ProviderAccount] = []
+    private(set) var localCodexAvailable: Bool? = nil
+    private(set) var localCodexError: String? = nil
+    private(set) var isCheckingLocalCodex = false
     private var lastRefresh: Date?
     private var failed = false
     @ObservationIgnored private let cacheQueue = DispatchQueue(label: "TokenBoard.usage.cache", qos: .utility)
@@ -442,6 +447,19 @@ final class T3UsageStore {
     @ObservationIgnored private var usageAccountsTask: Task<Void, Never>?
     @ObservationIgnored private var followUp: Task<Void, Never>?
     @ObservationIgnored var onAccountsChanged: (() -> Void)?
+
+    var useLocalCodexGateway: Bool {
+        #if TOKENBOARD_SNAPSHOT_CHECKS
+        return false
+        #else
+        return SharedStorage.preferences.bool(forKey: BoardPreference.useLocalCodexGateway)
+        #endif
+    }
+
+    nonisolated static func isCodexAccountID(_ id: String) -> Bool {
+        let base = id.lowercased().split(separator: "@", maxSplits: 1).first.map(String.init) ?? id.lowercased()
+        return base == "codex" || base.hasPrefix("codex-") || base.hasPrefix("codex_")
+    }
 
     private static var host: String {
         let environment = T3Settings.environmentId
@@ -468,6 +486,7 @@ final class T3UsageStore {
         if let data = try? Data(contentsOf: file), let cache = try? JSONDecoder().decode(Cache.self, from: data) {
             ledger = cache.ledger
             providerAccounts = cache.accounts
+            localCodexAccounts = cache.localCodexAccounts ?? []
             lastRefresh = cache.savedAt
         }
         let current = generation
@@ -509,14 +528,70 @@ final class T3UsageStore {
         await task.value
     }
 
+    @discardableResult
+    func refreshLocalCodexQuota(force: Bool = false) async -> Bool {
+        #if TOKENBOARD_SNAPSHOT_CHECKS || WIDGET_EXTENSION
+        return false
+        #else
+        guard ConnectionSettings.configured else {
+            localCodexAvailable = false
+            localCodexError = "尚未配置 Mac 网关（tbcode）"
+            return false
+        }
+        isCheckingLocalCodex = true
+        defer { isCheckingLocalCodex = false }
+        do {
+            let response = try await BalanceSourcesClient.shared.fetchCodexLocalQuota(force: force)
+            localCodexAvailable = response.available
+            localCodexError = response.error
+            if !response.accounts.isEmpty {
+                let tagged = response.accounts.map { account -> ProviderAccount in
+                    var copy = account
+                    copy.quotaSource = .gateway
+                    return copy
+                }
+                if localCodexAccounts != tagged {
+                    localCodexAccounts = tagged
+                    save()
+                    onAccountsChanged?()
+                }
+            } else if response.available {
+                localCodexAvailable = false
+                localCodexError = response.error ?? "本地网关未返回 Codex 额度窗口"
+            }
+            return localCodexAvailable == true
+        } catch is CancellationError {
+            return localCodexAvailable == true
+        } catch BalanceSourcesError.httpStatus(let code, let detail) {
+            localCodexAvailable = false
+            if code == 404 {
+                localCodexError = "Mac 网关暂未提供 Codex 额度接口（请重启 tbcode）"
+            } else if code == 401 {
+                localCodexError = "Mac 网关鉴权失败，请检查令牌"
+            } else {
+                localCodexError = detail.isEmpty ? "请求失败（HTTP \(code)）" : detail
+            }
+            return false
+        } catch {
+            localCodexAvailable = false
+            localCodexError = "无法连接到 Mac 网关（tbcode）"
+            return false
+        }
+        #endif
+    }
+
     func refresh(force: Bool = false, zone: TimeZone = .current) async {
         if activeHost != Self.host {
             reset()
             activeHost = Self.host
             restore()
         }
+        let localCodexEnabled = useLocalCodexGateway
         guard !activeHost.isEmpty, T3Settings.isConfigured else {
             failed = false
+            if localCodexEnabled {
+                _ = await refreshLocalCodexQuota(force: force)
+            }
             return
         }
         if let refreshTask {
@@ -528,19 +603,36 @@ final class T3UsageStore {
            Date().timeIntervalSince(lastRefresh) < 60, Date() >= lastRefresh {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = zone
-            if calendar.isDateInToday(lastRefresh) { return }
+            if calendar.isDateInToday(lastRefresh) {
+                if localCodexEnabled {
+                    _ = await refreshLocalCodexQuota(force: false)
+                }
+                return
+            }
         }
         let current = generation
         forcing = force
         forceRequested = false
         followUp?.cancel()
         let task = Task { [self] in
-            await load(current, force: force, zone: zone)
+            if localCodexEnabled {
+                async let localCodex: Bool = refreshLocalCodexQuota(force: force)
+                await load(current, force: force, zone: zone)
+                _ = await localCodex
+            } else {
+                await load(current, force: force, zone: zone)
+            }
             guard isCurrent(current) else { return }
             if forceRequested {
                 forcing = true
                 followUp?.cancel()
-                await load(current, force: true, zone: zone)
+                if localCodexEnabled {
+                    async let localCodex: Bool = refreshLocalCodexQuota(force: true)
+                    await load(current, force: true, zone: zone)
+                    _ = await localCodex
+                } else {
+                    await load(current, force: true, zone: zone)
+                }
             }
             if generation == current { refreshTask = nil }
         }
@@ -661,6 +753,7 @@ final class T3UsageStore {
         usageAccountsTask = nil
         ledger = nil
         providerAccounts = []
+        localCodexAccounts = []
         lastRefresh = nil
         failed = false
     }
@@ -674,7 +767,12 @@ final class T3UsageStore {
     }
 
     private func save() {
-        let cache = Cache(ledger: ledger, accounts: providerAccounts, savedAt: lastRefresh)
+        let cache = Cache(
+            ledger: ledger,
+            accounts: providerAccounts,
+            savedAt: lastRefresh,
+            localCodexAccounts: localCodexAccounts.isEmpty ? nil : localCodexAccounts
+        )
         cacheQueue.async { [file] in
             guard let data = try? JSONEncoder().encode(cache) else { return }
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -683,6 +781,18 @@ final class T3UsageStore {
     }
 
     static func mergedAccounts(_ local: [ProviderAccount], _ incoming: [ProviderAccount], now: Date) -> [ProviderAccount] {
+        mergeAccounts(local, incoming, now: now, excludeIncomingCodex: false)
+    }
+
+    static func mergeAccounts(
+        _ local: [ProviderAccount],
+        _ incoming: [ProviderAccount],
+        now: Date,
+        excludeIncomingCodex: Bool
+    ) -> [ProviderAccount] {
+        let filteredIncoming = excludeIncomingCodex
+            ? incoming.filter { !isCodexAccountID($0.id) }
+            : incoming
         func valid(_ value: ProviderAccount) -> ProviderAccount {
             let windows = value.windows.filter {
                 (0...1).contains($0.remaining) && ($0.resetAt.map { $0 > now } ?? true)
@@ -694,7 +804,7 @@ final class T3UsageStore {
                                    statusMessage: windows.isEmpty ? "额度窗口已过期，等待更新" : value.statusMessage)
         }
         var output: [ProviderAccount] = []
-        for (index, value) in (local + incoming).enumerated() {
+        for (index, value) in (local + filteredIncoming).enumerated() {
             var account = valid(value)
             // 同名服务可能同时存在于网关和 T3，来源随最终入选的整条额度记录保留。
             account.quotaSource = index < local.count ? (value.quotaSource ?? .gateway) : .t3
@@ -719,7 +829,24 @@ final class T3UsageStore {
     func merge(with remote: DashboardSnapshot?, now: Date = .now) -> DashboardSnapshot? {
         guard remote?.isDemo != true else { return remote }
         let current = activeHost == Self.host && !activeHost.isEmpty
-        let accounts = Self.mergedAccounts(remote?.accounts ?? [], current ? providerAccounts : [], now: now)
+        let localCodexEnabled = useLocalCodexGateway
+        let localAccounts: [ProviderAccount]
+        if localCodexEnabled {
+            let nonCodexLocal = (remote?.accounts ?? []).filter { !Self.isCodexAccountID($0.id) }
+            localAccounts = nonCodexLocal + localCodexAccounts.map { account in
+                var tagged = account
+                tagged.quotaSource = .gateway
+                return tagged
+            }
+        } else {
+            localAccounts = remote?.accounts ?? []
+        }
+        let accounts = Self.mergeAccounts(
+            localAccounts,
+            current ? providerAccounts : [],
+            now: now,
+            excludeIncomingCodex: localCodexEnabled
+        )
         // 没有账本时保留已读到的额度、直连用量和余额，避免把部分成功误判为整页失败。
         var result: DashboardSnapshot
         var stale = current && failed
@@ -740,6 +867,10 @@ final class T3UsageStore {
         }
         if stale, result.staleSources?.contains(Self.providerID) != true {
             result.staleSources = (result.staleSources ?? []) + [Self.providerID]
+        }
+        if localCodexEnabled, (localCodexAccounts.isEmpty || localCodexAvailable == false),
+           result.staleSources?.contains("codex") != true {
+            result.staleSources = (result.staleSources ?? []) + ["codex"]
         }
         return result
     }

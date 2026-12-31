@@ -13,7 +13,9 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -449,10 +451,222 @@ def fs_raw_file(raw_path):
     }, None
 
 
-def make_handler(source, secret, chat_store=None):
+def _iso_utc(ts: float | int | None = None) -> str:
+    if ts is None:
+        dt = datetime.now(timezone.utc)
+    else:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _find_easy_codex_binary() -> str | None:
+    candidate = HOME / ".local/bin/easy-codex"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    found = shutil.which("easy-codex")
+    return found
+
+
+def _map_easy_codex_reports(reports: object, observed_at: str) -> tuple[list[dict], str | None]:
+    """Map `easy-codex quota --json` reports into TokenBoard ProviderAccount dicts without exposing emails/tokens."""
+    if not isinstance(reports, list):
+        return [], "easy-codex 返回格式异常"
+    if not reports:
+        return [], "easy-codex 未检测到本机 Codex 或账号池账号"
+
+    total = len(reports)
+    accounts: list[dict] = []
+    errors: list[str] = []
+
+    for idx, rep in enumerate(reports):
+        if not isinstance(rep, dict):
+            continue
+        raw_label = str(rep.get("label") or f"account-{idx + 1}").strip()
+        is_primary = raw_label == "local-codex" or (total == 1 and idx == 0)
+        if is_primary:
+            account_id = "codex"
+            account_name = "Codex"
+            win_prefix = "codex"
+        else:
+            safe = raw_label.replace("%", "%25").replace("#", "%23")
+            account_id = f"codex@{safe}"
+            account_name = f"Codex · {raw_label}"
+            win_prefix = f"codex-{safe}"
+
+        plan_raw = rep.get("plan_type")
+        plan = plan_raw.strip().capitalize() if isinstance(plan_raw, str) and plan_raw.strip() else ""
+
+        windows: list[dict] = []
+        raw_windows = rep.get("windows") if isinstance(rep.get("windows"), list) else []
+        for w_idx, w in enumerate(raw_windows):
+            if not isinstance(w, dict):
+                continue
+            rem_pct = w.get("remaining_percent")
+            used_pct = w.get("used_percent")
+            if _finite(rem_pct):
+                remaining = max(0.0, min(1.0, float(rem_pct) / 100.0))
+            elif _finite(used_pct):
+                remaining = max(0.0, min(1.0, (100.0 - float(used_pct)) / 100.0))
+            else:
+                continue
+
+            secs = w.get("window_seconds")
+            label = str(w.get("label") or "").strip()
+            if secs == 18000 or "5小时" in label:
+                wid, kind, title = f"{win_prefix}-5h", "fiveHour", "Session"
+            elif secs == 604800 or "7天" in label:
+                wid, kind, title = f"{win_prefix}-weekly", "weekly", "Weekly"
+            else:
+                wid, kind, title = f"{win_prefix}-{w_idx}", "quota", (label or f"额度 {w_idx + 1}")
+
+            reset_raw = w.get("reset_at")
+            reset_at = _iso_utc(reset_raw) if _finite(reset_raw) and float(reset_raw) > 0 else None
+            window_entry = {
+                "id": wid,
+                "kind": kind,
+                "title": title,
+                "remaining": round(remaining, 4),
+                "resetDescription": "",
+            }
+            if reset_at:
+                window_entry["resetAt"] = reset_at
+            windows.append(window_entry)
+
+        err = rep.get("error")
+        err_text = str(err).strip() if isinstance(err, str) and err.strip() else None
+        if err_text:
+            errors.append(err_text)
+
+        entry = {
+            "id": account_id,
+            "name": account_name,
+            "plan": plan,
+            "symbol": "terminal",
+            "windows": windows,
+            "observedAt": observed_at,
+            "quotaSource": "gateway",
+        }
+        if err_text:
+            entry["statusCode"] = "upstream_error"
+            entry["statusMessage"] = err_text
+        if windows or err_text:
+            accounts.append(entry)
+
+    readable = any(acc.get("windows") for acc in accounts)
+    if readable:
+        return accounts, None
+    if errors:
+        return accounts, errors[0]
+    return [], "easy-codex 未返回可用的额度窗口"
+
+
+class CodexLocalQuotaReader:
+    """Thread-safe reader around local `easy-codex quota --json` with short cache & redaction."""
+
+    def __init__(self, cache_ttl: float = 30.0, timeout: float = 15.0, runner=None, binary_finder=None):
+        self._lock = threading.Lock()
+        self._cache_ttl = cache_ttl
+        self._timeout = timeout
+        self._runner = runner
+        self._binary_finder = binary_finder or _find_easy_codex_binary
+        self._cached_payload: dict | None = None
+        self._cached_at: float = 0.0
+        self._last_ok_accounts: list[dict] = []
+        self._last_ok_at: str | None = None
+
+    def read(self, *, force: bool = False) -> dict:
+        with self._lock:
+            now_mono = time.monotonic()
+            if not force and self._cached_payload is not None and (now_mono - self._cached_at) < self._cache_ttl:
+                return self._cached_payload
+
+            observed_at = _iso_utc()
+            binary = self._binary_finder()
+            if not binary:
+                payload = {
+                    "available": False,
+                    "provider": "codex",
+                    "source": "easy-codex",
+                    "observedAt": self._last_ok_at or observed_at,
+                    "accounts": self._last_ok_accounts,
+                    "stale": bool(self._last_ok_accounts),
+                    "error": "Mac 未检测到 easy-codex（~/.local/bin/easy-codex）",
+                }
+                self._cached_payload = payload
+                self._cached_at = now_mono
+                return payload
+
+            try:
+                if self._runner is not None:
+                    raw = self._runner(binary)
+                else:
+                    proc = subprocess.run(
+                        [binary, "quota", "--json"],
+                        capture_output=True,
+                        text=True,
+                        timeout=self._timeout,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                        reason = detail[0][:160] if detail else f"退出码 {proc.returncode}"
+                        raise RuntimeError(f"easy-codex 执行失败：{reason}")
+                    raw = json.loads(proc.stdout)
+            except subprocess.TimeoutExpired:
+                payload = self._failure_payload(observed_at, "读取 easy-codex 额度超时")
+                self._cached_payload = payload
+                self._cached_at = now_mono
+                return payload
+            except json.JSONDecodeError:
+                payload = self._failure_payload(observed_at, "easy-codex 额度输出解析失败")
+                self._cached_payload = payload
+                self._cached_at = now_mono
+                return payload
+            except Exception as exc:
+                payload = self._failure_payload(observed_at, str(exc) or "读取 easy-codex 额度失败")
+                self._cached_payload = payload
+                self._cached_at = now_mono
+                return payload
+
+            accounts, error = _map_easy_codex_reports(raw, observed_at)
+            if error is None and accounts:
+                self._last_ok_accounts = accounts
+                self._last_ok_at = observed_at
+                payload = {
+                    "available": True,
+                    "provider": "codex",
+                    "source": "easy-codex",
+                    "observedAt": observed_at,
+                    "accounts": accounts,
+                    "stale": False,
+                    "error": None,
+                }
+            else:
+                payload = self._failure_payload(observed_at, error or "easy-codex 额度不可用")
+            self._cached_payload = payload
+            self._cached_at = now_mono
+            return payload
+
+    def _failure_payload(self, observed_at: str, error: str) -> dict:
+        return {
+            "available": False,
+            "provider": "codex",
+            "source": "easy-codex",
+            "observedAt": self._last_ok_at or observed_at,
+            "accounts": self._last_ok_accounts,
+            "stale": bool(self._last_ok_accounts),
+            "error": error,
+        }
+
+
+_CODEX_QUOTA_READER = CodexLocalQuotaReader()
+
+
+def make_handler(source, secret, chat_store=None, codex_quota_reader=None):
     store_lock = threading.Lock()
     store_holder = [chat_store]
     chat_manager = chat_service.ChatRunManager()
+    codex_reader = codex_quota_reader or _CODEX_QUOTA_READER
 
     def _chat_store():
         if store_holder[0] is not None:
@@ -546,6 +760,7 @@ def make_handler(source, secret, chat_store=None):
                 "/api/v1/snapshot",
                 "/api/v1/widget",
                 "/api/v1/sources",
+                "/api/v1/codex/quota",
                 "/api/v1/t3/pairing",
                 "/api/v1/t3/status",
                 "/api/v1/chat/health",
@@ -563,6 +778,11 @@ def make_handler(source, secret, chat_store=None):
                 if hasattr(source, "sources_payload"):
                     return self._send_json(200, source.sources_payload())
                 return self._send_json(200, {"sources": []})
+            if path == "/api/v1/codex/quota":
+                qs = parse_qs(parts.query)
+                force_raw = (qs.get("force") or [""])[0].strip().lower()
+                force = force_raw in ("1", "true", "yes")
+                return self._send_json(200, codex_reader.read(force=force))
             if path in ("/api/v1/fs/list", "/api/v1/fs/read"):
                 qs = parse_qs(parts.query)
                 target = (qs.get("path") or [""])[0]

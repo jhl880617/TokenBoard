@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WidgetKit
 
 enum ClaudeSettingsRoute: Hashable {
     case profile
@@ -947,6 +948,7 @@ struct ClaudeConnectorsPage: View {
     @State private var gatewayURL = ConnectionSettings.urlText
     @State private var gatewayToken = (try? ConnectionSettings.token()) ?? ""
     @AppStorage(ClaudeFeaturePreference.codeDeviceNameKey) private var codeDeviceName = "Mac mini"
+    @AppStorage(BoardPreference.useLocalCodexGateway, store: SharedStorage.preferences) private var useLocalCodexGateway = false
 
     @State private var showsQRScanner = false
     @State private var showsLinkPairing = false
@@ -992,6 +994,7 @@ struct ClaudeConnectorsPage: View {
                     t3Section(top: 14)
                     gatewaySection(top: codeStore != nil ? 22 : 14)
                 }
+                localGatewaySection(top: 22)
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -1004,6 +1007,7 @@ struct ClaudeConnectorsPage: View {
             if prioritizeRoutes || !ConnectionSettings.configured {
                 showsAdvancedRoutes = true
             }
+            Task { await probeLocalCodexGateway(force: false) }
         }
         .fullScreenCover(isPresented: $showsQRScanner) {
             CodeQRScannerSheet(
@@ -1092,6 +1096,101 @@ struct ClaudeConnectorsPage: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
         }
+    }
+
+    private func localGatewaySection(top: CGFloat) -> some View {
+        let usageStore = T3UsageStore.shared
+        let canToggle = usageStore.localCodexAvailable == true
+        let isChecking = usageStore.isCheckingLocalCodex
+        let subtitle: String = {
+            if isChecking {
+                return "正在检测 tbcode 本地网关…"
+            }
+            if canToggle {
+                return useLocalCodexGateway
+                    ? "已开启：Codex 额度走本地网关（已跳过 T3 同步）"
+                    : "已检测到 Easy-Codex，可开启改走本地网关"
+            }
+            return usageStore.localCodexError ?? "暂不可用：tbcode 未读到 Easy-Codex 额度"
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            ClaudeSectionHeader(title: "本地网关读取", leading: 20, top: top, bottom: 10)
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    ClaudeGlyph.sliders.sized(rowIconSize)
+                        .foregroundStyle(canToggle ? BoardTheme.accent : ClaudePalette.placeholderInk)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Codex")
+                            .font(BoardFont.sans(16, weight: .medium))
+                            .foregroundStyle(canToggle ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                        Text(subtitle)
+                            .font(BoardFont.sans(12.5))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if isChecking {
+                        ProgressView().controlSize(.small)
+                    }
+                    Toggle("", isOn: Binding(
+                        get: { useLocalCodexGateway },
+                        set: { newValue in
+                            guard canToggle else { return }
+                            ClaudeHaptics.impact()
+                            useLocalCodexGateway = newValue
+                            SharedStorage.preferences.set(newValue, forKey: BoardPreference.useLocalCodexGateway)
+                            onConnectionSaved()
+                            Task {
+                                if newValue {
+                                    await T3UsageStore.shared.refreshLocalCodexQuota(force: true)
+                                }
+                                await dashboardStore.refresh()
+                                WidgetCenter.shared.reloadAllTimelines()
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(BoardTheme.accent)
+                    .disabled(!canToggle)
+                    .opacity(canToggle ? 1 : 0.45)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+
+                ClaudeDivider(leading: 20, trailing: 20)
+
+                Button {
+                    ClaudeHaptics.impact()
+                    Task { await probeLocalCodexGateway(force: true) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isChecking {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(isChecking ? "正在检测本地网关…" : "重新检测本地网关")
+                            .font(BoardFont.sans(15, weight: .medium))
+                            .foregroundStyle(isChecking ? ClaudePalette.placeholderInk : BoardTheme.accent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ClaudeSettingsRowButtonStyle())
+                .disabled(isChecking)
+            }
+            .claudeCard()
+
+            Text("仅针对 Codex 生效。开启后，Codex 的订阅额度改经 tbcode 读取本机 Easy-Codex，不再同步 T3；其他 Provider 与编程会话不受影响。")
+                .font(BoardFont.sans(12))
+                .foregroundStyle(ClaudePalette.secondaryInk)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+        }
+    }
+
+    private func probeLocalCodexGateway(force: Bool) async {
+        _ = await T3UsageStore.shared.refreshLocalCodexQuota(force: force)
     }
 
     private var pairingCard: some View {
@@ -1257,7 +1356,8 @@ struct ClaudeConnectorsPage: View {
         async let chatTask: Void = store.checkHealth(force: true)
         async let usageTask: Void = dashboardStore.refresh()
         async let codeTask: Void = codeStore?.refreshAll() ?? ()
-        _ = await (chatTask, usageTask, codeTask)
+        async let codexLocalTask: Bool = T3UsageStore.shared.refreshLocalCodexQuota(force: true)
+        _ = await (chatTask, usageTask, codeTask, codexLocalTask)
 
         isTesting = false
         let gatewayOK = store.healthStatus?.ok == true

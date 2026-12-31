@@ -20,6 +20,16 @@ struct BalanceSourcesPayload: Codable, Sendable {
     var detectedLocalProxy: BalanceAccount?
 }
 
+struct CodexLocalQuotaResponse: Codable, Sendable {
+    let available: Bool
+    var provider: String? = nil
+    var source: String? = nil
+    var observedAt: Date? = nil
+    var accounts: [ProviderAccount] = []
+    var stale: Bool? = nil
+    var error: String? = nil
+}
+
 struct BalanceSourceProbeResult: Codable, Equatable, Sendable {
     let ok: Bool
     var kind: String?
@@ -98,6 +108,17 @@ actor BalanceSourcesClient {
 
     func fetchSources() async throws -> BalanceSourcesPayload {
         try await perform(method: "GET", path: "api/v1/sources", as: BalanceSourcesPayload.self)
+    }
+
+    func fetchCodexLocalQuota(force: Bool = false) async throws -> CodexLocalQuotaResponse {
+        let query = force ? [URLQueryItem(name: "force", value: "1")] : []
+        return try await perform(
+            method: "GET",
+            path: "api/v1/codex/quota",
+            queryItems: query,
+            timeout: 18,
+            as: CodexLocalQuotaResponse.self
+        )
     }
 
     func probeSource(
