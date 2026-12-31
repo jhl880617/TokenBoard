@@ -41,6 +41,15 @@
 
 新增或调整带滚动列表的页面时，必须按顶栏是否有文字标题对照本表选择对应档位；不得给无标题顶栏直接套用厚重的全高遮罩。
 
+## 进度条与数据轨设计规范（2026-12-31 起）
+
+| 规范项 | 统一标准 | 禁止做法 |
+| --- | --- | --- |
+| **线性进度条组件** | 全 App 统一使用 `ClaudeProgressBar(fraction:tint:height:)`；堆叠柱条使用 `MonthlyStackedBar` | 禁止在业务页手写 `Capsule().fill(...)` 自绘底轨 |
+| **未填充轨道色 Token** | 统一使用 `ClaudePalette.progressTrack`（浅色 `#E0E0DC` / 深色 `#3D3D39`）；系统「增强对比度」开启时自动升档为 `ClaudePalette.progressTrackHighContrast`（浅色 `#CECECA` / 深色 `#4E4E49`） | **严禁复用** `composerPlusFill`（`#F4F4F4`）、`softCard`（`#F6F6F6`）或 `surface` 等容器/按钮填充色，避免在浅灰卡片上底轨隐身 |
+| **卡片对比度要求** | 轨道色必须在 `surface`（`#FFFFFF` / `#282826`）与 `softCard`（`#F6F6F6` / `#262624`）两种卡片底色上均清晰可辨（浅色亮度差 ≥ 20 RGB 阶，深色亮度差 ≥ 20 RGB 阶） | 不得按页面单独覆盖或临时调色 |
+| **高度与形状** | 订阅额度条 `6pt`、紧凑余额/列表条 `5pt`、堆叠条 `7pt`；两端全圆角 `Capsule()`，非零进度最小可见宽度 `4pt` | 不得混用直角矩形或零散高度 |
+
 ## 打包 IPA 给手机安装（BariStore，2026-12-30 起）
 
 手机上的 TokenBoard 由 BariStore 自签、每天凌晨自动续签。改完代码打包新版时，严格按以下步骤，不要用 Xcode 签名安装到手机（会与 BariStore 证书互吊），不要改包名。

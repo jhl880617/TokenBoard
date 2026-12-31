@@ -41,9 +41,13 @@ enum ClaudePalette {
     static let composerPlusFill = adaptive(0xF4F4F4, 0x353531)
     static let composerControlFill = adaptive(0xF2F2F0, 0x474742)
     static let composerControlBorder = adaptive(0xE4E4E0, 0x5C5C56)
-    static let segmentedTrack = adaptive(0xEAEAEA, 0x1F1F1D)
-    static let usagePeriodSelection = adaptive(0xDADAD8, 0x454542)
-    static let segmentedSelection = adaptive(0xFFFFFF, 0x343431)
+    /// 进度条与数据轨未填充底轨色（在 surface #FFFFFF/#282826 与 softCard #F6F6F6/#262624 上均保持清晰对比度，严禁复用 composerPlusFill）。
+    static let progressTrack = adaptive(0xE0E0DC, 0x3D3D39)
+    static let progressTrackHighContrast = adaptive(0xCECECA, 0x4E4E49)
+    static let segmentedTrack = adaptive(0xE8E8E6, 0x222220)
+    static let segmentedTrackOnCanvas = adaptive(0xEFEFED, 0x262624)
+    static let segmentedSelection = adaptive(0xFFFFFF, 0x3C3C39)
+    static let usagePeriodSelection = segmentedSelection
     static let disabledSendFill = adaptive(0xEBEBEB, 0x363633)
     static let disabledSendArrow = adaptive(0xA6A6A6, 0x787670)
     static let disabledSaveFill = adaptive(0x989896, 0x6E6E6C)
@@ -638,19 +642,23 @@ struct ClaudeEmptyStateView: View {
 }
 
 /// 统一的胶囊进度条（供用量概览、订阅额度、积分余额与模型明细共用）。
+/// 未填充轨道统一使用 `ClaudePalette.progressTrack`（高对比度模式自动升档至 `progressTrackHighContrast`），
+/// 确保在 `surface` 与 `softCard` 两种卡片底色上均清晰可见。
 struct ClaudeProgressBar: View {
     let fraction: Double
     var tint: Color = BoardTheme.accent
     var height: CGFloat = 5
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let clamped = min(1, max(0, fraction.isFinite ? fraction : 0))
+        let trackColor = contrast == .increased ? ClaudePalette.progressTrackHighContrast : ClaudePalette.progressTrack
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(ClaudePalette.composerPlusFill)
+                    .fill(trackColor)
                 Capsule()
                     .fill(tint)
                     .frame(width: clamped > 0 ? max(4, proxy.size.width * clamped) : 0)
@@ -664,7 +672,7 @@ struct ClaudeProgressBar: View {
     }
 }
 
-/// 统一的自绘暖调滑动分段胶囊选择器（替代系统冷灰 segmented picker）。
+/// 统一的液态玻璃滑动分段胶囊选择器（支持 iOS 26 原生 Liquid Glass morphing，并与重型页面状态解耦以保持 120fps 顺滑）。
 struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
     let options: [Option]
     @Binding var selection: Option
@@ -673,47 +681,85 @@ struct ClaudeSegmentedPicker<Option: Hashable & Identifiable>: View {
     var identifier: String? = nil
     let title: (Option) -> String
 
+    @State private var visualSelection: Option
     @Namespace private var pillNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        options: [Option],
+        selection: Binding<Option>,
+        compact: Bool = false,
+        usesCardTrack: Bool = false,
+        identifier: String? = nil,
+        title: @escaping (Option) -> String
+    ) {
+        self.options = options
+        self._selection = selection
+        self.compact = compact
+        self.usesCardTrack = usesCardTrack
+        self.identifier = identifier
+        self.title = title
+        self._visualSelection = State(initialValue: selection.wrappedValue)
+    }
 
     var body: some View {
-        HStack(spacing: compact ? 2 : 4) {
-            ForEach(options) { option in
-                let selected = selection == option
-                Button {
-                    guard selection != option else { return }
-                    ClaudeHaptics.selection()
-                    withAnimation(ClaudeMotion.resolve(ClaudeMotion.snappy, reduceMotion: reduceMotion)) {
-                        selection = option
-                    }
-                } label: {
-                    Text(title(option))
-                        .font(BoardFont.sans(compact ? 12.5 : 14, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
-                        .transaction { $0.animation = nil }
-                        .frame(maxWidth: compact ? nil : .infinity)
-                        .padding(.horizontal, compact ? 10 : 12)
-                        .frame(height: compact ? 28 : 34)
-                        .background {
-                            if selected {
-                                Capsule(style: .continuous)
-                                    .fill(usesCardTrack ? ClaudePalette.usagePeriodSelection : ClaudePalette.segmentedSelection)
-                                    .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
-                                    .matchedGeometryEffect(id: "claude.segmented.pill", in: pillNamespace)
-                            }
+        GlassEffectContainer(spacing: compact ? 2 : 4) {
+            HStack(spacing: compact ? 2 : 4) {
+                ForEach(options) { option in
+                    let selected = visualSelection == option
+                    Button {
+                        guard visualSelection != option || selection != option else { return }
+                        ClaudeHaptics.selection()
+                        withAnimation(ClaudeMotion.resolve(ClaudeMotion.snappy, reduceMotion: reduceMotion)) {
+                            visualSelection = option
                         }
-                        .contentShape(Capsule(style: .continuous))
+                        // 与胶囊自身液态玻璃位移动画解耦，避免将二级页重型图表/列表拖入同一隐式动画事务导致卡顿。
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            selection = option
+                        }
+                    } label: {
+                        Text(title(option))
+                            .font(BoardFont.sans(compact ? 12.5 : 14, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? ClaudePalette.ink : ClaudePalette.secondaryInk)
+                            .transaction { $0.animation = nil }
+                            .frame(maxWidth: compact ? nil : .infinity)
+                            .padding(.horizontal, compact ? 10 : 12)
+                            .frame(height: compact ? 28 : 34)
+                            .background {
+                                if selected {
+                                    Capsule(style: .continuous)
+                                        .fill(ClaudePalette.segmentedSelection)
+                                        .glassEffect(.regular.interactive(), in: .capsule)
+                                        .glassEffectID("claude.segmented.pill", in: pillNamespace)
+                                        .shadow(
+                                            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
+                                            radius: 3,
+                                            y: 1
+                                        )
+                                }
+                            }
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .optionalAccessibilityIdentifier(identifier.map { "\($0).\(option.id)" })
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .optionalAccessibilityIdentifier(identifier.map { "\($0).\(option.id)" })
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(3)
         .background(
             Capsule(style: .continuous)
-                .fill(usesCardTrack ? ClaudePalette.softCard : ClaudePalette.segmentedTrack)
+                .fill(usesCardTrack ? ClaudePalette.segmentedTrackOnCanvas : ClaudePalette.segmentedTrack)
         )
+        .onChange(of: selection) { _, newValue in
+            guard visualSelection != newValue else { return }
+            withAnimation(ClaudeMotion.resolve(ClaudeMotion.snappy, reduceMotion: reduceMotion)) {
+                visualSelection = newValue
+            }
+        }
         .accessibilityElement(children: .contain)
         .optionalAccessibilityIdentifier(identifier)
     }

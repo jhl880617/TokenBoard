@@ -460,15 +460,17 @@ private struct ProviderGroupedRow: View {
     var body: some View {
         let windows = account.visibleWindows
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 ProviderIcon(id: account.id, symbol: account.symbol, color: account.id == "claude" ? BoardTheme.accent : ClaudePalette.ink, size: 28)
-                Text(account.displayName)
-                    .font(BoardFont.sans(15.5, weight: .semibold))
-                    .foregroundStyle(ClaudePalette.ink)
-                if let plan = account.displayPlan {
-                    Text(plan)
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.tertiaryInk)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(account.displayName)
+                        .font(BoardFont.sans(15.5, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.ink)
+                    if let plan = account.displayPlan {
+                        Text(plan)
+                            .font(BoardFont.sans(12))
+                            .foregroundStyle(ClaudePalette.tertiaryInk)
+                    }
                 }
                 Spacer()
                 ClaudeGlyph.chevron.sized(11)
@@ -944,7 +946,7 @@ struct MiniBarChart: View {
                     let clamped = min(1, max(0, value.isFinite ? value : 0))
                     let barHeight = hasActivity ? max(3, proxy.size.height * clamped) : 3
                     let fillColor: Color = !hasActivity
-                        ? ClaudePalette.composerPlusFill
+                        ? ClaudePalette.progressTrack
                         : ((highlighted && index < activeThreshold)
                             ? BoardTheme.accent.opacity(0.28)
                             : BoardTheme.accent.opacity(0.85))

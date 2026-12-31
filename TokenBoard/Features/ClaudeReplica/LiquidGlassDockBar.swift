@@ -84,24 +84,13 @@ struct LiquidGlassDockBar: View {
         let lensCenterX = frame.lensCenterX
 
         ZStack {
-            // 1. 静止态柔和选中胶囊底（透镜抬起时平滑让位，与浅色/深色玻璃保持同一中性色调，避免切换瞬间发白）
-            if up < 0.995 {
-                Capsule(style: .continuous)
-                    .fill(restingSelectionFill)
-                    .frame(width: lensWidth, height: lensHeight)
-                    .position(x: lensCenterX, y: Self.barHeight / 2)
-                    .opacity(Double(max(0, 1 - up * 0.85)))
-                    .allowsHitTesting(false)
-            }
+            // 单一连续中性胶囊指示器（严格对齐 ChatGPT 浅/深色底栏效果与 iOS 原生无发白规范）：
+            // 不在纯色画布上把中性灰胶囊淡出并叠 `.glassEffect(.clear)`，避免浅色模式底色丢失闪白、深色模式高光叠加泛白。
+            selectionCapsuleSurface(width: lensWidth, height: lensHeight, up: up)
+                .position(x: lensCenterX, y: Self.barHeight / 2)
+                .allowsHitTesting(false)
 
-            // 玻璃只折射背景，避免把图标复制到透镜边缘。
-            if up > 0.005 {
-                refractionLensSurface(width: lensWidth, height: lensHeight, up: up)
-                    .position(x: lensCenterX, y: Self.barHeight / 2)
-                    .allowsHitTesting(false)
-            }
-
-            // 两层图标在玻璃上方共用同一条边界，动画只变换图标，不移动裁剪区域。
+            // 两层图标在胶囊上方共用同一条边界，动画只变换图标，不移动裁剪区域。
             let lens = CGRect(x: lensCenterX - lensWidth / 2, y: (Self.barHeight - lensHeight) / 2,
                               width: lensWidth, height: lensHeight)
             iconStrip(filled: false)
@@ -147,41 +136,33 @@ struct LiquidGlassDockBar: View {
 
     private var restingSelectionFill: Color {
         if colorScheme == .dark {
-            return Color.white.opacity(0.14)
+            return Color.white.opacity(0.13)
         }
-        return Color.black.opacity(0.065)
+        return Color.black.opacity(0.068)
     }
 
     @ViewBuilder
-    private func refractionLensSurface(width: CGFloat, height: CGFloat, up: CGFloat) -> some View {
-        // 去掉叠在玻璃前的白色 topSheen 填充与过重白描边，改用中性微着色玻璃，彻底消除切换时发白/起雾。
-        let lensTint = colorScheme == .dark
-            ? Color.white.opacity(0.08 * up)
-            : Color.black.opacity(0.055 * up)
-        let rimTop = colorScheme == .dark ? Color.white.opacity(0.20 * up) : Color.black.opacity(0.09 * up)
-        let rimMid = colorScheme == .dark ? Color.white.opacity(0.05 * up) : Color.black.opacity(0.045 * up)
-        let rimBottom = colorScheme == .dark ? Color.white.opacity(0.11 * up) : Color.black.opacity(0.10 * up)
+    private func selectionCapsuleSurface(width: CGFloat, height: CGFloat, up: CGFloat) -> some View {
+        // 静止态与滑动抬升态保持完全一致的中性色调，仅在按压/滑行时叠加极克制的立体描边与投影，杜绝切换发白。
+        let activeFill: Color = colorScheme == .dark
+            ? Color.white.opacity(0.13 + 0.025 * up)
+            : Color.black.opacity(0.068 + 0.014 * up)
+        let rimColor: Color = colorScheme == .dark
+            ? Color.white.opacity(0.10 * up)
+            : Color.black.opacity(0.06 * up)
 
-        Color.clear
+        Capsule(style: .continuous)
+            .fill(activeFill)
             .frame(width: width, height: height)
-            .glassEffect(.clear.tint(lensTint), in: .capsule)
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [rimTop, rimMid, rimBottom],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.5
-                    )
+                    .strokeBorder(rimColor, lineWidth: 0.5)
             )
             .shadow(
-                color: Color.black.opacity((colorScheme == .dark ? 0.28 : 0.08) * up),
-                radius: 8 * up,
-                y: 2 * up
+                color: Color.black.opacity((colorScheme == .dark ? 0.24 : 0.06) * up),
+                radius: 6 * up,
+                y: 1.5 * up
             )
-            .opacity(Double(up))
     }
 
     private func iconStrip(filled: Bool) -> some View {
@@ -382,7 +363,7 @@ final class LiquidGlassDockController {
         static let settle = Period(response: 0.36, damping: 0.84)
         static let follow = Period(response: 0.18, damping: 0.85)
         static let size = Period(response: 0.24, damping: 1.0)
-        static let lift: Double = 10.0
+        static let lift: Double = 5.0
         static let rise = Period(response: 0.22, damping: 1.0)
         static let fade = Period(response: 0.34, damping: 1.0)
         static let hang: Double = 0.18

@@ -161,7 +161,6 @@ struct UsageView: View {
                     }
                     UsageUpdatedFooter(store: store)
                 }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
-                .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: period)
                 .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: selectedProviderID)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
@@ -562,7 +561,6 @@ private struct UsageRangeChart: View {
             )
             .environment(\.calendar, calendar)
             .environment(\.locale, Locale(identifier: "zh_CN"))
-            .id(period)
         }
     }
 }
@@ -629,7 +627,6 @@ struct ModelBreakdownCard: View {
             }
         }
         .claudeCard(padded: true)
-        .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: summary.models.map(\.id))
     }
 }
 

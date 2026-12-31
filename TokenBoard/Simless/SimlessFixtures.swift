@@ -117,10 +117,61 @@ private struct GitOverlayFixture: View {
     }
 }
 
+private struct UsageDetailFixture: View {
+    @State private var store = DashboardStore(repository: DemoSnapshotRepository())
+
+    var body: some View {
+        NavigationStack {
+            UsageView(store: store)
+                .task { await store.load() }
+        }
+    }
+}
+
+private struct SettingsSheetPresentedFixture: View {
+    @State private var store = ClaudeChatStore()
+    @State private var dashboardStore = DashboardStore(repository: DemoSnapshotRepository())
+    @State private var reminders = QuotaReminderService()
+    @State private var isPresented = true
+
+    var body: some View {
+        Color(ClaudePalette.canvas)
+            .ignoresSafeArea()
+            .sheet(isPresented: $isPresented) {
+                ClaudeSettingsSheet(store: store, dashboardStore: dashboardStore, quotaReminders: reminders)
+                    .presentationCornerRadius(ClaudeRadius.sheet)
+            }
+    }
+}
+
+private struct DockBarFixture: View {
+    @State private var selected: ClaudeDockTab = .usage
+
+    var body: some View {
+        VStack {
+            Spacer()
+            LiquidGlassDockBar(
+                tabs: [.chat, .code, .usage],
+                selectedTab: selected,
+                triggers: [:],
+                reduceMotion: false,
+                onSelect: { selected = $0 },
+                onLongPress: { _ in }
+            )
+            .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ClaudePalette.canvas.ignoresSafeArea())
+    }
+}
+
 @MainActor
 func simlessFixtures(_ r: SimlessRegistry) {
     r.add("用量首页") { DashboardFixture() }
+    r.add("用量详情") { UsageDetailFixture() }
     r.add("设置") { SettingsFixture() }
+    r.add("设置弹窗") { SettingsSheetPresentedFixture() }
+    r.add("底栏") { DockBarFixture() }
     r.add("聊天") { ChatFixture() }
     r.add("推送遮罩") { GitOverlayFixture() }
 }

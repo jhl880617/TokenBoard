@@ -34,7 +34,7 @@ struct MonthlyStackedBar: View {
             if clampedFill < 1 || visible.isEmpty || total <= 0 {
                 context.fill(
                     Path(roundedRect: fullRect, cornerRadius: size.height / 2),
-                    with: .color(ClaudePalette.composerPlusFill)
+                    with: .color(ClaudePalette.progressTrack)
                 )
             }
             guard !visible.isEmpty, total > 0, clampedFill > 0 else { return }

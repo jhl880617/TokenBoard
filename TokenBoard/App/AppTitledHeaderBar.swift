@@ -175,12 +175,14 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
             .onDisappear {
                 dockVisibility?.unregisterBackButton(backToken)
             }
-            .background(SheetHeaderTopInsetConfigurator(topInset: 14))
+            .background(SheetHeaderTopInsetConfigurator(topInset: 28))
     }
 }
 
 /// 大圆角（56pt）Modal Sheet 内，系统默认导航栏顶边距按小圆角计算，会导致关闭/更多按钮紧贴圆弧。
-/// 仅在 Sheet 容器内为所属 UINavigationController 增加顶部安全区留白，不影响全屏 Push 页面。
+/// 在 SwiftUI `.sheet { NavigationStack { ... } }` 中，`UINavigationBar` 依据 `navigationController.view.safeAreaInsets.top`
+/// 定位，而该安全区由外层 Sheet 宿主控制器（`nav.parent` / 呈现根控制器）传入；设在 `nav.additionalSafeAreaInsets.top`
+/// 只会下推子内容而不下移导航栏本身。此处向上定位到 Sheet 根控制器施加顶部安全区留白，不影响全屏 Push 页面。
 private struct SheetHeaderTopInsetConfigurator: UIViewControllerRepresentable {
     let topInset: CGFloat
 
@@ -214,15 +216,39 @@ private struct SheetHeaderTopInsetConfigurator: UIViewControllerRepresentable {
             applyIfSheet()
         }
 
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            applyIfSheet()
+        }
+
         func applyIfSheet() {
             guard let nav = navigationController else { return }
-            let isSheet = nav.sheetPresentationController != nil
-                || (nav.presentingViewController != nil
-                    && nav.modalPresentationStyle != .fullScreen
-                    && nav.modalPresentationStyle != .overFullScreen)
-            guard isSheet else { return }
-            if abs(nav.additionalSafeAreaInsets.top - topInset) > 0.5 {
-                nav.additionalSafeAreaInsets.top = topInset
+            // 向上查找真正的 Sheet 呈现根控制器（SwiftUI Sheet 通常由 PresentationHostingController 包裹 NavigationStack）。
+            var sheetRoot: UIViewController?
+            var cursor: UIViewController? = nav
+            while let current = cursor {
+                let isModalSheet = current.sheetPresentationController != nil
+                    || (current.presentingViewController != nil
+                        && current.modalPresentationStyle != .fullScreen
+                        && current.modalPresentationStyle != .overFullScreen)
+                if isModalSheet {
+                    sheetRoot = current
+                }
+                cursor = current.parent
+            }
+            guard let sheetRoot else { return }
+            if sheetRoot !== nav {
+                if abs(nav.additionalSafeAreaInsets.top) > 0.5 {
+                    nav.additionalSafeAreaInsets.top = 0
+                }
+                if abs(sheetRoot.additionalSafeAreaInsets.top - topInset) > 0.5 {
+                    sheetRoot.additionalSafeAreaInsets.top = topInset
+                    sheetRoot.view.setNeedsLayout()
+                }
+            } else {
+                if abs(nav.additionalSafeAreaInsets.top - topInset) > 0.5 {
+                    nav.additionalSafeAreaInsets.top = topInset
+                }
             }
         }
     }
