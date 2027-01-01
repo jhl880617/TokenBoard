@@ -77,6 +77,47 @@ struct ClaudeProgressiveHeaderBlur: View {
     }
 }
 
+/// 渐进式底栏渐变遮罩（配合 iOS 26 原生 `.safeAreaBar(edge: .bottom)` 与 `.scrollEdgeEffectStyle(.soft, for: .bottom)` 使用）。
+/// 向上延展柔和渐隐过渡区，保证底部 Dock 图标清晰不与滚动内容打架，同时避免 Material 材质在深浅色模式产生灰雾横带。
+struct ClaudeProgressiveDockBlur: View {
+    var extendsUpward: Bool = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let baseColor = ClaudePalette.canvas
+        Group {
+            if reduceTransparency {
+                baseColor
+            } else if extendsUpward {
+                LinearGradient(
+                    stops: [
+                        .init(color: baseColor.opacity(0.0), location: 0.0),
+                        .init(color: baseColor.opacity(0.18), location: 0.22),
+                        .init(color: baseColor.opacity(0.56), location: 0.45),
+                        .init(color: baseColor.opacity(0.84), location: 0.68),
+                        .init(color: baseColor.opacity(0.95), location: 0.86),
+                        .init(color: baseColor.opacity(1.0), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    stops: [
+                        .init(color: baseColor.opacity(0.0), location: 0.0),
+                        .init(color: baseColor.opacity(0.55), location: 0.28),
+                        .init(color: baseColor.opacity(0.88), location: 0.65),
+                        .init(color: baseColor.opacity(1.0), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 /// 顶栏圆形图标按钮：置于原生 iOS 26 `ToolbarItem` 内，由系统自动提供单层液态玻璃与跨页 morphing 动效。
 struct AppHeaderCircleButton: View {
     let glyph: ClaudeGlyph

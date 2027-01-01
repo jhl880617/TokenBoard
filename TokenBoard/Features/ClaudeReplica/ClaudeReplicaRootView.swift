@@ -552,7 +552,7 @@ struct ClaudeReplicaRootView: View {
         return isRootTab && !isComposerFocused && !selectingRecent && !isProjectSearching && !isCodeSearching
     }
 
-    private func bottomDockBar(bottomInset: CGFloat) -> some View {
+    private func bottomDockBar(bottomInset: CGFloat, extendsTopFade: Bool) -> some View {
         LiquidGlassDockBar(
             tabs: visibleDockTabs,
             selectedTab: store.mode.dockTab,
@@ -569,10 +569,15 @@ struct ClaudeReplicaRootView: View {
                 }
             }
         )
-        .padding(.top, 2)
-        .padding(.bottom, -min(16, max(0, bottomInset - 12)))
+        .padding(.top, extendsTopFade ? 14 : 4)
+        .padding(.bottom, -min(8, max(0, bottomInset - 12)))
         .frame(maxWidth: .infinity)
-        .background(ClaudePalette.canvas.ignoresSafeArea(edges: .bottom))
+        .background {
+            ClaudeProgressiveDockBlur(extendsUpward: extendsTopFade)
+                .padding(.top, extendsTopFade ? -32 : 0)
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if abs(dockBarVisualHeight - height) > 0.5 { dockBarVisualHeight = height }
         }
@@ -983,7 +988,7 @@ struct ClaudeReplicaRootView: View {
                 // 3 层栈（如 .chat -> .recent -> .chat）中底层 .chat 完全被不透明的 .recent 遮挡，
                 // 避免同时挂载两个 ClaudeChatView 争抢焦点与消息状态。
                 let hidesOccludedDuplicateChat = stack.count >= 3 && rootPage == .chat && store.mode == .chat
-                ZStack {
+                ZStack(alignment: .bottom) {
                     if hidesOccludedDuplicateChat {
                         ClaudePalette.canvas.ignoresSafeArea()
                     } else {
@@ -992,10 +997,19 @@ struct ClaudeReplicaRootView: View {
                             .id(rootPage)
                             .transition(.opacity)
                     }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+
                     if !hidesOccludedDuplicateChat && showsDock(for: rootPage) {
-                        bottomDockBar(bottomInset: insets.bottom)
+                        let fallbackDockHeight: CGFloat = rootPage != .chat ? 62 : 52
+                        let shieldHeight = (dockBarVisualHeight > 1 ? dockBarVisualHeight : fallbackDockHeight) + insets.bottom
+                        DockTouchShieldView()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: shieldHeight)
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+                }
+                .safeAreaBar(edge: .bottom, spacing: 0) {
+                    if !hidesOccludedDuplicateChat && showsDock(for: rootPage) {
+                        bottomDockBar(bottomInset: insets.bottom, extendsTopFade: rootPage != .chat)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -1823,5 +1837,25 @@ private struct ClaudeSidebarClosePan: UIViewRepresentable {
         }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
+    }
+}
+
+/// 纯 UIKit 底层触摸拦截层：精准覆盖底栏本体及整个底部安全区（`.safeAreaBar` 之外的底部区域），
+/// 彻底阻断点击穿透到底层 ScrollView 会话行，同时不影响上层 `.safeAreaBar` 中 Dock 的点击与拖滑。
+private struct DockTouchShieldView: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = TouchShieldUIView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isUserInteractionEnabled = true
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    private final class TouchShieldUIView: UIView {
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            bounds.contains(point) ? self : nil
+        }
     }
 }

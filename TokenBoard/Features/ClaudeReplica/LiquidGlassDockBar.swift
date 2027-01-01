@@ -84,8 +84,6 @@ struct LiquidGlassDockBar: View {
         let lensCenterX = frame.lensCenterX
 
         ZStack {
-            // 单一连续中性胶囊指示器（严格对齐 ChatGPT 浅/深色底栏效果与 iOS 原生无发白规范）：
-            // 不在纯色画布上把中性灰胶囊淡出并叠 `.glassEffect(.clear)`，避免浅色模式底色丢失闪白、深色模式高光叠加泛白。
             selectionCapsuleSurface(width: lensWidth, height: lensHeight, up: up)
                 .position(x: lensCenterX, y: Self.barHeight / 2)
                 .allowsHitTesting(false)
@@ -134,35 +132,15 @@ struct LiquidGlassDockBar: View {
         )
     }
 
-    private var restingSelectionFill: Color {
-        if colorScheme == .dark {
-            return Color.white.opacity(0.13)
-        }
-        return Color.black.opacity(0.068)
-    }
-
-    @ViewBuilder
     private func selectionCapsuleSurface(width: CGFloat, height: CGFloat, up: CGFloat) -> some View {
-        // 静止态与滑动抬升态保持完全一致的中性色调，仅在按压/滑行时叠加极克制的立体描边与投影，杜绝切换发白。
-        let activeFill: Color = colorScheme == .dark
-            ? Color.white.opacity(0.13 + 0.025 * up)
-            : Color.black.opacity(0.068 + 0.014 * up)
-        let rimColor: Color = colorScheme == .dark
-            ? Color.white.opacity(0.10 * up)
-            : Color.black.opacity(0.06 * up)
-
-        Capsule(style: .continuous)
-            .fill(activeFill)
+        let lift = min(1, max(0, up))
+        return Capsule()
+            .fill(ClaudePalette.softCard)
+            .overlay { Capsule().fill(Color.black.opacity(colorScheme == .dark ? 0 : 0.035 * lift)) }
             .frame(width: width, height: height)
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(rimColor, lineWidth: 0.5)
-            )
-            .shadow(
-                color: Color.black.opacity((colorScheme == .dark ? 0.24 : 0.06) * up),
-                radius: 6 * up,
-                y: 1.5 * up
-            )
+            .glassEffect(.clear, in: .capsule)
+            .shadow(color: .black.opacity((colorScheme == .dark ? 0.22 : 0.08) * lift),
+                    radius: 5 * lift, y: 1.5 * lift)
     }
 
     private func iconStrip(filled: Bool) -> some View {
@@ -722,5 +700,27 @@ final class LiquidGlassDockController {
         let tail = (high - low) / 3
         guard tail > 0 else { return edge }
         return edge + tail * tanh((0.55 * (x - edge)) / tail)
+    }
+}
+
+/// 分段栏独立持有控制器，沿用底栏的弹簧积分、形变和回落逻辑。
+extension LiquidGlassDockController {
+    func moveSegment(to rect: CGRect, dragging: Bool, animated: Bool) {
+        let initial = slots.isEmpty
+        slots = [Slot(centerX: rect.midX, width: rect.width)]
+        guard animated, !initial else {
+            rest(at: 0)
+            return
+        }
+        // 跨多格时限制越过目标的距离，避免胶囊冲出轨道。
+        let distance = abs(lensX.x - rect.midX)
+        let damping = min(0.82, 0.58 + max(0, distance - rect.width) * 0.0015)
+        travel(to: 0, targetX: rect.midX,
+               by: dragging ? Constants.follow : Period(response: 0.36, damping: damping))
+        if !raised { raisedFor = 0 }
+        raised = true
+        arriving = !dragging && distance >= Constants.near
+        lowering = !dragging && !arriving
+        startAnimation()
     }
 }

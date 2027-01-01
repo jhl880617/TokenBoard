@@ -145,21 +145,18 @@ struct MacFilePreviewSheet: View {
 
     @ViewBuilder
     private var headerTrailingControls: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
             if isStreamingVideo {
                 Button {
                     ClaudeHaptics.selection()
                     usesPreviewVideo.toggle()
                 } label: {
-                    Text(usesPreviewVideo ? "预览版" : "原片")
-                        .font(BoardFont.sans(13, weight: .medium))
-                        .foregroundStyle(usesPreviewVideo ? BoardTheme.accent : ClaudePalette.ink)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(ClaudePalette.warmSand, in: Capsule())
-                        .contentShape(Capsule())
+                    Text(usesPreviewVideo ? "预览" : "原片")
+                        .font(BoardFont.sans(13.5, weight: .semibold))
+                        .foregroundStyle(usesPreviewVideo ? BoardTheme.accent : ClaudePalette.iconInk)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel(usesPreviewVideo ? "切换原片" : "切换预览版")
             }
             if isShowingFindableText {
@@ -175,14 +172,11 @@ struct MacFilePreviewSheet: View {
                     }
                 } label: {
                     Text(showsRawSource ? "渲染" : "源码")
-                        .font(BoardFont.sans(13, weight: .medium))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(ClaudePalette.warmSand, in: Capsule())
-                        .contentShape(Capsule())
+                        .font(BoardFont.sans(13.5, weight: .semibold))
+                        .foregroundStyle(ClaudePalette.iconInk)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                .buttonStyle(.plain)
             }
             if canQuickLook {
                 AppHeaderCircleButton(glyph: .share, label: "系统预览与分享") {
@@ -196,6 +190,7 @@ struct MacFilePreviewSheet: View {
                 }
             }
         }
+        .padding(.horizontal, 4)
     }
 
     private func saveCurrentMediaToPhotos() {

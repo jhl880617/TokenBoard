@@ -209,7 +209,6 @@ struct UsageView: View {
             options: UsagePeriod.allCases,
             selection: $period,
             compact: false,
-            usesCardTrack: true,
             identifier: fixedProvider == nil && fixedBalance == nil ? "usage.period" : "provider.period",
             title: \.rawValue
         )

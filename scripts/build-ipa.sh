@@ -16,12 +16,16 @@ VERSION="$(grep -m1 -o 'MARKETING_VERSION = [0-9.]*;' TokenBoard.xcodeproj/proje
   | head -1 | sed -e 's/MARKETING_VERSION = //' -e 's/;//')"
 VERSION="${VERSION:-1.0}"
 
-BUILD_DIR="$ROOT/dist"
+BUILD_DIR="${TOKENBOARD_BUILD_DIR:-$ROOT/dist}"
 ARCHIVE="$BUILD_DIR/TokenBoard.xcarchive"
 OUT="$BUILD_DIR/TokenBoard-${VERSION}-unsigned.ipa"
 
-rm -rf "$ARCHIVE" "$BUILD_DIR/Payload" "$OUT"
 mkdir -p "$BUILD_DIR"
+if [ -e "$ARCHIVE" ] || [ -e "$OUT" ]; then
+  BUILD_DIR="$(mktemp -d "$BUILD_DIR/build.XXXXXX")"
+  ARCHIVE="$BUILD_DIR/TokenBoard.xcarchive"
+  OUT="$BUILD_DIR/TokenBoard-${VERSION}-unsigned.ipa"
+fi
 
 echo "==> 归档（Release，无签名）"
 xcodebuild \
@@ -41,14 +45,25 @@ if [ ! -d "$APP" ]; then
   echo "错误：归档里没有 TokenBoard.app" >&2
   exit 1
 fi
-if [ ! -d "$APP/PlugIns/TokenBoardWidget.appex" ]; then
-  echo "警告：缺少 TokenBoardWidget.appex，小组件不会随包安装" >&2
+WIDGET="$APP/PlugIns/TokenBoardWidget.appex"
+if [ ! -x "$WIDGET/TokenBoardWidget" ] ||
+   [ "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$WIDGET/Info.plist")" != "com.apple.widgetkit-extension" ] ||
+   [ "$(plutil -extract CFBundleIdentifier raw "$WIDGET/Info.plist")" != "${TOKENBOARD_BUNDLE_ID:-com.tokenboard.app}.widget" ]; then
+  echo "错误：小组件缺失或注册信息异常，停止打包" >&2
+  exit 1
 fi
 
 echo "==> 打包 Payload"
-mkdir -p "$BUILD_DIR/Payload"
-cp -R "$APP" "$BUILD_DIR/Payload/"
-( cd "$BUILD_DIR" && zip -qry "$OUT" Payload && rm -rf Payload )
+python3 - "$APP" "$OUT" <<'PACK'
+import pathlib, subprocess, sys, tempfile
+app, output = map(pathlib.Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(dir="/tmp") as stage:
+    payload = pathlib.Path(stage) / "Payload"
+    payload.mkdir()
+    subprocess.run(["cp", "-R", app.resolve(), payload], check=True)
+    subprocess.run(["zip", "-qry", output.resolve(), "Payload"], cwd=stage, check=True)
+PACK
+unzip -tq "$OUT" Payload/TokenBoard.app/PlugIns/TokenBoardWidget.appex/TokenBoardWidget
 
 echo "==> 完成"
 echo "IPA:    $OUT"

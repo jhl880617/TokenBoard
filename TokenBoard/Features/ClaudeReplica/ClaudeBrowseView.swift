@@ -355,6 +355,8 @@ struct ClaudeBrowseView: View {
                     }
                     .padding(.bottom, 16)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.refreshForPullToRefresh()
@@ -417,6 +419,7 @@ struct ClaudeBrowseView: View {
                     .padding(.horizontal, 20)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable { await store.refreshForPullToRefresh() }
             }

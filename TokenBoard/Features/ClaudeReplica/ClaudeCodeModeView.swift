@@ -401,6 +401,7 @@ struct ClaudeCodeModeView: View {
             .padding(.bottom, 28)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
         .refreshable {
             await codeStore.refreshAll()
         }

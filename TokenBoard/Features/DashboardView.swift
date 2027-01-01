@@ -55,7 +55,6 @@ struct DashboardView: View {
                                     options: UsagePeriod.allCases,
                                     selection: $heroPeriod,
                                     compact: true,
-                                    usesCardTrack: true,
                                     title: \.rawValue
                                 )
                             }
@@ -156,6 +155,7 @@ struct DashboardView: View {
                 .padding(.bottom, 24 + bottomBarHeight)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
             .task(id: store.snapshot?.generatedAt) {
                 #if DEBUG
                 guard store.snapshot != nil,
@@ -687,7 +687,6 @@ struct UsageHero: View {
                         options: UsagePeriod.allCases,
                         selection: $period,
                         compact: true,
-                        usesCardTrack: true,
                         title: \.rawValue
                     )
                 }
@@ -934,15 +933,23 @@ struct MiniBarChart: View {
     var highlighted = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var renderedValues: [Double]
+
+    init(values: [Double], highlighted: Bool = false) {
+        self.values = values
+        self.highlighted = highlighted
+        _renderedValues = State(initialValue: values)
+    }
 
     var body: some View {
+        let activeValues = renderedValues.isEmpty ? values : renderedValues
         GeometryReader { proxy in
-            let count = values.count
+            let count = activeValues.count
             let spacing: CGFloat = highlighted ? 3 : 6
-            let hasActivity = values.contains { $0 > 0 }
+            let hasActivity = activeValues.contains { $0 > 0 }
             let activeThreshold = count - 5
             HStack(alignment: .bottom, spacing: spacing) {
-                ForEach(Array(values.enumerated()), id: \.offset) { index, value in
+                ForEach(Array(activeValues.enumerated()), id: \.offset) { index, value in
                     let clamped = min(1, max(0, value.isFinite ? value : 0))
                     let barHeight = hasActivity ? max(3, proxy.size.height * clamped) : 3
                     let fillColor: Color = !hasActivity
@@ -954,11 +961,20 @@ struct MiniBarChart: View {
                         .fill(fillColor)
                         .frame(maxWidth: .infinity)
                         .frame(height: barHeight)
+                        .transition(.opacity.combined(with: .scale(scale: 0.2, anchor: .bottom)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
-        .animation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion), value: values)
+        .onChange(of: values) { _, newValues in
+            if reduceMotion {
+                renderedValues = newValues
+            } else {
+                withAnimation(FamilySpring.resolve(FamilySpring.number, reduceMotion: reduceMotion)) {
+                    renderedValues = newValues
+                }
+            }
+        }
         .accessibilityHidden(true)
     }
 }
