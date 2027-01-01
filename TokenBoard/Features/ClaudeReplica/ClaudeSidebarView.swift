@@ -14,7 +14,6 @@ struct ClaudeSidebarView: View {
     @Namespace private var searchTransition
 
     private let rowHeight: CGFloat = 48
-    private let searchRowHeight: CGFloat = 48
     private let searchSource = "sidebar-search"
     private let sessionShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     private let historyInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
@@ -86,47 +85,46 @@ struct ClaudeSidebarView: View {
         let projects = store.projects.filter { !$0.isArchived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)) }
 
         return ClaudeZoomSearchContent(query: $searchQuery, placeholder: "搜索会话和项目") {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 if !sessions.isEmpty {
                     ClaudeZoomSearchSection(title: query.isEmpty ? "最近使用" : "搜索结果")
-                    ForEach(sessions) { session in
-                        Button {
-                            ClaudeHaptics.impact()
-                            pendingSearchSession = session
-                            isSearching = false
-                        } label: {
-                            sessionLabel(icon: .chat, title: store.displayTitle(for: session), height: searchRowHeight)
-                                .contentShape(Rectangle())
+                    ClaudeZoomSearchGroup {
+                        ForEach(sessions) { session in
+                            Button {
+                                ClaudeHaptics.impact()
+                                pendingSearchSession = session
+                                isSearching = false
+                            } label: {
+                                ClaudeSettingsRowContent(icon: ClaudeGlyph.chat.image, title: store.displayTitle(for: session)) {}
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(ClaudeSettingsRowButtonStyle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 10)
                     }
                 }
 
                 if !projects.isEmpty {
                     ClaudeZoomSearchSection(title: "项目")
-                    ForEach(projects) { project in
-                        Button {
-                            ClaudeHaptics.impact()
-                            pendingSearchProject = project.id
-                            isSearching = false
-                        } label: {
-                            sessionLabel(
-                                icon: .projects,
-                                title: project.title,
-                                height: searchRowHeight,
-                                iconColor: project.accentColor
-                            )
-                                .contentShape(Rectangle())
+                    ClaudeZoomSearchGroup {
+                        ForEach(projects) { project in
+                            Button {
+                                ClaudeHaptics.impact()
+                                pendingSearchProject = project.id
+                                isSearching = false
+                            } label: {
+                                ClaudeSettingsRowContent(
+                                    icon: ClaudeGlyph.projects.image, title: project.title, iconTint: project.accentColor
+                                ) {}
+                                .lineLimit(1)
+                            }
+                            .buttonStyle(ClaudeSettingsRowButtonStyle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 10)
                     }
                 } else if sessions.isEmpty {
                     Text("未找到匹配的会话")
                         .font(BoardFont.sans(15))
                         .foregroundStyle(ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, ClaudeSettingsLayout.margin)
                         .padding(.top, 15)
                 }
             }
@@ -584,11 +582,36 @@ struct ClaudeZoomSearchContent<Results: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             ClaudeSearchBar(query: $query, placeholder: placeholder, returnKeyType: .go,
                             autofocus: true, closeAccessibilityLabel: "关闭搜索", onDismiss: { dismiss() })
-                .padding(.horizontal, 12)
-                .padding(.top, 16)
-            ScrollView { results() }
+                .padding(.horizontal, ClaudeSettingsLayout.margin)
+                .padding(.top, AppSheetLayout.headerTopInset)
+            ScrollView { results().padding(.horizontal, ClaudeSettingsLayout.margin) }
                 .scrollDismissesKeyboard(.interactively)
         }
+    }
+}
+
+/// 同一分区只裁切一次，保留行之间的连续底色和惰性加载。
+struct ClaudeZoomSearchGroup<Rows: View>: View {
+    var hasLeadingIcon = true
+    @ViewBuilder let rows: () -> Rows
+
+    var body: some View {
+        Group(subviews: rows()) { children in
+            LazyVStack(spacing: 0) {
+                ForEach(children) { child in
+                    if child.id != children.first?.id {
+                        if hasLeadingIcon {
+                            ClaudeSettingsLayout.divider
+                        } else {
+                            ClaudeDivider(leading: ClaudeSettingsLayout.margin, trailing: ClaudeSettingsLayout.margin)
+                        }
+                    }
+                    child
+                }
+            }
+        }
+        .claudeCard()
+        .clipShape(RoundedRectangle(cornerRadius: ClaudeRadius.card, style: .continuous))
     }
 }
 
@@ -596,12 +619,7 @@ struct ClaudeZoomSearchSection: View {
     let title: String
 
     var body: some View {
-        Text(title)
-            .font(BoardFont.sans(13.5))
-            .foregroundStyle(ClaudePalette.secondaryInk)
-            .padding(.leading, 24)
-            .padding(.top, 13)
-            .padding(.bottom, 7)
+        ClaudeSettingsLayout.header(title)
     }
 }
 

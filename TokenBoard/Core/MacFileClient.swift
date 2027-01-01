@@ -132,7 +132,7 @@ enum StreamingHTTPDownloadError: Error {
 
 /// 共享流式 HTTP 下载器：通过 URLSessionDataDelegate 按数据块累积字节并计算平滑瞬时网速。
 final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    static let shared = StreamingHTTPDownloader()
+    static let shared = StreamingHTTPDownloader(configuration: .default)
 
     private final class Transfer: @unchecked Sendable {
         var response: URLResponse?
@@ -179,9 +179,12 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     private let lock = NSLock()
-    private var transfers: [Int: Transfer] = [:]
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.default
+    private var transfers: [ObjectIdentifier: Transfer] = [:]
+    // 单例发布前完成初始化，避免首次并发请求各自建立会话并复用相同任务编号。
+    private var session: URLSession!
+
+    init(configuration config: URLSessionConfiguration) {
+        super.init()
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
@@ -190,8 +193,8 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
         let queue = OperationQueue()
         queue.name = "TokenBoard.StreamingHTTPDownloader"
         queue.maxConcurrentOperationCount = 1
-        return URLSession(configuration: config, delegate: self, delegateQueue: queue)
-    }()
+        session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }
 
     func fetch(
         request: URLRequest,
@@ -199,7 +202,7 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
         onProgress: (@Sendable (FileDownloadProgress) -> Void)? = nil
     ) async throws -> (Data, URLResponse) {
         let task = session.dataTask(with: request)
-        let taskId = task.taskIdentifier
+        let taskId = ObjectIdentifier(task)
         let transfer = Transfer(maxBytes: maxBytes, onProgress: onProgress)
 
         return try await withTaskCancellationHandler {
@@ -222,7 +225,7 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     private func finishTransfer(
-        taskId: Int,
+        taskId: ObjectIdentifier,
         task: URLSessionTask? = nil,
         result: Result<(Data, URLResponse), Error>
     ) {
@@ -242,7 +245,7 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
-        let transfer = transfers[dataTask.taskIdentifier]
+        let transfer = transfers[ObjectIdentifier(dataTask)]
         lock.unlock()
         guard let transfer else {
             completionHandler(.cancel)
@@ -284,7 +287,7 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        let transfer = transfers[dataTask.taskIdentifier]
+        let transfer = transfers[ObjectIdentifier(dataTask)]
         lock.unlock()
         guard let transfer else { return }
         if let maxBytes = transfer.maxBytes, transfer.data.count + data.count > maxBytes {
@@ -301,7 +304,7 @@ final class StreamingHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        let transfer = transfers.removeValue(forKey: task.taskIdentifier)
+        let transfer = transfers.removeValue(forKey: ObjectIdentifier(task))
         let continuation = transfer?.continuation
         transfer?.continuation = nil
         lock.unlock()

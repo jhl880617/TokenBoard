@@ -235,37 +235,39 @@ struct ClaudeCodeModeView: View {
         let localIDs = Set(local.map(\.id))
         let remote = codeStore.searchMatches.filter { !localIDs.contains($0.threadId) }
         return ClaudeZoomSearchContent(query: $searchQuery, placeholder: "搜索会话、工作区或分支") {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 ClaudeZoomSearchSection(title: query.isEmpty ? "最近会话" : "搜索结果")
                 if local.isEmpty && remote.isEmpty && !codeStore.isSearchingThreads {
                     Text("未找到匹配的会话")
                         .font(BoardFont.sans(15))
                         .foregroundStyle(ClaudePalette.secondaryInk)
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, ClaudeSettingsLayout.margin)
                 }
-                ForEach(local) { session in
-                    Button {
-                        ClaudeHaptics.impact()
-                        pendingSearchSession = session
-                        isSearching = false
-                    } label: {
-                        sessionRowLabel(session)
+                ClaudeZoomSearchGroup(hasLeadingIcon: false) {
+                    ForEach(local) { session in
+                        Button {
+                            ClaudeHaptics.impact()
+                            pendingSearchSession = session
+                            isSearching = false
+                        } label: {
+                            sessionRowLabel(session, isSearchResult: true)
+                        }
+                        .buttonStyle(ClaudeSettingsRowButtonStyle())
                     }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 12)
                 }
                 if !remote.isEmpty {
                     ClaudeZoomSearchSection(title: "对话内容")
-                    ForEach(remote) { match in
-                        Button {
-                            ClaudeHaptics.impact()
-                            pendingSearchThreadID = match.threadId
-                            isSearching = false
-                        } label: {
-                            remoteMatchLabel(match)
+                    ClaudeZoomSearchGroup {
+                        ForEach(remote) { match in
+                            Button {
+                                ClaudeHaptics.impact()
+                                pendingSearchThreadID = match.threadId
+                                isSearching = false
+                            } label: {
+                                remoteMatchLabel(match)
+                            }
+                            .buttonStyle(ClaudeSettingsRowButtonStyle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 12)
                     }
                 }
                 if codeStore.isSearchingThreads {
@@ -275,7 +277,7 @@ struct ClaudeCodeModeView: View {
                             .font(BoardFont.sans(13))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, ClaudeSettingsLayout.margin)
                     .padding(.top, 10)
                 }
             }
@@ -289,7 +291,7 @@ struct ClaudeCodeModeView: View {
 
     private func remoteMatchLabel(_ match: T3ThreadSearchMatch) -> some View {
         let session = codeStore.sessions.first { $0.id == match.threadId }
-        return HStack(spacing: 12) {
+        return HStack(spacing: 15) {
             (match.source == "user" ? ClaudeGlyph.user : ClaudeGlyph.sparkles).sized(ClaudeGlyph.Size.inline)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(ClaudePalette.secondaryInk)
@@ -306,8 +308,8 @@ struct ClaudeCodeModeView: View {
             }
             Spacer(minLength: 4)
         }
-        .padding(.horizontal, 9)
-        .frame(minHeight: 55)
+        .padding(.horizontal, ClaudeSettingsLayout.margin)
+        .frame(minHeight: ClaudeSettingsLayout.rowHeight)
         .contentShape(Rectangle())
     }
 
@@ -1426,7 +1428,8 @@ struct ClaudeCodeModeView: View {
     private func sessionRowLabel(
         _ session: CodeSessionSummary,
         projectsByID: [String: CodeProject]? = nil,
-        surfaceColor: Color = ClaudePalette.canvas
+        surfaceColor: Color = ClaudePalette.canvas,
+        isSearchResult: Bool = false
     ) -> some View {
         let project = projectFor(session, in: projectsByID)
         let treeStats = codeStore.workingTreeStats[session.cwd]
@@ -1451,7 +1454,8 @@ struct ClaudeCodeModeView: View {
             activityStartedAt: session.activityStartedAt,
             updatedAt: session.updatedAt,
             surfaceColor: surfaceColor,
-            colorScheme: colorScheme
+            colorScheme: colorScheme,
+            isSearchResult: isSearchResult
         )
         .equatable()
     }
@@ -1847,7 +1851,7 @@ struct ClaudeCodeModeView: View {
 
 
 /// 独立 Equatable 会话行视图：无关状态变化（主机状态、其它项目 diff 等）时跳过未变更行的 body 重算。
-private struct CodeSessionRowLabel: View, Equatable {
+struct CodeSessionRowLabel: View, Equatable {
     let title: String
     let engine: String
     let engineDriver: String?
@@ -1869,6 +1873,7 @@ private struct CodeSessionRowLabel: View, Equatable {
     let updatedAt: String
     let surfaceColor: Color
     let colorScheme: ColorScheme
+    var isSearchResult = false
 
     var body: some View {
         let isRunningRow = listStatus == "working" || listStatus == "preparing"
@@ -1974,10 +1979,10 @@ private struct CodeSessionRowLabel: View, Equatable {
                 }
             }
         }
-        .padding(.horizontal, surfaceColor == ClaudePalette.canvas ? 24 : 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 56)
-        .background(surfaceColor)
+        .padding(.horizontal, isSearchResult ? ClaudeSettingsLayout.margin : (surfaceColor == ClaudePalette.canvas ? 24 : 14))
+        .padding(.vertical, isSearchResult ? 8 : 10)
+        .frame(minHeight: isSearchResult ? ClaudeSettingsLayout.rowHeight : 56)
+        .background(isSearchResult ? Color.clear : surfaceColor)
         .overlay(alignment: .leading) {
             if isAttentionRow {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)

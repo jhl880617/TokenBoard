@@ -216,7 +216,18 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
             .onDisappear {
                 dockVisibility?.unregisterBackButton(backToken)
             }
-            .background(SheetHeaderTopInsetConfigurator(topInset: 28))
+            .appSheetNavigationInset()
+    }
+}
+
+enum AppSheetLayout {
+    static let headerTopInset: CGFloat = 28
+}
+
+extension View {
+    /// 仅用于系统导航栏。自定义顶栏直接使用 headerTopInset，二者不叠加。
+    func appSheetNavigationInset() -> some View {
+        background(SheetHeaderTopInsetConfigurator(topInset: AppSheetLayout.headerTopInset))
     }
 }
 

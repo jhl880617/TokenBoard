@@ -228,6 +228,7 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showsLinkPairing) {
             CodeLinkPairingSheet { _ in onPaired?() }
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .sheet(isPresented: $showsT3Pairing) {
             T3PairingSheet { onPaired?() }
@@ -238,6 +239,7 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showsSourcesSheet) {
             BalanceSourcesSheet(dashboardStore: store)
+                .presentationCornerRadius(ClaudeRadius.sheet)
         }
         .navigationDestination(item: $detailPeriod) { selectedPeriod in
             UsageView(store: store, initialPeriod: selectedPeriod)

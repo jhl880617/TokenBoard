@@ -3,6 +3,7 @@ import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+import ImageIO
 
 /// 为提交/推送等流式 RPC 申请后台保活窗口，降低锁屏或切后台时被系统立刻挂起断开的概率。
 private final class GitBackgroundTaskToken: @unchecked Sendable {
@@ -2529,20 +2530,29 @@ final class CodeStore {
         }
     }
 
-    /// 附件字节（图片预览用），优先内存和磁盘缓存，同一个附件只下一回。
-    func attachmentData(id: String) async -> Data? {
+    /// 旧版本的并发下载可能混入其他图片的字节，图片使用新缓存键重新取原件。
+    func attachmentData(id: String, image: CodeTimelineAttachment? = nil) async -> Data? {
         let source = diskCache
-        if let cached = attachmentCache[id] { return cached }
-        if let disk = await diskCache.loadAttachment(id: id) {
-            guard source === diskCache else { return nil }
-            attachmentCache[id] = disk
+        let key = image == nil ? id : "image-v2:" + id
+        func valid(_ data: Data) -> Bool {
+            guard let image else { return true }
+            if let size = image.sizeBytes, size > 0, size != data.count { return false }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  CGImageSourceGetCount(source) > 0 else { return false }
+            return CGImageSourceGetStatus(source) == .statusComplete
+        }
+        if let cached = attachmentCache[key], valid(cached) { return cached }
+        let disk = await source.loadAttachment(id: key)
+        guard source === diskCache, !Task.isCancelled else { return nil }
+        if let disk, valid(disk) {
+            attachmentCache[key] = disk
             return disk
         }
-        guard let data = try? await T3CodeBackend.shared.attachmentData(attachmentId: id) else { return nil }
-        guard source === diskCache else { return nil }
-        attachmentCache[id] = data
-        Task.detached(priority: .utility) { [diskCache] in
-            await diskCache.saveAttachment(id: id, data: data)
+        guard let data = try? await T3CodeBackend.shared.attachmentData(attachmentId: id),
+              source === diskCache, !Task.isCancelled, valid(data) else { return nil }
+        attachmentCache[key] = data
+        Task.detached(priority: .utility) {
+            await source.saveAttachment(id: key, data: data)
         }
         return data
     }

@@ -104,6 +104,7 @@ struct CodeMcpAppCard: View {
                     .ignoresSafeArea(edges: .bottom)
                     .navigationTitle(app.displayTitle)
                     .navigationBarTitleDisplayMode(.inline)
+                    .appSheetNavigationInset()
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { showsFullscreen = false }

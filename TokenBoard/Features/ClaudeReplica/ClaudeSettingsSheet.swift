@@ -109,7 +109,7 @@ struct ClaudeSettingsSheet: View {
             VStack(alignment: .leading, spacing: 0) {
                 identityCard
 
-                ClaudeSectionHeader(title: "账户", leading: 20, top: 26, bottom: 12)
+                ClaudeSettingsLayout.header("账户")
                 accountCard
                 if store.healthStatus?.ok != true, let reason = store.healthError, !reason.isEmpty {
                     Text(reason)
@@ -119,7 +119,7 @@ struct ClaudeSettingsSheet: View {
                         .padding(.top, 8)
                 }
 
-                ClaudeSectionHeader(title: "应用", leading: 20, top: 26, bottom: 12)
+                ClaudeSettingsLayout.header("应用")
                 appCard
                 Text(
                     linkOpenMode == .inAppBrowser
@@ -131,7 +131,7 @@ struct ClaudeSettingsSheet: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
 
-                ClaudeSectionHeader(title: "外观", leading: 20, top: 26, bottom: 12)
+                ClaudeSettingsLayout.header("外观")
                 appearanceCard
                 fontSizeCard
                     .padding(.top, 12)
@@ -141,7 +141,7 @@ struct ClaudeSettingsSheet: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, ClaudeSettingsLayout.margin)
             .padding(.top, 10)
             .padding(.bottom, 36)
         }
@@ -346,7 +346,7 @@ struct ClaudeSettingsSheet: View {
     }
 
     private var rowDivider: some View {
-        ClaudeDivider(leading: 58, trailing: 20)
+        ClaudeSettingsLayout.divider
     }
 
     @ViewBuilder
@@ -1811,21 +1811,33 @@ struct ClaudeChatChannelPage: View {
     }
 }
 
-private struct ClaudeSettingsRowContent<Trailing: View>: View {
+enum ClaudeSettingsLayout {
+    static let margin: CGFloat = 20
+    static let rowHeight: CGFloat = 54
+    static var divider: some View { ClaudeDivider(leading: 58, trailing: margin) }
+    static func header(_ title: String) -> some View {
+        ClaudeSectionHeader(title: title, leading: margin, top: 26, bottom: 12)
+    }
+}
+
+struct ClaudeSettingsRowContent<Trailing: View>: View {
     let icon: Image
     let title: String
     let tint: Color?
+    let iconTint: Color?
     let trailing: Trailing
 
     init(
         icon: Image,
         title: String,
         tint: Color? = nil,
+        iconTint: Color? = nil,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.icon = icon
         self.title = title
         self.tint = tint
+        self.iconTint = iconTint
         self.trailing = trailing()
     }
 
@@ -1835,7 +1847,7 @@ private struct ClaudeSettingsRowContent<Trailing: View>: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: ClaudeGlyph.Size.emphasis, height: ClaudeGlyph.Size.emphasis)
-                .foregroundStyle(tint ?? ClaudePalette.mutedInk)
+                .foregroundStyle(iconTint ?? tint ?? ClaudePalette.mutedInk)
                 .frame(width: 24)
                 .accessibilityHidden(true)
             Text(title)
@@ -1846,7 +1858,7 @@ private struct ClaudeSettingsRowContent<Trailing: View>: View {
         }
         .padding(.leading, 20)
         .padding(.trailing, 22)
-        .frame(height: 54)
+        .frame(height: ClaudeSettingsLayout.rowHeight)
         .contentShape(Rectangle())
     }
 }

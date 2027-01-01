@@ -1520,6 +1520,7 @@ private struct CodePromptStashSheet: View {
             .background(ClaudePalette.canvas)
             .navigationTitle("提示词暂存箱")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

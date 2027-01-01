@@ -698,6 +698,7 @@ private struct ModelPriceEditorSheet: View {
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle(draft.isNew ? "设置模型价格" : "编辑模型价格")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "取消编辑") {

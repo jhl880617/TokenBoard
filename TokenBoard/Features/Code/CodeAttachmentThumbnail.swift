@@ -307,6 +307,22 @@ struct NativeZoomableImageView: UIViewRepresentable {
 /// 兼容旧调用名的别名，统一复用原生 UIScrollView 画布。
 typealias ZoomableImageCanvas = NativeZoomableImageView
 
+private extension View {
+    // 玻璃的亮度会随照片变化，在玻璃上方保留固定衬底以保证白色前景可读。
+    func imageViewerControl() -> some View {
+        frame(width: 40, height: 40)
+            .background(.black.opacity(0.62), in: Circle())
+            .glassEffect(.regular.interactive(), in: .circle)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+    }
+
+    func imageViewerCaption() -> some View {
+        background(.black.opacity(0.62), in: Capsule())
+            .glassEffect(.regular, in: .capsule)
+    }
+}
+
 /// 全屏图片灯箱：UIKit 原生 UIScrollView 缩放 + iOS「照片」级下拉缩放淡出取消 + 分享/保存 + QuickLook 标记。
 struct FullscreenImageViewer: View {
     let image: UIImage
@@ -353,7 +369,7 @@ struct FullscreenImageViewer: View {
 
             if showsChrome && dismissProgress < 0.03 {
                 VStack {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 6) {
                         Button {
                             guard !isSavingPhoto else { return }
                             ClaudeHaptics.soft()
@@ -369,9 +385,7 @@ struct FullscreenImageViewer: View {
                                         .foregroundStyle(.white)
                                 }
                             }
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .contentShape(Circle())
+                            .imageViewerControl()
                         }
                         .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("保存到照片")
@@ -382,9 +396,7 @@ struct FullscreenImageViewer: View {
                         } label: {
                             ClaudeGlyph.share.sized(17)
                                 .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .glassEffect(.regular.interactive(), in: .circle)
-                                .contentShape(Circle())
+                                .imageViewerControl()
                         }
                         .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("分享或保存图片")
@@ -395,9 +407,7 @@ struct FullscreenImageViewer: View {
                         } label: {
                             ClaudeGlyph.compose.sized(17)
                                 .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .glassEffect(.regular.interactive(), in: .circle)
-                                .contentShape(Circle())
+                                .imageViewerControl()
                         }
                         .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("系统快速查看与标记")
@@ -408,6 +418,9 @@ struct FullscreenImageViewer: View {
                                 .foregroundStyle(.white.opacity(0.9))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .padding(.horizontal, 10)
+                                .frame(height: 40)
+                                .imageViewerCaption()
                         }
 
                         Spacer(minLength: 0)
@@ -418,9 +431,7 @@ struct FullscreenImageViewer: View {
                         } label: {
                             ClaudeGlyph.close.sized(16)
                                 .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .glassEffect(.regular.interactive(), in: .circle)
-                                .contentShape(Circle())
+                                .imageViewerControl()
                         }
                         .buttonStyle(.claudePressIcon)
                         .accessibilityLabel("关闭预览")
@@ -453,7 +464,7 @@ struct FullscreenImageViewer: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .glassEffect(.regular, in: .capsule)
+                    .imageViewerCaption()
                     .padding(.bottom, 34)
                 }
                 .transition(.opacity)
@@ -522,6 +533,7 @@ struct CodeAttachmentThumbnail: View {
     var onOpen: (UIImage) -> Void = { _ in }
 
     @State private var image: UIImage?
+    @State private var loadedID: String?
     @State private var failed = false
     @State private var reloadToken = 0
 
@@ -529,7 +541,7 @@ struct CodeAttachmentThumbnail: View {
 
     var body: some View {
         Group {
-            if let image {
+            if let image, loadedID == attachment.id {
                 Button {
                     ClaudeHaptics.impact()
                     onOpen(image)
@@ -592,13 +604,15 @@ struct CodeAttachmentThumbnail: View {
             }
         }
         .task(id: "\(attachment.id ?? "")-\(reloadToken)") {
-            guard image == nil, let id = attachment.id else { return }
-            guard let data = await store.attachmentData(id: id) else {
-                failed = true
-                return
-            }
-            image = UIImage(data: data)
-            if image == nil { failed = true }
+            guard image == nil || loadedID != attachment.id else { return }
+            image = nil
+            failed = false
+            guard let id = attachment.id else { failed = true; return }
+            let data = await store.attachmentData(id: id, image: attachment)
+            guard !Task.isCancelled else { return }
+            loadedID = id
+            image = data.flatMap { UIImage(data: $0) }
+            failed = image == nil
         }
     }
 }

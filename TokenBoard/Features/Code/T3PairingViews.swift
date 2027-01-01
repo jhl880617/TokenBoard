@@ -282,6 +282,7 @@ struct T3RouteEditorSheet: View {
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle(original == nil ? "添加线路" : "编辑线路")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "取消") { dismiss() }

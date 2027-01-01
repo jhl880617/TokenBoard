@@ -225,6 +225,7 @@ private struct ScheduleEditor: View {
             }
             .navigationTitle(original == nil ? "新建定时任务" : "编辑定时任务")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

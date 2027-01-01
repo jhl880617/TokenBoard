@@ -391,6 +391,7 @@ private struct CodeAddProjectSheet: View {
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle("新增项目")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "取消新增项目") {

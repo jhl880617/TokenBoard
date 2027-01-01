@@ -11,7 +11,7 @@ enum ClaudePalette {
     static let usageChartTrack = adaptive(0xE6E6E6, 0x353531)
     static let softCard = adaptive(0xF6F6F6, 0x262624)
     static let sidebar = adaptive(0xFFFFFF, 0x181817)
-    static let searchBackground = adaptive(0xF6F6F6, 0x212120)
+    static let searchBackground = groupedBackground
     static let searchField = adaptive(0xFAFAFA, 0x2D2D2B)
     static let searchFieldBorder = adaptive(0xE8E8E8, 0x41413D)
     static let surface = BoardTheme.card

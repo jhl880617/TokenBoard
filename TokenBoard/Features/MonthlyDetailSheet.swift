@@ -212,6 +212,7 @@ struct MonthlyDetailSheet: View {
             }
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "关闭月度明细") {

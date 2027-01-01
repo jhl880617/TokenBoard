@@ -923,6 +923,7 @@ struct CodeSessionView: View {
                     .background(ClaudePalette.canvas)
                     .navigationTitle("选择文本")
                     .navigationBarTitleDisplayMode(.inline)
+                    .appSheetNavigationInset()
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { selectingText = nil }
@@ -1490,6 +1491,7 @@ private struct CodeSubagentsSheet: View {
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .navigationTitle("子代理（\(subagents.count)）")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

@@ -180,7 +180,7 @@ struct ClaudeChatView: View {
         }
         .sheet(isPresented: $showsThinkingSheet) {
             ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
-                .presentationDetents([.height(385)])
+                .presentationDetents([.height(397)])
                 .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
@@ -195,6 +195,7 @@ struct ClaudeChatView: View {
                         .background(ClaudePalette.canvas)
                         .navigationTitle("选择文本")
                         .navigationBarTitleDisplayMode(.inline)
+                        .appSheetNavigationInset()
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("完成") { messageSheet = nil }
@@ -1566,6 +1567,7 @@ struct ClaudeActivitySheet<Content: View>: View {
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "关闭\(title)") { dismiss() }
@@ -1858,7 +1860,7 @@ private struct ClaudeThinkingEffortSheet: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 16)
+            .padding(.top, AppSheetLayout.headerTopInset)
             .padding(.bottom, 18)
 
             VStack(spacing: 0) {
@@ -1955,6 +1957,7 @@ private struct ClaudeIncognitoInfoSheet: View {
             .background(ClaudePalette.canvas.ignoresSafeArea())
             .navigationTitle("无痕模式")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     ClaudeToolbarCloseButton(accessibilityLabel: "关闭说明") {
@@ -1963,7 +1966,7 @@ private struct ClaudeIncognitoInfoSheet: View {
                 }
             }
         }
-        .presentationDetents([.height(370)])
+        .presentationDetents([.height(398)])
         .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.canvas)

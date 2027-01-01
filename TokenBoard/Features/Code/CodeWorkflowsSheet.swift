@@ -87,6 +87,7 @@ struct CodeWorkflowsSheet: View {
             }
             .navigationTitle("工作流")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
@@ -349,6 +350,7 @@ struct CodeWorkflowsSheet: View {
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
             .navigationTitle("工作流详情")
             .navigationBarTitleDisplayMode(.inline)
+            .appSheetNavigationInset()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { selectedRunID = nil }

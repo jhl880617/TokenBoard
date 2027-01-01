@@ -82,7 +82,7 @@ struct CodeSnoozeCustomSheet: View {
                 .accessibilityLabel("确认推迟")
             }
             .padding(.horizontal, 20)
-            .padding(.top, 18)
+            .padding(.top, AppSheetLayout.headerTopInset)
 
             Picker("模式", selection: $mode) {
                 ForEach(Mode.allCases) { item in
@@ -148,7 +148,7 @@ struct CodeSnoozeCustomSheet: View {
             Spacer(minLength: 8)
         }
         .background(ClaudePalette.groupedBackground.ignoresSafeArea())
-        .presentationDetents([.height(360)])
+        .presentationDetents([.height(370)])
         .presentationCornerRadius(ClaudeRadius.sheet)
         .presentationDragIndicator(.visible)
         .presentationBackground(ClaudePalette.groupedBackground)

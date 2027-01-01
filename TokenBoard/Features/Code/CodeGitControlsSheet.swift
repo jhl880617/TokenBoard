@@ -204,7 +204,6 @@ struct CodeGitControlsSheet: View {
                     .claudeCard()
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 14)
                 .padding(.bottom, 28)
             }
             .background(ClaudePalette.groupedBackground.ignoresSafeArea())
@@ -213,6 +212,7 @@ struct CodeGitControlsSheet: View {
                     CodeActionLoadingOverlay(statusText: progress, topPadding: 14)
                 }
             }
+            .appSheetNavigationInset()
             .navigationDestination(isPresented: $showsBranches) {
                 CodeGitBranchesView(store: store)
             }

@@ -132,6 +132,53 @@ private struct SettingsSheetPresentedFixture: View {
     }
 }
 
+private struct SearchSheetFixture: View {
+    @State private var query = ""
+    @Environment(\.colorScheme) private var colorScheme
+    var code = false
+
+    var body: some View {
+        ClaudeZoomSearchContent(query: $query, placeholder: code ? "搜索会话、工作区或分支" : "搜索会话和项目") {
+            VStack(alignment: .leading, spacing: 0) {
+                ClaudeZoomSearchSection(title: code ? "最近会话" : "最近使用")
+                ClaudeZoomSearchGroup(hasLeadingIcon: !code) {
+                    ForEach(1...3, id: \.self) { index in
+                        if code {
+                            CodeSessionRowLabel(
+                                title: "示例会话 \(index)", engine: "codex", engineDriver: nil,
+                                listStatus: "idle", unread: false, isRegeneratingTitle: false,
+                                errorText: nil, draftPreview: nil, project: nil, projectDisplayName: "示例项目",
+                                gitBranch: "main", addedLines: 0, removedLines: 0, subagentCount: 0,
+                                runningSubagentCount: 0, isPinned: false, isSnoozed: false,
+                                activityStartedAt: nil, updatedAt: "", surfaceColor: .clear,
+                                colorScheme: colorScheme, isSearchResult: true
+                            )
+                        } else {
+                            ClaudeSettingsRowContent(icon: ClaudeGlyph.chat.image, title: "示例会话 \(index)") {}
+                        }
+                    }
+                }
+            }
+        }
+        .background(ClaudePalette.searchBackground)
+        .clipShape(RoundedRectangle(cornerRadius: ClaudeRadius.sheet, style: .continuous))
+        .background(Color.black.opacity(0.2).ignoresSafeArea())
+    }
+}
+
+private struct ImageViewerFixture: View {
+    let background: UIColor
+
+    var body: some View {
+        let size = CGSize(width: 375, height: 812)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            background.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        FullscreenImageViewer(image: image, title: "图片-示例.jpg", onDismiss: {})
+    }
+}
+
 private struct DockBarFixture: View {
     @State private var selected: ClaudeDockTab = .usage
 
@@ -158,6 +205,10 @@ func simlessFixtures(_ r: SimlessRegistry) {
     r.add("用量首页") { DashboardFixture() }
     r.add("用量详情") { UsageDetailFixture() }
     r.add("设置") { SettingsFixture() }
+    r.add("搜索弹窗") { SearchSheetFixture() }
+    r.add("编程搜索") { SearchSheetFixture(code: true) }
+    r.add("图片白底") { ImageViewerFixture(background: .white) }
+    r.add("图片黑底") { ImageViewerFixture(background: .black) }
     r.add("设置弹窗") { SettingsSheetPresentedFixture() }
     r.add("底栏") { DockBarFixture() }
     r.add("聊天") { ChatFixture() }
