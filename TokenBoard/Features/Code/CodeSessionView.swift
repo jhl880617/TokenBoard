@@ -341,13 +341,6 @@ struct CodeSessionView: View {
             await observeSearch(needle: trimmedSearchQuery, proxy: proxy)
         }
         .padding(.top, -topInset)
-        // 顺序很重要：先上移，再挂遮罩和背景，这样遮罩铺满对话区且无硬切边，顶部栏保持清晰可返回。
-        .overlay {
-            if store.isRunningGitAction {
-                CodeActionScrim()
-                    .animation(ClaudeMotion.snappy, value: store.isRunningGitAction)
-            }
-        }
         .overlay(alignment: .top) {
             ClaudeTopHeaderBackdrop(topInset: topInset)
         }
@@ -360,14 +353,6 @@ struct CodeSessionView: View {
                     .padding(.top, ClaudeTranscriptLayout.toolbarHeight)
                     .padding(.horizontal, 16)
                     .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .overlay(alignment: .top) {
-            if let statusText = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
-                let isBusy = store.isRunningGitAction
-                CodeActionStatusPill(statusText: statusText, isBusy: isBusy)
-                    .padding(.top, showsSearchBar ? 108 : 54)
-                    .padding(.horizontal, 20)
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
@@ -723,6 +708,16 @@ struct CodeSessionView: View {
 
     var body: some View {
         chatWithPreviews
+            // 顶栏、消息和底部输入区共同位于遮罩下方，完成提示不拦截触摸。
+            .overlay(alignment: .top) {
+                if let text = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
+                    CodeActionLoadingOverlay(
+                        statusText: text,
+                        topPadding: ClaudeTranscriptLayout.toolbarHeight * (showsSearchBar ? 2 : 1),
+                        isBusy: store.isRunningGitAction
+                    )
+                }
+            }
             .statusBarHidden(false)
     }
 
@@ -1231,6 +1226,8 @@ struct CodeSessionView: View {
 
                     Button {
                         ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        isSearchFocused = false
                         quickCommitMessageDraft = ""
                         showsQuickCommitPushAlert = true
                     } label: {

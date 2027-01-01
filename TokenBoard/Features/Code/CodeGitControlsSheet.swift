@@ -5,7 +5,7 @@ struct CodeActionScrim: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        (colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.22))
+        (colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.29))
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .transition(.opacity)
@@ -20,22 +20,24 @@ struct CodeActionStatusPill: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: isBusy ? 12 : 8) {
             if isBusy {
                 ProgressView()
-                    .controlSize(.small)
+                    .controlSize(.regular)
             } else {
                 ClaudeGlyph.selectedCircle
                     .sized(ClaudeGlyph.Size.inline)
                     .foregroundStyle(ClaudePalette.statusGreen)
             }
             Text(statusText)
-                .font(BoardFont.sans(13, weight: .medium))
+                .multilineTextAlignment(.center)
+                .font(BoardFont.sans(isBusy ? 16 : 13, weight: .medium))
                 .foregroundStyle(ClaudePalette.ink)
                 .lineLimit(2)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, isBusy ? 20 : 14)
+        .padding(.vertical, isBusy ? 12 : 9)
+        .frame(minHeight: isBusy ? 46 : nil)
         .background(ClaudePalette.surface, in: Capsule())
         .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)

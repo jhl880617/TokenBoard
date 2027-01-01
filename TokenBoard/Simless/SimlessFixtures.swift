@@ -80,11 +80,6 @@ private struct GitOverlayFixture: View {
         }
         .contentMargins(.top, ClaudeTranscriptLayout.contentTop(topInset: topInset), for: .scrollContent)
         .padding(.top, -topInset)
-        .overlay {
-            if store.isRunningGitAction {
-                CodeActionScrim()
-            }
-        }
         .overlay(alignment: .top) {
             ClaudeTopHeaderBackdrop(topInset: topInset)
         }
@@ -108,9 +103,7 @@ private struct GitOverlayFixture: View {
         }
         .overlay(alignment: .top) {
             if let text = store.gitActionProgress {
-                CodeActionStatusPill(statusText: text, isBusy: true)
-                    .padding(.top, 54)
-                    .padding(.horizontal, 20)
+                CodeActionLoadingOverlay(statusText: text, topPadding: ClaudeTranscriptLayout.toolbarHeight)
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
