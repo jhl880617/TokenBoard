@@ -12,12 +12,39 @@ struct ClaudeReplicaRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum RootPane: Hashable {
+        case chat
+        case code
+        case usage
+        case projects
+        case directProject(String)
+    }
+
+    private enum ChatStackRoute: Hashable {
+        case recent
+        case conversation
+    }
+
+    private enum ProjectsStackRoute: Hashable {
+        case project(String)
+        case conversation
+    }
+
+    private enum DirectProjectRoute: Hashable {
+        case conversation
+    }
+
     @State private var sidebarMotion = ClaudeSidebarMotion()
     @State private var isClosingSidebarForNavigation = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @State private var handledStartupFocus = false
     @State private var debugPreviewPath: String?
-    @State private var returnMotion = ClaudeReturnMotion()
+    @State private var activeRootPane: RootPane = .chat
+    @State private var chatNavPath: [ChatStackRoute] = []
+    @State private var projectsNavPath: [ProjectsStackRoute] = []
+    @State private var directProjectNavPath: [DirectProjectRoute] = []
+    @State private var codeNavPath: [String] = []
+    @State private var isSyncingNavigation = false
     @State private var recentFilter: ClaudeSessionFilter = .all
     @State private var selectingRecent = false
     @State private var isProjectSearching = false
@@ -38,7 +65,6 @@ struct ClaudeReplicaRootView: View {
     @State private var dockMenuTab: ClaudeDockTab?
     @State private var dockSelectionTriggers: [ClaudeDockTab: Int] = [:]
     @State private var dockBarVisualHeight: CGFloat = 0
-    @State private var codeSessionReturnStack: [String] = []
     @AppStorage(ClaudeDockTab.orderPreferenceKey) private var dockTabOrderRaw = ClaudeDockTab.defaultOrderRaw
     @AppStorage(ClaudeDockTab.hiddenPreferenceKey) private var dockHiddenTabsRaw = ""
     @AppStorage(ClaudeFeaturePreference.startPageKey) private var startPageRaw = ClaudeStartPage.chat.rawValue
@@ -151,9 +177,7 @@ struct ClaudeReplicaRootView: View {
         .onChange(of: connectionStage) { _, _ in dismissedLANNotice = false }
         .sheet(item: $store.projectEditor) { request in
             ClaudeProjectEditorSheet(store: store, request: request) { project in
-                pushPage {
-                    store.mode = .project(project.id, fromList: true)
-                }
+                store.mode = .project(project.id, fromList: true)
             }
                 .environment(\.colorScheme, colorScheme)
                 .tokenBoardSheet(detents: [.medium, .large], dragIndicator: .hidden, background: ClaudePalette.canvas)
@@ -258,11 +282,78 @@ struct ClaudeReplicaRootView: View {
         .onChange(of: store.mode) { oldMode, newMode in
             handleModeChange(from: oldMode, to: newMode)
         }
+        .onChange(of: store.returnPage) { _, _ in
+            guard !isSyncingNavigation else { return }
+            syncNavigationFromStore(animated: true)
+        }
+        .onChange(of: chatNavPath) { _, newPath in
+            guard !isSyncingNavigation, activeRootPane == .chat else { return }
+            isSyncingNavigation = true
+            defer { isSyncingNavigation = false }
+            if newPath.contains(.conversation) {
+                store.returnPage = .recent
+                store.mode = .chat
+            } else if newPath.contains(.recent) {
+                store.returnPage = nil
+                store.mode = .recent
+            } else {
+                store.returnPage = nil
+                store.mode = .chat
+            }
+        }
+        .onChange(of: projectsNavPath) { _, newPath in
+            guard !isSyncingNavigation, activeRootPane == .projects else { return }
+            isSyncingNavigation = true
+            defer { isSyncingNavigation = false }
+            let projectID = newPath.compactMap { route -> String? in
+                if case .project(let id) = route { return id }
+                return nil
+            }.last
+            if newPath.contains(.conversation), let projectID {
+                store.returnPage = .project(projectID, fromList: true)
+                store.mode = .chat
+            } else if let projectID {
+                store.returnPage = nil
+                store.mode = .project(projectID, fromList: true)
+            } else {
+                store.returnPage = nil
+                store.mode = .projects
+            }
+        }
+        .onChange(of: directProjectNavPath) { _, newPath in
+            guard !isSyncingNavigation, case .directProject(let projectID) = activeRootPane else { return }
+            isSyncingNavigation = true
+            defer { isSyncingNavigation = false }
+            if newPath.contains(.conversation) {
+                store.returnPage = .project(projectID, fromList: false)
+                store.mode = .chat
+            } else {
+                store.returnPage = nil
+                store.mode = .project(projectID, fromList: false)
+            }
+        }
+        .onChange(of: codeNavPath) { oldPath, newPath in
+            guard !isSyncingNavigation, activeRootPane == .code else { return }
+            isSyncingNavigation = true
+            if let last = newPath.last {
+                store.mode = .codeSession(last)
+            } else {
+                store.mode = .code
+            }
+            isSyncingNavigation = false
+            if !oldPath.isEmpty && newPath.isEmpty {
+                Task { @MainActor in
+                    guard codeNavPath.isEmpty else { return }
+                    codeStore.leaveSession()
+                }
+            }
+        }
         .onChange(of: dockHiddenTabsRaw) { _, _ in
             ensureVisibleDockTab()
         }
         .onAppear {
             ensureVisibleDockTab()
+            syncNavigationFromStore(animated: false)
         }
     }
 
@@ -336,17 +427,20 @@ struct ClaudeReplicaRootView: View {
             store.mode = .codeSession(sid)
         }
         #endif
+        syncNavigationFromStore(animated: false)
     }
 
     private func handleModeChange(from oldMode: ClaudeReplicaMode, to newMode: ClaudeReplicaMode) {
         if let tab = newMode.dockTab {
             lastUsedDockTabRaw = tab.rawValue
         }
+        if !isSyncingNavigation {
+            syncNavigationFromStore(animated: true)
+        }
         if oldMode.codeSessionID != nil && newMode.codeSessionID == nil {
-            codeSessionReturnStack.removeAll()
             // 延后一拍清理会话状态，避免在 CodeSessionView 卸载同一帧同步触发二次重绘与卡顿。
             Task { @MainActor in
-                guard store.mode.codeSessionID == nil else { return }
+                guard store.mode.codeSessionID == nil, codeNavPath.isEmpty else { return }
                 codeStore.leaveSession()
             }
         }
@@ -355,10 +449,79 @@ struct ClaudeReplicaRootView: View {
         }
     }
 
+    private func syncNavigationFromStore(animated: Bool) {
+        let target: (
+            root: RootPane,
+            chat: [ChatStackRoute],
+            projects: [ProjectsStackRoute],
+            direct: [DirectProjectRoute],
+            code: [String]?
+        ) = switch (store.mode, store.returnPage) {
+        case (.chat, .recent):
+            (.chat, [.recent, .conversation], [], [], nil)
+        case (.chat, .project(let id, fromList: true)):
+            (.projects, [], [.project(id), .conversation], [], nil)
+        case (.chat, .project(let id, fromList: false)):
+            (.directProject(id), [], [], [.conversation], nil)
+        case (.chat, _):
+            (.chat, [], [], [], nil)
+        case (.recent, _):
+            (.chat, [.recent], [], [], nil)
+        case (.projects, _):
+            (.projects, [], [], [], nil)
+        case (.project(let id, fromList: true), _):
+            (.projects, [], [.project(id)], [], nil)
+        case (.project(let id, fromList: false), _):
+            (.directProject(id), [], [], [], nil)
+        case (.code, _):
+            (.code, [], [], [], [])
+        case (.codeSession(let sid), _):
+            if activeRootPane == .code, codeNavPath.last == sid {
+                (.code, [], [], [], codeNavPath)
+            } else if activeRootPane == .code, !codeNavPath.isEmpty {
+                (.code, [], [], [], codeNavPath + [sid])
+            } else {
+                (.code, [], [], [], [sid])
+            }
+        case (.usage, _):
+            (.usage, [], [], [], nil)
+        }
+
+        let targetCode = target.code ?? []
+        if activeRootPane == target.root
+            && chatNavPath == target.chat
+            && projectsNavPath == target.projects
+            && directProjectNavPath == target.direct
+            && codeNavPath == targetCode {
+            return
+        }
+
+        let applyChanges = {
+            isSyncingNavigation = true
+            defer { isSyncingNavigation = false }
+            if activeRootPane != target.root {
+                activeRootPane = target.root
+            }
+            if chatNavPath != target.chat { chatNavPath = target.chat }
+            if projectsNavPath != target.projects { projectsNavPath = target.projects }
+            if directProjectNavPath != target.direct { directProjectNavPath = target.direct }
+            if codeNavPath != targetCode { codeNavPath = targetCode }
+        }
+
+        let switchingRoot = activeRootPane != target.root
+        if !animated || switchingRoot || reduceMotion {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx, applyChanges)
+        } else {
+            applyChanges()
+        }
+    }
+
     private func ensureVisibleDockTab() {
         let visible = visibleDockTabs
         guard let currentTab = store.mode.dockTab, !visible.contains(currentTab) else { return }
-        if store.mode.codeSessionID != nil {
+        if store.mode.codeSessionID != nil || !codeNavPath.isEmpty {
             codeStore.leaveSession()
         }
         store.returnPage = nil
@@ -468,51 +631,92 @@ struct ClaudeReplicaRootView: View {
     }
 
     @ViewBuilder
-    private func mainPane(
-        page: ClaudeReplicaMode,
-        width: CGFloat,
-        topInset: CGFloat,
-        usesSharedConversationControls: Bool
-    ) -> some View {
-        switch page {
+    private func activeRootView(topInset: CGFloat) -> some View {
+        switch activeRootPane {
         case .chat:
-            ClaudeChatView(
-                store: store,
-                isComposerFocused: $isComposerFocused,
-                topInset: topInset,
-                onOpenSidebar: { setSidebar(open: true, feedback: true) },
-                onGoBack: { returnByButton(width: width) },
-                usesSharedConversationControls: usesSharedConversationControls
-            )
-            .id(store.conversationVisit)
+            NavigationStack(path: $chatNavPath) {
+                Group {
+                    if chatNavPath.contains(.conversation) {
+                        ClaudePalette.canvas.ignoresSafeArea()
+                    } else {
+                        ClaudeChatView(
+                            store: store,
+                            isComposerFocused: $isComposerFocused,
+                            topInset: topInset,
+                            onOpenSidebar: { setSidebar(open: true, feedback: true) },
+                            onGoBack: {},
+                            isPushed: false
+                        )
+                        .id(store.conversationVisit)
+                    }
+                }
+                .navigationDestination(for: ChatStackRoute.self) { route in
+                    switch route {
+                    case .recent:
+                        ClaudeBrowseView(
+                            store: store,
+                            page: .recent,
+                            push: { action in action() },
+                            openSidebar: { setSidebar(open: true, feedback: true) },
+                            goBack: {
+                                if !chatNavPath.isEmpty { chatNavPath.removeLast() }
+                            },
+                            sessionFilter: $recentFilter,
+                            selecting: $selectingRecent,
+                            isProjectSearching: $isProjectSearching
+                        )
+                    case .conversation:
+                        ClaudeChatView(
+                            store: store,
+                            isComposerFocused: $isComposerFocused,
+                            topInset: topInset,
+                            onOpenSidebar: { setSidebar(open: true, feedback: true) },
+                            onGoBack: {
+                                if !chatNavPath.isEmpty { chatNavPath.removeLast() }
+                            },
+                            isPushed: true
+                        )
+                        .id(store.conversationVisit)
+                    }
+                }
+            }
+
         case .code:
-            ClaudeCodeModeView(
-                store: store,
-                codeStore: codeStore,
-                isSearching: $isCodeSearching,
-                onOpenSidebar: { setSidebar(open: true, feedback: true) },
-                onOpenSession: { sid in
-                    codeStore.prepareSessionCache(sid)
-                    pushPage { store.mode = .codeSession(sid) }
-                },
-                onOpenConnectors: { showSettings(.connectors) },
-                showsLANNotice: T3Settings.isConfigured && !T3Settings.hasRemoteRoute && !dismissedLANNotice,
-                onDismissLANNotice: { dismissedLANNotice = true }
-            )
-        case .codeSession(let sid):
-            CodeSessionView(
-                store: codeStore,
-                sessionID: sid,
-                goBack: { returnByButton(width: width) },
-                onOpenSession: { newID in
-                    guard newID != sid else { return }
-                    codeSessionReturnStack.append(sid)
-                    codeStore.prepareSessionCache(newID)
-                    pushPage { store.mode = .codeSession(newID) }
-                },
-                topInset: topInset,
-                waitForPushTransition: { await returnMotion.waitForPushIfNeeded() }
-            )
+            NavigationStack(path: $codeNavPath) {
+                ClaudeCodeModeView(
+                    store: store,
+                    codeStore: codeStore,
+                    isSearching: $isCodeSearching,
+                    onOpenSidebar: { setSidebar(open: true, feedback: true) },
+                    onOpenSession: { sid in
+                        codeStore.prepareSessionCache(sid)
+                        if codeNavPath.last != sid {
+                            codeNavPath.append(sid)
+                        }
+                    },
+                    onOpenConnectors: { showSettings(.connectors) },
+                    showsLANNotice: T3Settings.isConfigured && !T3Settings.hasRemoteRoute && !dismissedLANNotice,
+                    onDismissLANNotice: { dismissedLANNotice = true }
+                )
+                .navigationDestination(for: String.self) { sid in
+                    CodeSessionView(
+                        store: codeStore,
+                        sessionID: sid,
+                        goBack: {
+                            if !codeNavPath.isEmpty { codeNavPath.removeLast() }
+                        },
+                        onOpenSession: { newID in
+                            guard newID != sid else { return }
+                            codeStore.prepareSessionCache(newID)
+                            if codeNavPath.last != newID {
+                                codeNavPath.append(newID)
+                            }
+                        },
+                        topInset: topInset
+                    )
+                }
+            }
+
         case .usage:
             DashboardView(
                 store: dashboardStore, stage: dashboardStore.usesGatewayRepository ? connectionStage : nil,
@@ -524,32 +728,94 @@ struct ClaudeReplicaRootView: View {
                 onOpenSidebar: { setSidebar(open: true, feedback: true) }
             )
             .environment(\.claudeDockVisibility, usageDockVisibility)
-        case .recent, .projects, .project:
-            ClaudeBrowseView(
-                store: store,
-                page: page,
-                push: pushPage,
-                openSidebar: { setSidebar(open: true, feedback: true) },
-                goBack: { returnByButton(width: width) },
-                sessionFilter: $recentFilter,
-                selecting: $selectingRecent,
-                isProjectSearching: $isProjectSearching
-            )
 
+        case .projects:
+            NavigationStack(path: $projectsNavPath) {
+                ClaudeBrowseView(
+                    store: store,
+                    page: .projects,
+                    push: { action in action() },
+                    openSidebar: { setSidebar(open: true, feedback: true) },
+                    goBack: {},
+                    sessionFilter: $recentFilter,
+                    selecting: $selectingRecent,
+                    isProjectSearching: $isProjectSearching
+                )
+                .navigationDestination(for: ProjectsStackRoute.self) { route in
+                    switch route {
+                    case .project(let id):
+                        ClaudeBrowseView(
+                            store: store,
+                            page: .project(id, fromList: true),
+                            push: { action in action() },
+                            openSidebar: { setSidebar(open: true, feedback: true) },
+                            goBack: {
+                                if !projectsNavPath.isEmpty { projectsNavPath.removeLast() }
+                            },
+                            sessionFilter: $recentFilter,
+                            selecting: $selectingRecent,
+                            isProjectSearching: $isProjectSearching
+                        )
+                    case .conversation:
+                        ClaudeChatView(
+                            store: store,
+                            isComposerFocused: $isComposerFocused,
+                            topInset: topInset,
+                            onOpenSidebar: { setSidebar(open: true, feedback: true) },
+                            onGoBack: {
+                                if !projectsNavPath.isEmpty { projectsNavPath.removeLast() }
+                            },
+                            isPushed: true
+                        )
+                        .id(store.conversationVisit)
+                    }
+                }
+            }
+
+        case .directProject(let projectID):
+            NavigationStack(path: $directProjectNavPath) {
+                ClaudeBrowseView(
+                    store: store,
+                    page: .project(projectID, fromList: false),
+                    push: { action in action() },
+                    openSidebar: { setSidebar(open: true, feedback: true) },
+                    goBack: {},
+                    sessionFilter: $recentFilter,
+                    selecting: $selectingRecent,
+                    isProjectSearching: $isProjectSearching
+                )
+                .navigationDestination(for: DirectProjectRoute.self) { route in
+                    switch route {
+                    case .conversation:
+                        ClaudeChatView(
+                            store: store,
+                            isComposerFocused: $isComposerFocused,
+                            topInset: topInset,
+                            onOpenSidebar: { setSidebar(open: true, feedback: true) },
+                            onGoBack: {
+                                if !directProjectNavPath.isEmpty { directProjectNavPath.removeLast() }
+                            },
+                            isPushed: true
+                        )
+                        .id(store.conversationVisit)
+                    }
+                }
+            }
         }
     }
 
-    private func showsDock(for page: ClaudeReplicaMode) -> Bool {
-        if case .project(_, fromList: true) = store.mode { return false }
-        let isRootTab: Bool = switch page {
-        case .chat: store.returnPage == nil
-        case .projects, .code: true
+    private var isAtRootPane: Bool {
+        switch activeRootPane {
+        case .chat: chatNavPath.isEmpty
+        case .projects: projectsNavPath.isEmpty
+        case .directProject: directProjectNavPath.isEmpty
+        case .code: codeNavPath.isEmpty
         case .usage: !usageDockVisibility.hasActiveSubpage
-        case .recent: false
-        case .project(_, let fromList): !fromList
-        case .codeSession: false
         }
-        return isRootTab && !isComposerFocused && !selectingRecent && !isProjectSearching && !isCodeSearching
+    }
+
+    private var showsDock: Bool {
+        isAtRootPane && !isComposerFocused && !selectingRecent && !isProjectSearching && !isCodeSearching
     }
 
     private func bottomDockBar(bottomInset: CGFloat, extendsTopFade: Bool) -> some View {
@@ -594,7 +860,6 @@ struct ClaudeReplicaRootView: View {
         isComposerFocused = false
         isProjectSearching = false
         isCodeSearching = false
-        codeSessionReturnStack.removeAll()
         store.returnPage = nil
         if store.mode != tab.rootMode {
             withAnimation(reduceMotion ? nil : ClaudeMotion.standard) {
@@ -741,46 +1006,6 @@ struct ClaudeReplicaRootView: View {
         action()
     }
 
-    private func pushPage(_ action: () -> Void) {
-        guard !returnMotion.isPushing, !returnMotion.isSettling else { return }
-        returnMotion.beginPush()
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.3), completionCriteria: .logicallyComplete) {
-            action()
-        } completion: {
-            returnMotion.endPush()
-        }
-    }
-
-    private var returnDestination: ClaudeReplicaMode? {
-        switch store.mode {
-        case .chat: store.returnPage
-        case .recent: .chat
-        case .project(_, fromList: true): .projects
-        case .codeSession: codeSessionReturnStack.last.map { .codeSession($0) } ?? .code
-        default: nil
-        }
-    }
-
-    private struct PageStackEntry: Identifiable, Hashable {
-        let depth: Int
-        let mode: ClaudeReplicaMode
-
-        var id: Self { self }
-    }
-
-    private var pageStack: [PageStackEntry] {
-        var modes = [store.mode]
-        if let parent = returnDestination {
-            modes.insert(parent, at: 0)
-            if case .project(_, fromList: true) = parent {
-                modes.insert(.projects, at: 0)
-            } else if parent == .recent {
-                modes.insert(.chat, at: 0)
-            }
-        }
-        return modes.enumerated().map { PageStackEntry(depth: $0.offset, mode: $0.element) }
-    }
-
     private func closeSidebarAndNavigate(_ action: @escaping () -> Void) {
         guard !isClosingSidebarForNavigation else { return }
         isClosingSidebarForNavigation = true
@@ -834,6 +1059,7 @@ struct ClaudeReplicaRootView: View {
             instant.disablesAnimations = true
             withTransaction(instant) {
                 action()
+                syncNavigationFromStore(animated: false)
             }
         }
         sidebarMotion.targetOpen = open
@@ -864,9 +1090,6 @@ struct ClaudeReplicaRootView: View {
         GeometryReader { geo in
             let viewportWidth = geo.size.width
             let sidebarWidth = viewportWidth * 0.762
-            let chatFromRecent = store.mode == .chat && store.returnPage == .recent
-            let usesSharedConversationControls = chatFromRecent &&
-                (store.activeSessionId != nil || !store.messages.isEmpty)
 
             ZStack(alignment: .leading) {
                 ClaudePalette.canvas.ignoresSafeArea()
@@ -895,10 +1118,7 @@ struct ClaudeReplicaRootView: View {
                     activeWhenOpen: true
                 ))
 
-                pageLayers(
-                    viewportWidth: viewportWidth, insets: geo.safeAreaInsets,
-                    chatFromRecent: chatFromRecent, usesSharedConversationControls: usesSharedConversationControls
-                )
+                pageLayers(viewportWidth: viewportWidth, insets: geo.safeAreaInsets)
                     .frame(width: viewportWidth)
                     .frame(maxHeight: .infinity)
                     .overlay(alignment: .bottomLeading) {
@@ -907,37 +1127,12 @@ struct ClaudeReplicaRootView: View {
                                 .transition(.familyTray(anchor: .bottom))
                         }
                     }
-                    .overlay(alignment: .topTrailing) {
-                        if usesSharedConversationControls || (store.mode == .recent && !selectingRecent) {
-                            ClaudeReturnAccessory(
-                                motion: returnMotion,
-                                width: viewportWidth,
-                                store: store,
-                                isConversation: usesSharedConversationControls,
-                                filter: $recentFilter,
-                                isSelecting: $selectingRecent
-                            )
-                        }
-                    }
                     .modifier(ClaudeSidebarMainPaneAccessibility(
                         motion: sidebarMotion,
                         isOpen: store.isSidebarOpen
                     ))
                     .contentShape(Rectangle())
-                    .gesture(pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth))
-                    .background {
-                        if store.mode.codeSessionID != nil {
-                            ClaudeCodePagePan(
-                                enabled: true,
-                                canBegin: {
-                                    !sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
-                                        && !returnMotion.isSettling
-                                        && !returnMotion.isPushing
-                                },
-                                update: pagePan(viewportWidth: viewportWidth, sidebarWidth: sidebarWidth).update
-                            )
-                        }
-                    }
+                    .gesture(pagePan(sidebarWidth: sidebarWidth))
                     .overlay {
                         Color.clear
                             .contentShape(Rectangle())
@@ -951,7 +1146,6 @@ struct ClaudeReplicaRootView: View {
                             ))
                     }
                     .allowsHitTesting(!isClosingSidebarForNavigation)
-                    .modifier(ClaudeReturnHitTesting(motion: returnMotion))
                     .modifier(ClaudeSidebarPaneTransform(
                         motion: sidebarMotion,
                         isOpen: store.isSidebarOpen,
@@ -965,8 +1159,6 @@ struct ClaudeReplicaRootView: View {
                     enabled: !isClosingSidebarForNavigation,
                     canBegin: {
                         sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
-                            && !returnMotion.isSettling
-                            && !returnMotion.isPushing
                     }
                 ) { deltaX, velocityX, state in
                     handleSidebarClosePan(deltaX: deltaX, velocityX: velocityX, state: state, sidebarWidth: sidebarWidth)
@@ -977,158 +1169,54 @@ struct ClaudeReplicaRootView: View {
         }
     }
 
-    private func pageLayers(viewportWidth: CGFloat, insets: EdgeInsets,
-                            chatFromRecent: Bool, usesSharedConversationControls: Bool) -> some View {
-        let stack = pageStack
-        return ZStack {
-            if let rootEntry = stack.first {
-                let rootPage = rootEntry.mode
-                let rootIsFront = stack.count == 1
-                let rootIsBehindFront = stack.count == 2
-                // 3 层栈（如 .chat -> .recent -> .chat）中底层 .chat 完全被不透明的 .recent 遮挡，
-                // 避免同时挂载两个 ClaudeChatView 争抢焦点与消息状态。
-                let hidesOccludedDuplicateChat = stack.count >= 3 && rootPage == .chat && store.mode == .chat
-                ZStack(alignment: .bottom) {
-                    if hidesOccludedDuplicateChat {
-                        ClaudePalette.canvas.ignoresSafeArea()
-                    } else {
-                        mainPane(page: rootPage, width: viewportWidth, topInset: insets.top,
-                                 usesSharedConversationControls: rootIsFront && usesSharedConversationControls)
-                            .id(rootPage)
-                            .transition(.opacity)
-                    }
+    private func pageLayers(viewportWidth: CGFloat, insets: EdgeInsets) -> some View {
+        let dockVisible = showsDock
+        let isChatRoot = activeRootPane == .chat
+        let fallbackDockHeight: CGFloat = !isChatRoot ? 62 : 52
+        let effectiveDockHeight = dockBarVisualHeight > 1 ? dockBarVisualHeight : fallbackDockHeight
+        return ZStack(alignment: .bottom) {
+            activeRootView(topInset: insets.top)
+                .id(activeRootPane)
+                .transition(.opacity)
 
-                    if !hidesOccludedDuplicateChat && showsDock(for: rootPage) {
-                        let fallbackDockHeight: CGFloat = rootPage != .chat ? 62 : 52
-                        let shieldHeight = (dockBarVisualHeight > 1 ? dockBarVisualHeight : fallbackDockHeight) + insets.bottom
-                        DockTouchShieldView()
-                            .frame(maxWidth: .infinity)
-                            .frame(height: shieldHeight)
-                            .ignoresSafeArea(edges: .bottom)
-                    }
-                }
-                .safeAreaBar(edge: .bottom, spacing: 0) {
-                    if !hidesOccludedDuplicateChat && showsDock(for: rootPage) {
-                        bottomDockBar(bottomInset: insets.bottom, extendsTopFade: rootPage != .chat)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                }
-                .animation(reduceMotion ? nil : ClaudeMotion.snappy, value: usageDockVisibility.hasActiveSubpage)
-                .environment(\.boardBottomBarHeight, (!hidesOccludedDuplicateChat && showsDock(for: rootPage)) ? dockBarVisualHeight : 0)
-                .frame(width: viewportWidth)
-                .frame(maxHeight: .infinity)
-                .background(ClaudePalette.canvas.ignoresSafeArea())
-                .modifier(ClaudeRootReturnBackdrop(
-                    motion: returnMotion,
-                    width: viewportWidth,
-                    isBehindFront: rootIsBehindFront,
-                    parallax: rootIsBehindFront && ((chatFromRecent && rootPage == .recent) || rootPage == .code)
-                ))
-                .allowsHitTesting(rootIsFront)
-                .accessibilityHidden(!rootIsFront)
-                .zIndex(0)
-            }
-
-            ForEach(stack.dropFirst()) { entry in
-                let front = entry.depth == stack.count - 1
-                let behindFront = entry.depth == stack.count - 2
-                mainPane(page: entry.mode, width: viewportWidth, topInset: insets.top,
-                         usesSharedConversationControls: front && usesSharedConversationControls)
-                    .frame(width: viewportWidth)
-                    .frame(maxHeight: .infinity)
-                    .background(ClaudePalette.canvas.ignoresSafeArea())
-                    .modifier(ClaudeReturnTransform(
-                        isCodeSession: entry.mode.codeSessionID != nil,
-                        motion: returnMotion,
-                        width: viewportWidth,
-                        isFront: front,
-                        isBehindFront: behindFront,
-                        parallax: behindFront && chatFromRecent && entry.mode == .recent,
-                        topInset: insets.top,
-                        bottomInset: insets.bottom
-                    ))
-                    .allowsHitTesting(front)
-                    .accessibilityHidden(!front)
-                    .transition(.move(edge: .trailing))
-                    .zIndex(Double(entry.depth))
+            if dockVisible {
+                let shieldHeight = effectiveDockHeight + insets.bottom
+                DockTouchShieldView()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: shieldHeight)
+                    .ignoresSafeArea(edges: .bottom)
             }
         }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            if dockVisible {
+                bottomDockBar(bottomInset: insets.bottom, extendsTopFade: !isChatRoot)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : ClaudeMotion.snappy, value: dockVisible)
+        .environment(\.boardBottomBarHeight, dockVisible ? effectiveDockHeight : 0)
+        .frame(width: viewportWidth)
+        .frame(maxHeight: .infinity)
+        .background(ClaudePalette.canvas.ignoresSafeArea())
     }
 
-    private func pagePan(viewportWidth: CGFloat, sidebarWidth: CGFloat) -> ClaudePagePan {
+    private func pagePan(sidebarWidth: CGFloat) -> ClaudePagePan {
         ClaudePagePan(
-            enabled: store.mode.codeSessionID == nil,
+            enabled: isAtRootPane,
             canBegin: {
-                !sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
-                    && !returnMotion.isSettling
-                    && !returnMotion.isPushing
+                isAtRootPane && !sidebarMotion.effectiveOpen(isOpen: store.isSidebarOpen)
             }
         ) { translation, projected, phase in
-            guard !returnMotion.isSettling else { return }
-            if let destination = returnDestination {
-                returnMotion.offset = min(viewportWidth, max(0, translation))
-                if phase != .changed {
-                    let completed = phase == .ended && projected >= viewportWidth * 0.31
-                    settleReturn(to: completed ? destination : nil, width: viewportWidth, projectedOffset: projected)
-                }
-            } else {
-                let distance = max(1, sidebarWidth)
-                let currentProgress = min(1, max(0, translation / distance))
-                sidebarMotion.dragProgress = currentProgress
-                if phase != .changed {
-                    let shouldOpen = phase == .ended && projected >= sidebarWidth * 0.32
-                    let targetProgress: CGFloat = shouldOpen ? 1 : 0
-                    let remaining = (targetProgress - currentProgress) * distance
-                    let velocityX = (projected - translation) / 0.15
-                    let velocity = abs(remaining) > 1 ? velocityX / remaining : 0
-                    setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
-                }
-            }
-        }
-    }
-
-    private func returnByButton(width: CGFloat) {
-        guard let destination = returnDestination, !returnMotion.isSettling else { return }
-        ClaudeHaptics.impact()
-        settleReturn(to: destination, width: width)
-    }
-
-    private func settleReturn(to destination: ClaudeReplicaMode?, width: CGFloat, projectedOffset: CGFloat? = nil) {
-        guard !returnMotion.isSettling else { return }
-        let offset = returnMotion.offset
-        // 目标略超视口宽度（覆盖左侧 14pt 轮廓阴影外延），避免回弹末段右边残留一条边再突兀消失。
-        let target: CGFloat = destination == nil ? 0 : width + 24
-        let remaining = target - offset
-        let animation: Animation?
-        if reduceMotion || abs(remaining) < 1 {
-            animation = nil
-        } else if destination == nil {
-            let velocity = ((projectedOffset ?? offset) - offset) / 0.15
-            let relativeVelocity = Double(max(-3, min(3, velocity / remaining)))
-            animation = .interpolatingSpring(mass: 1, stiffness: 400, damping: 40, initialVelocity: relativeVelocity)
-        } else {
-            // 承接松手瞬间的手指速度，避免零初速度缓动造成的“松手顿一下”。
-            let velocity = projectedOffset.map { ($0 - offset) / 0.15 } ?? 0
-            let relativeVelocity = Double(max(0, min(6, velocity / remaining)))
-            animation = .interpolatingSpring(mass: 1, stiffness: 420, damping: 41, initialVelocity: relativeVelocity)
-        }
-        returnMotion.isSettling = true
-        if destination != nil { isComposerFocused = false }
-        withAnimation(animation, completionCriteria: .logicallyComplete) {
-            returnMotion.offset = target
-        } completion: {
-            var finish = Transaction()
-            finish.disablesAnimations = true
-            withTransaction(finish) {
-                if let destination {
-                    if destination.codeSessionID != nil, !codeSessionReturnStack.isEmpty {
-                        codeSessionReturnStack.removeLast()
-                    }
-                    store.returnPage = nil
-                    store.mode = destination
-                }
-                returnMotion.offset = 0
-                returnMotion.isSettling = false
+            let distance = max(1, sidebarWidth)
+            let currentProgress = min(1, max(0, translation / distance))
+            sidebarMotion.dragProgress = currentProgress
+            if phase != .changed {
+                let shouldOpen = phase == .ended && projected >= sidebarWidth * 0.32
+                let targetProgress: CGFloat = shouldOpen ? 1 : 0
+                let remaining = (targetProgress - currentProgress) * distance
+                let velocityX = (projected - translation) / 0.15
+                let velocity = abs(remaining) > 1 ? velocityX / remaining : 0
+                setSidebar(open: shouldOpen, initialVelocity: Double(min(3, max(0, velocity))))
             }
         }
     }
@@ -1243,151 +1331,6 @@ private struct ClaudeSidebarPaneTransform: ViewModifier {
     }
 }
 
-// 只在转场视图读取位移，避免手势每一帧触发根视图及会话内容更新。
-@Observable
-private final class ClaudeReturnMotion {
-    var offset: CGFloat = 0
-    var isSettling: Bool = false
-    var isPushing: Bool = false
-    @ObservationIgnored private var pushWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func progress(in width: CGFloat) -> CGFloat {
-        min(1, offset / max(1, width))
-    }
-
-    @MainActor
-    func beginPush() {
-        isPushing = true
-    }
-
-    @MainActor
-    func endPush() {
-        var finish = Transaction()
-        finish.disablesAnimations = true
-        withTransaction(finish) {
-            isPushing = false
-        }
-        let waiters = pushWaiters
-        pushWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume()
-        }
-    }
-
-    @MainActor
-    func waitForPushIfNeeded() async {
-        guard isPushing else { return }
-        await withCheckedContinuation { continuation in
-            if !isPushing {
-                continuation.resume()
-            } else {
-                pushWaiters.append(continuation)
-            }
-        }
-    }
-}
-
-private struct ClaudeReturnHitTesting: ViewModifier {
-    let motion: ClaudeReturnMotion
-
-    func body(content: Content) -> some View {
-        content.allowsHitTesting(!motion.isSettling)
-    }
-}
-
-/// 根页在被二级页覆盖时的压暗与轻微视差，不施加任何圆角裁剪或安全区改动。
-private struct ClaudeRootReturnBackdrop: ViewModifier {
-    let motion: ClaudeReturnMotion
-    let width: CGFloat
-    let isBehindFront: Bool
-    let parallax: Bool
-
-    func body(content: Content) -> some View {
-        let progress = isBehindFront ? motion.progress(in: width) : 0
-        content
-            .overlay {
-                if isBehindFront {
-                    Color.black.opacity(0.11 * (1 - progress))
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-            }
-            .offset(x: isBehindFront && parallax ? -width * 0.20 * (1 - progress) : 0)
-    }
-}
-
-// 将 Code 页的裁剪固定在内容层，拖动时仅平移页面、改变独立阴影的透明度。
-private struct CodePaneOutline: Shape {
-    let topInset: CGFloat
-    let bottomInset: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        let bounds = CGRect(x: rect.minX, y: rect.minY - topInset, width: rect.width,
-                            height: rect.height + topInset + bottomInset)
-        return RoundedRectangle(cornerRadius: ClaudePalette.paneCornerRadius, style: .continuous)
-            .path(in: bounds)
-    }
-}
-
-private struct ClaudeReturnTransform: ViewModifier {
-    let isCodeSession: Bool
-    let motion: ClaudeReturnMotion
-    let width: CGFloat
-    let isFront: Bool
-    let isBehindFront: Bool
-    let parallax: Bool
-    var topInset: CGFloat = 0
-    var bottomInset: CGFloat = 0
-
-    func body(content: Content) -> some View {
-        let progress = motion.progress(in: width)
-        let isSettling = motion.isSettling
-        let isPushing = motion.isPushing
-        let exitFade: CGFloat = isFront ? max(0, min(1, (1 - progress) / 0.14)) : 1
-        let shadowStrength: CGFloat = isFront
-            ? (isPushing ? 1 : (isSettling ? exitFade : (motion.offset > 0.5 ? min(1, motion.offset / 22) * exitFade : 0)))
-            : 0
-        let offsetX: CGFloat = if isFront {
-            motion.offset
-        } else if isBehindFront && parallax {
-            -width * 0.20 * (1 - progress)
-        } else {
-            0
-        }
-
-        let page = content
-            .overlay {
-                if isBehindFront {
-                    Color.black.opacity(0.11 * (1 - progress))
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-            }
-
-        if isCodeSession {
-            let outline = CodePaneOutline(topInset: topInset, bottomInset: bottomInset)
-            page
-                .clipShape(outline)
-                .background {
-                    outline.fill(ClaudePalette.canvas)
-                        .shadow(color: .black.opacity(0.18), radius: 9, x: -3)
-                        .opacity(Double(shadowStrength))
-                        .allowsHitTesting(false)
-                }
-                .offset(x: offsetX)
-        } else {
-            page
-                .modifier(ClaudePaneEdgeShadow(
-                    opacity: Double(shadowStrength),
-                    shadowStrength: 0.18,
-                    topInset: topInset,
-                    bottomInset: bottomInset
-                ))
-                .offset(x: offsetX)
-        }
-    }
-}
-
 /// 整页连同安全区一起裁剪，圆角不随返回进度缩小。
 private struct ClaudePaneEdgeShadow: ViewModifier {
     let opacity: Double
@@ -1412,94 +1355,6 @@ private struct ClaudePaneEdgeShadow: ViewModifier {
                     .opacity(opacity)
                     .allowsHitTesting(false)
             }
-    }
-}
-
-private struct ClaudeReturnAccessory: View {
-    let motion: ClaudeReturnMotion
-    let width: CGFloat
-    let store: ClaudeChatStore
-    let isConversation: Bool
-    @Binding var filter: ClaudeSessionFilter
-    @Binding var isSelecting: Bool
-
-    var body: some View {
-        ClaudeRecentConversationAccessory(
-            store: store,
-            isConversation: isConversation,
-            progress: isConversation ? 1 - motion.progress(in: width) : 0,
-            filter: $filter,
-            isSelecting: $isSelecting
-        )
-        .offset(x: isConversation ? 0 : motion.offset)
-        .allowsHitTesting(!(motion.isPushing || motion.isSettling) && motion.offset == 0)
-    }
-}
-
-private struct ClaudeRecentConversationAccessory: View, Animatable {
-    let store: ClaudeChatStore
-    let isConversation: Bool
-    var progress: CGFloat
-    @Binding var filter: ClaudeSessionFilter
-    @Binding var isSelecting: Bool
-
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Button {
-                ClaudeHaptics.impact()
-                store.startNewChat(incognito: false)
-            } label: {
-                ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
-                    .foregroundStyle(ClaudePalette.composeInk)
-                    .offset(x: 1)
-                    .frame(width: 46, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("新建会话")
-            .accessibilityHidden(!isConversation)
-            .frame(width: 54 * progress, height: 44, alignment: .trailing)
-            .offset(x: -8 * progress)
-            .clipped()
-            .opacity(Double(progress))
-            .allowsHitTesting(isConversation)
-
-            Menu {
-                if isConversation {
-                    ClaudeSessionMenu(store: store, session: store.activeSession, sharesConversation: true)
-                } else {
-                    Button("选择会话", image: .claudeIconSelectSession) {
-                        isSelecting = true
-                        ClaudeHaptics.impact()
-                    }
-                    Divider()
-                    Picker("会话", selection: $filter) {
-                        ForEach(ClaudeSessionFilter.allCases, id: \.self) { filter in
-                            Label(filter.rawValue, image: filter.icon).tag(filter)
-                        }
-                    }
-                }
-            } label: {
-                ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
-                    .foregroundStyle(ClaudePalette.moreInk)
-                    .offset(x: (2.0 / 3) * progress)
-                    .frame(width: 44 + 2 * progress, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .menuOrder(.fixed)
-            .tint(ClaudePalette.ink)
-            .accessibilityLabel(isConversation ? "更多对话操作" : "会话操作")
-        }
-        .claudeJoinedCapsule()
-        .frame(height: 48)
-        .padding(.top, -2)
-        .padding(.trailing, 20)
     }
 }
 
@@ -1647,58 +1502,6 @@ private struct ClaudePagePan: UIGestureRecognizerRepresentable {
                   other === scroll.panGestureRecognizer else { return false }
             return scroll.contentSize.width <= scroll.bounds.width + 1
         }
-    }
-}
-
-private struct ClaudeCodePagePan: UIViewRepresentable {
-    let enabled: Bool
-    var canBegin: () -> Bool = { true }
-    let update: (CGFloat, CGFloat, UIGestureRecognizer.State) -> Void
-
-    func makeUIView(context: Context) -> Anchor { Anchor() }
-
-    func updateUIView(_ anchor: Anchor, context: Context) {
-        anchor.onPan = update
-        anchor.pan.isEnabled = enabled
-        anchor.rules.canBegin = canBegin
-    }
-
-    static func dismantleUIView(_ anchor: Anchor, coordinator: ()) {
-        anchor.pan.view?.removeGestureRecognizer(anchor.pan)
-    }
-
-    final class Anchor: UIView {
-        var onPan: ((CGFloat, CGFloat, UIGestureRecognizer.State) -> Void)?
-        let rules = ClaudePagePan.Coordinator()
-        lazy var pan: UIPanGestureRecognizer = {
-            let gesture = UIPanGestureRecognizer(target: self, action: #selector(reportPan(_:)))
-            gesture.maximumNumberOfTouches = 1
-            gesture.cancelsTouchesInView = false
-            rules.worksAlongsideVerticalScroll = true
-            rules.scope = self
-            gesture.delegate = rules
-            return gesture
-        }()
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            guard pan.view !== window else { return }
-            pan.view?.removeGestureRecognizer(pan)
-            window?.addGestureRecognizer(pan)
-        }
-
-        @objc private func reportPan(_ gesture: UIPanGestureRecognizer) {
-            if gesture.state == .began {
-                rules.cancelConcurrentVerticalScroll()
-                rules.startOffsetX = max(0, gesture.translation(in: gesture.view?.window).x)
-            }
-            if let onPan { ClaudePagePan.report(gesture, startOffset: rules.startOffsetX, to: onPan) }
-            if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
-                rules.startOffsetX = 0
-            }
-        }
-
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     }
 }
 

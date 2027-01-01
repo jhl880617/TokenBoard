@@ -202,25 +202,21 @@ struct ModelPricingView: View {
                 Color.clear.frame(height: bottomBarHeight)
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: "价格与来源", leading: .back { dismiss() }, showsBlurBackdrop: true) {
-                ClaudeCircleIconButton(accessibilityLabel: activeTab == .prices ? "新增自定义价格" : "新增余额或订阅来源") {
-                    ClaudeHaptics.impact()
-                    if activeTab == .prices {
-                        editorTarget = PriceEditorDraft()
-                    } else {
-                        sourcesAddTrigger += 1
-                    }
-                } label: {
-                    ClaudeGlyph.plus.sized(20)
-                        .foregroundStyle(ClaudePalette.iconInk)
-                }
-            }
-        }
         .boardBackground()
-        .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
+        .appTitledHeader("价格与来源", leadingLabel: "返回", leadingGlyph: .back) {
+            Button {
+                ClaudeHaptics.impact()
+                if activeTab == .prices {
+                    editorTarget = PriceEditorDraft()
+                } else {
+                    sourcesAddTrigger += 1
+                }
+            } label: {
+                ClaudeGlyph.plus.sized(20)
+                    .foregroundStyle(ClaudePalette.iconInk)
+            }
+            .accessibilityLabel(activeTab == .prices ? "新增自定义价格" : "新增余额或订阅来源")
+        }
         .onAppear {
             activeTab = initialTab
         }

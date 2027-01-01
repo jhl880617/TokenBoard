@@ -168,11 +168,26 @@ struct DashboardView: View {
                 }
                 #endif
             }
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .refreshable { await store.refresh() }
+        .boardBackground()
+        .navigationTitle(onOpenSidebar != nil ? "" : "账单")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
             if let onOpenSidebar {
-                ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true, compactBlurBackdrop: true) {
-                    if stage != .unpaired && stage != .directOnly {
-                        ClaudeCircleIconButton(accessibilityLabel: "价格与来源") {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        onOpenSidebar()
+                    } label: {
+                        ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.iconInk)
+                    }
+                    .accessibilityLabel("打开侧栏")
+                }
+                if stage != .unpaired && stage != .directOnly {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
                             ClaudeHaptics.impact()
                             pricingInitialTab = .prices
                             showsPricingPage = true
@@ -180,18 +195,10 @@ struct DashboardView: View {
                             ClaudeGlyph.bill.sized(20)
                                 .foregroundStyle(ClaudePalette.iconInk)
                         }
+                        .accessibilityLabel("价格与来源")
                     }
                 }
-            }
-        }
-        .refreshable { await store.refresh() }
-        .boardBackground()
-        .navigationTitle(onOpenSidebar != nil ? "" : "账单")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar(onOpenSidebar != nil ? .hidden : .visible, for: .navigationBar)
-        .toolbar {
-            if onOpenSidebar == nil {
+            } else {
                 ToolbarItem(placement: .topBarLeading) {
                     ClaudeToolbarBackButton(accessibilityLabel: "返回设置") {
                         dismiss()
@@ -1182,16 +1189,8 @@ struct BalanceDetailView: View {
                 UsageUpdatedFooter(store: store)
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
         }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: account.name, leading: .back { dismiss() }, showsBlurBackdrop: true) {
-                EmptyView()
-            }
-        }
         .boardBackground()
-        .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
+        .appTitledHeader(account.name, leadingLabel: "返回", leadingGlyph: .back)
         .refreshable { await store.refresh() }
     }
 }

@@ -19,12 +19,13 @@ private struct IdentifiedURL: Identifiable {
 struct ClaudeChatView: View {
     @Bindable var store: ClaudeChatStore
     @FocusState.Binding var isComposerFocused: Bool
-    let topInset: CGFloat
+    var topInset: CGFloat = 0
     var onOpenSidebar: () -> Void
     var onGoBack: () -> Void
-    var usesSharedConversationControls = false
+    var isPushed = false
     @Environment(\.claudeSplashVisible) private var splashVisible
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
     @State private var previewPath: IdentifiableMacFilePath?
     @State private var previewImage: IdentifiablePreviewImage?
     @State private var previewFileURL: URL?
@@ -120,6 +121,7 @@ struct ClaudeChatView: View {
             }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 footer
+                    .padding(.bottom, bottomBarHeight)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.frame(in: .named("claude-chat")).minY
                     } action: { y in
@@ -180,7 +182,7 @@ struct ClaudeChatView: View {
         }
         .sheet(isPresented: $showsThinkingSheet) {
             ClaudeThinkingEffortSheet(selection: $store.thinkingEffort)
-                .presentationDetents([.height(397)])
+                .presentationDetents([.height(412)])
                 .presentationCornerRadius(ClaudeRadius.sheet)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(ClaudePalette.canvas)
@@ -284,57 +286,124 @@ struct ClaudeChatView: View {
     }
 
     private var chatContent: some View {
-        Group {
+        let hasBack = isPushed || store.returnPage != nil
+        return Group {
             if store.messages.isEmpty {
-                VStack(spacing: 0) {
-                    topBar
-                    Group {
-                        if store.isLoadingMessages {
-                            ClaudeDelayedSkeleton { ClaudeTranscriptSkeleton() }
-                        } else if let error = store.messageLoadError {
-                            ClaudeEmptyStateView(
-                                icon: .wifi,
-                                iconTint: BoardTheme.accent,
-                                title: "无法载入对话",
-                                message: T3ClientError.sanitizeText(error),
-                                style: .plain,
-                                primaryTitle: "重新加载",
-                                primaryAction: { store.retryLoadingConversation() }
-                            )
-                            .padding(.horizontal, 20)
-                        } else if store.isChannelContinuation {
-                            ClaudeEmptyStateView(
-                                icon: .chat,
-                                title: "手机上还没有这条对话的记录",
-                                message: "请先切回原通道载入对话，再跨通道续聊。",
-                                style: .plain
-                            )
-                            .padding(.horizontal, 20)
-                        } else if store.activeSessionId != nil {
-                            ClaudeEmptyStateView(
-                                icon: .chat,
-                                title: "这条对话还没有消息",
-                                message: "在下方输入消息即可继续对话。",
-                                style: .plain
-                            )
-                            .padding(.horizontal, 20)
-                        } else {
-                            emptyHero
-                        }
+                Group {
+                    if store.isLoadingMessages {
+                        ClaudeDelayedSkeleton { ClaudeTranscriptSkeleton() }
+                    } else if let error = store.messageLoadError {
+                        ClaudeEmptyStateView(
+                            icon: .wifi,
+                            iconTint: BoardTheme.accent,
+                            title: "无法载入对话",
+                            message: T3ClientError.sanitizeText(error),
+                            style: .plain,
+                            primaryTitle: "重新加载",
+                            primaryAction: { store.retryLoadingConversation() }
+                        )
+                        .padding(.horizontal, 20)
+                    } else if store.isChannelContinuation {
+                        ClaudeEmptyStateView(
+                            icon: .chat,
+                            title: "手机上还没有这条对话的记录",
+                            message: "请先切回原通道载入对话，再跨通道续聊。",
+                            style: .plain
+                        )
+                        .padding(.horizontal, 20)
+                    } else if store.activeSessionId != nil {
+                        ClaudeEmptyStateView(
+                            icon: .chat,
+                            title: "这条对话还没有消息",
+                            message: "在下方输入消息即可继续对话。",
+                            style: .plain
+                        )
+                        .padding(.horizontal, 20)
+                    } else {
+                        emptyHero
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture { isComposerFocused = false }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { isComposerFocused = false }
             } else {
                 transcriptScroll
-                    .padding(.top, -topInset)
-                    .overlay(alignment: .top) {
-                        ClaudeTopHeaderBackdrop(topInset: topInset, compact: !store.isIncognito)
+            }
+        }
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .background {
+            if hasBack {
+                ClaudeInteractivePopEnabler(enabled: true)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                if hasBack {
+                    Button {
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        onGoBack()
+                    } label: {
+                        ClaudeGlyph.back.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.iconInk)
                     }
-                    .overlay(alignment: .top) {
-                        topBar
+                    .accessibilityLabel("返回")
+                } else {
+                    Button {
+                        ClaudeHaptics.impact()
+                        isComposerFocused = false
+                        onOpenSidebar()
+                    } label: {
+                        ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.iconInk)
                     }
+                    .accessibilityLabel("打开侧栏")
+                }
+            }
+            if store.isIncognito {
+                ToolbarItem(placement: .principal) {
+                    Text("无痕模式")
+                        .font(BoardFont.sans(14, weight: .regular))
+                        .foregroundStyle(ClaudePalette.iconInk)
+                        .lineLimit(1)
+                }
+            }
+            if store.messages.isEmpty && store.activeSessionId == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        withAnimation(ClaudeMotion.snappy) {
+                            store.toggleIncognito()
+                        }
+                    } label: {
+                        ClaudeGhostIcon(style: store.isIncognito ? .activeDisc : .outline)
+                    }
+                    .accessibilityLabel(store.isIncognito ? "关闭无痕模式" : "开启无痕模式")
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        ClaudeHaptics.impact()
+                        store.startNewChat(incognito: false)
+                    } label: {
+                        ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.composeInk)
+                    }
+                    .accessibilityLabel("新建会话")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ClaudeSessionMenu(store: store, session: store.activeSession, sharesConversation: true)
+                    } label: {
+                        ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.moreInk)
+                    }
+                    .menuOrder(.fixed)
+                    .tint(ClaudePalette.ink)
+                    .accessibilityLabel("更多对话操作")
+                }
             }
         }
     }
@@ -741,76 +810,6 @@ struct ClaudeChatView: View {
         #endif
     }
 
-    // MARK: - Top Bar
-
-    private var topBar: some View {
-        let hasBack = store.returnPage != nil
-        return ClaudeFloatingHeaderBar(
-            leading: hasBack
-                ? .back {
-                    isComposerFocused = false
-                    onGoBack()
-                }
-                : .menu {
-                    isComposerFocused = false
-                    onOpenSidebar()
-                },
-            center: {
-                if store.isIncognito {
-                    Text("无痕模式")
-                        .font(BoardFont.sans(14, weight: .regular))
-                        .foregroundStyle(ClaudePalette.iconInk)
-                        .lineLimit(1)
-                }
-            },
-            trailing: {
-                if store.messages.isEmpty && store.activeSessionId == nil {
-                    ClaudeCircleIconButton(
-                        accessibilityLabel: store.isIncognito ? "关闭无痕模式" : "开启无痕模式"
-                    ) {
-                        ClaudeHaptics.impact()
-                        withAnimation(ClaudeMotion.snappy) {
-                            store.toggleIncognito()
-                        }
-                    } label: {
-                        ClaudeGhostIcon(style: store.isIncognito ? .activeDisc : .outline)
-                    }
-                } else if !usesSharedConversationControls {
-                    conversationControls
-                }
-            }
-        )
-    }
-
-    private var conversationControls: some View {
-        ClaudeJoinedCapsule {
-            Button {
-                ClaudeHaptics.impact()
-                store.startNewChat(incognito: false)
-            } label: {
-                ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
-                    .foregroundStyle(ClaudePalette.composeInk)
-                    .offset(x: 1)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("新建会话")
-        } trailing: {
-            Menu {
-                ClaudeSessionMenu(store: store, session: store.activeSession, sharesConversation: true)
-            } label: {
-                ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
-                    .foregroundStyle(ClaudePalette.moreInk)
-                    .offset(x: 2.0 / 3)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-            }
-            .menuOrder(.fixed)
-            .tint(ClaudePalette.ink)
-            .accessibilityLabel("更多对话操作")
-        }
-    }
-
     // MARK: - Empty Hero
 
     private var emptyHero: some View {
@@ -967,7 +966,7 @@ struct ClaudeChatView: View {
             }
             chatLanded = true
         }
-        .contentMargins(.top, ClaudeTranscriptLayout.contentTop(topInset: topInset), for: .scrollContent)
+        .contentMargins(.top, 14, for: .scrollContent)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             let bottom = geometry.contentSize.height + geometry.contentInsets.bottom
             return bottom - geometry.visibleRect.maxY > 40
@@ -1845,78 +1844,66 @@ private struct ClaudeThinkingEffortSheet: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                Text("思考强度")
-                    .font(BoardFont.sans(17, weight: .semibold))
-                    .foregroundStyle(ClaudePalette.ink)
-                HStack {
-                    ClaudeCircleIconButton(accessibilityLabel: "关闭思考强度", size: 44, hitSize: 44) {
-                        dismiss()
-                    } label: {
-                        ClaudeGlyph.back.sized(ClaudeGlyph.Size.control).foregroundStyle(ClaudePalette.iconInk)
-                    }
-                    Spacer()
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, AppSheetLayout.headerTopInset)
-            .padding(.bottom, 18)
-
-            VStack(spacing: 0) {
-                ForEach(Array(ClaudeThinkingEffort.allCases.enumerated()), id: \.element.id) { index, level in
-                    if index > 0 {
-                        ClaudeDivider(leading: 20, trailing: 20)
-                    }
-                    ClaudeSelectionRow(title: level.title, selected: selection == level) {
-                        if selection != level {
-                            selection = level
-                            ClaudeHaptics.impact()
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(spacing: 0) {
+                    ForEach(Array(ClaudeThinkingEffort.allCases.enumerated()), id: \.element.id) { index, level in
+                        if index > 0 {
+                            ClaudeDivider(leading: 20, trailing: 20)
                         }
-                        dismiss()
-                    } accessory: {
-                        if level.isRecommended {
-                            Text("推荐")
-                                .font(BoardFont.sans(12, weight: .medium))
-                                .foregroundStyle(ClaudePalette.secondaryInk)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(ClaudePalette.composerPlusFill))
-                        } else if level.isHighCostWarning {
-                            HStack(spacing: 4) {
-                                ClaudeGlyph.warning.sized(11)
-                                Text("耗时更长")
-                                    .font(BoardFont.sans(12, weight: .medium))
+                        ClaudeSelectionRow(title: level.title, selected: selection == level) {
+                            if selection != level {
+                                selection = level
+                                ClaudeHaptics.impact()
                             }
-                            .foregroundStyle(
-                                colorScheme == .dark
-                                    ? Color(red: 0.96, green: 0.78, blue: 0.42)
-                                    : Color(red: 0.54, green: 0.34, blue: 0.06)
-                            )
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                Capsule().fill(
+                            dismiss()
+                        } accessory: {
+                            if level.isRecommended {
+                                Text("推荐")
+                                    .font(BoardFont.sans(12, weight: .medium))
+                                    .foregroundStyle(ClaudePalette.secondaryInk)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(ClaudePalette.composerPlusFill))
+                            } else if level.isHighCostWarning {
+                                HStack(spacing: 4) {
+                                    ClaudeGlyph.warning.sized(11)
+                                    Text("耗时更长")
+                                        .font(BoardFont.sans(12, weight: .medium))
+                                }
+                                .foregroundStyle(
                                     colorScheme == .dark
-                                        ? Color(red: 0.42, green: 0.30, blue: 0.10).opacity(0.55)
-                                        : Color(red: 0.95, green: 0.87, blue: 0.67)
+                                        ? Color(red: 0.96, green: 0.78, blue: 0.42)
+                                        : Color(red: 0.54, green: 0.34, blue: 0.06)
                                 )
-                            )
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    Capsule().fill(
+                                        colorScheme == .dark
+                                            ? Color(red: 0.42, green: 0.30, blue: 0.10).opacity(0.55)
+                                            : Color(red: 0.95, green: 0.87, blue: 0.67)
+                                    )
+                                )
+                            }
                         }
                     }
                 }
+                .claudeCard()
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+
+                Text("投入程度越高，回复越详尽，但耗时越长，且会更快消耗您的使用限额。")
+                    .font(BoardFont.sans(13))
+                    .foregroundStyle(ClaudePalette.secondaryInk)
+                    .lineSpacing(3)
+                    .padding(.horizontal, 40)
+                    .padding(.top, 14)
+
+                Spacer(minLength: 0)
             }
-            .claudeCard()
-            .padding(.horizontal, 20)
-
-            Text("投入程度越高，回复越详尽，但耗时越长，且会更快消耗您的使用限额。")
-                .font(BoardFont.sans(13))
-                .foregroundStyle(ClaudePalette.secondaryInk)
-                .lineSpacing(3)
-                .padding(.horizontal, 40)
-                .padding(.top, 14)
-
-            Spacer(minLength: 0)
+            .background(ClaudePalette.canvas.ignoresSafeArea())
+            .appTitledHeader("思考强度", leadingLabel: "关闭思考强度", leadingGlyph: .back)
         }
     }
 }

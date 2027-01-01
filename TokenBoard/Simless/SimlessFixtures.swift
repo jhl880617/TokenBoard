@@ -37,13 +37,14 @@ private struct ChatFixture: View {
     }
 
     var body: some View {
-        ClaudeChatView(
-            store: store,
-            isComposerFocused: $isComposerFocused,
-            topInset: 62,
-            onOpenSidebar: {},
-            onGoBack: {}
-        )
+        NavigationStack {
+            ClaudeChatView(
+                store: store,
+                isComposerFocused: $isComposerFocused,
+                onOpenSidebar: {},
+                onGoBack: {}
+            )
+        }
     }
 }
 
@@ -51,36 +52,38 @@ private struct GitOverlayFixture: View {
     let isBusy: Bool
 
     var body: some View {
-        let topInset: CGFloat = 62
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(0..<10, id: \.self) { idx in
-                    HStack {
-                        Text("条目 \(idx + 1)")
-                            .font(BoardFont.sans(15, weight: .medium))
-                            .foregroundStyle(ClaudePalette.ink)
-                        Spacer()
-                        Text("TokenBoard · main")
-                            .font(BoardFont.mono(13))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(0..<10, id: \.self) { idx in
+                        HStack {
+                            Text("条目 \(idx + 1)")
+                                .font(BoardFont.sans(15, weight: .medium))
+                                .foregroundStyle(ClaudePalette.ink)
+                            Spacer()
+                            Text("TokenBoard · main")
+                                .font(BoardFont.mono(13))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                        .padding(14)
+                        .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .padding(14)
-                    .background(ClaudePalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 100)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 100)
-        }
-        .contentMargins(.top, ClaudeTranscriptLayout.contentTop(topInset: topInset), for: .scrollContent)
-        .padding(.top, -topInset)
-        .overlay(alignment: .top) {
-            ClaudeTopHeaderBackdrop(topInset: topInset)
-        }
-        .overlay(alignment: .top) {
-            ClaudeFloatingHeaderBar(
-                leading: .back {},
-                alignsTitleLeading: true,
-                center: {
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .contentMargins(.top, 14, for: .scrollContent)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {} label: {
+                        ClaudeGlyph.back.sized(ClaudeGlyph.Size.control)
+                            .foregroundStyle(ClaudePalette.iconInk)
+                    }
+                }
+                ToolbarItem(placement: .principal) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("发布 | 继续推送本地代码并安装…")
                             .font(BoardFont.sans(15.5, weight: .semibold))
@@ -90,18 +93,18 @@ private struct GitOverlayFixture: View {
                             .font(BoardFont.mono(10.5))
                             .foregroundStyle(ClaudePalette.secondaryInk)
                     }
-                },
-                trailing: { EmptyView() }
-            )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .overlay(alignment: .top) {
+                CodeActionLoadingOverlay(
+                    statusText: isBusy ? "Generating commit message..." : "Pushed 8e0a14e to origin/main",
+                    topPadding: 8,
+                    isBusy: isBusy
+                )
+            }
+            .background(ClaudePalette.canvas.ignoresSafeArea())
         }
-        .overlay(alignment: .top) {
-            CodeActionLoadingOverlay(
-                statusText: isBusy ? "Generating commit message..." : "Pushed 8e0a14e to origin/main",
-                topPadding: ClaudeTranscriptLayout.toolbarHeight,
-                isBusy: isBusy
-            )
-        }
-        .background(ClaudePalette.canvas.ignoresSafeArea())
     }
 }
 

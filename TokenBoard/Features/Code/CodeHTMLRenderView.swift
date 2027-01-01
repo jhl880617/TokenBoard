@@ -266,99 +266,102 @@ struct CodeHTMLRenderFullScreenSheet: View {
     @State private var copiedFeedback = false
 
     var body: some View {
-        ZStack(alignment: .top) {
-            ClaudePalette.canvas.ignoresSafeArea()
+        NavigationStack {
+            ZStack {
+                ClaudePalette.canvas.ignoresSafeArea()
 
-            if let htmlContent {
-                CodeHTMLRenderWebView(
-                    html: htmlContent,
-                    colorScheme: colorScheme,
-                    scrollEnabled: true,
-                    topContentInset: 72
-                )
-                .ignoresSafeArea(edges: .bottom)
-            } else if let loadError {
-                VStack(spacing: 12) {
-                    Text("无法加载页面")
-                        .font(BoardFont.sans(16, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.ink)
-                    Text(loadError)
-                        .font(BoardFont.sans(13))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                        .multilineTextAlignment(.center)
-                    Button("重试") {
-                        ClaudeHaptics.impact()
-                        reloadToken += 1
-                    }
-                    .font(BoardFont.sans(14, weight: .medium))
-                    .foregroundStyle(BoardTheme.accent)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            HStack(spacing: 12) {
-                ClaudeCircleIconButton(accessibilityLabel: "关闭全屏预览") {
-                    ClaudeHaptics.impact()
-                    dismiss()
-                } label: {
-                    ClaudeGlyph.back.sized(18)
-                        .foregroundStyle(ClaudePalette.iconInk)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(htmlRender.fileName)
-                        .font(BoardFont.sans(15.5, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(copiedFeedback ? "已复制 HTML" : "附件")
-                        .font(BoardFont.sans(12))
-                        .foregroundStyle(ClaudePalette.secondaryInk)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                ClaudeCircleMenuButton(accessibilityLabel: "更多操作") {
-                    if let exportFileURL {
-                        ShareLink(item: exportFileURL) {
-                            Label("分享 HTML 文件", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                    if let htmlContent {
-                        Button {
-                            UIPasteboard.general.string = htmlContent
+                if let htmlContent {
+                    CodeHTMLRenderWebView(
+                        html: htmlContent,
+                        colorScheme: colorScheme,
+                        scrollEnabled: true,
+                        topContentInset: 0
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                } else if let loadError {
+                    VStack(spacing: 12) {
+                        Text("无法加载页面")
+                            .font(BoardFont.sans(16, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                        Text(loadError)
+                            .font(BoardFont.sans(13))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
                             ClaudeHaptics.impact()
-                            copiedFeedback = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copiedFeedback = false
-                            }
-                        } label: {
-                            Label("复制 HTML 源码", systemImage: "doc.on.doc")
+                            reloadToken += 1
                         }
+                        .font(BoardFont.sans(14, weight: .medium))
+                        .foregroundStyle(BoardTheme.accent)
                     }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
                     Button {
                         ClaudeHaptics.impact()
-                        reloadToken += 1
+                        dismiss()
                     } label: {
-                        Label("重新加载", systemImage: "arrow.clockwise")
+                        ClaudeGlyph.back.sized(18)
+                            .foregroundStyle(ClaudePalette.iconInk)
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.iconInk)
+                    .accessibilityLabel("关闭全屏预览")
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background {
-                ClaudePalette.canvas.opacity(0.88)
-                    .background(.ultraThinMaterial)
-                    .ignoresSafeArea(edges: .top)
+                ToolbarItem(placement: .principal) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(htmlRender.fileName)
+                            .font(BoardFont.sans(15.5, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(copiedFeedback ? "已复制 HTML" : "附件")
+                            .font(BoardFont.sans(12))
+                            .foregroundStyle(ClaudePalette.secondaryInk)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if let exportFileURL {
+                            ShareLink(item: exportFileURL) {
+                                Label("分享 HTML 文件", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        if let htmlContent {
+                            Button {
+                                UIPasteboard.general.string = htmlContent
+                                ClaudeHaptics.impact()
+                                copiedFeedback = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedFeedback = false
+                                }
+                            } label: {
+                                Label("复制 HTML 源码", systemImage: "doc.on.doc")
+                            }
+                        }
+                        Button {
+                            ClaudeHaptics.impact()
+                            reloadToken += 1
+                        } label: {
+                            Label("重新加载", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.iconInk)
+                    }
+                    .menuOrder(.fixed)
+                    .tint(ClaudePalette.ink)
+                    .accessibilityLabel("更多操作")
+                }
             }
         }
         .task(id: reloadToken) {

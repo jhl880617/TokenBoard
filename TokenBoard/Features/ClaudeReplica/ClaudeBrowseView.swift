@@ -12,6 +12,7 @@ struct ClaudeBrowseView: View {
     @Binding var selecting: Bool
     @Binding var isProjectSearching: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
     @FocusState private var searchFocused: Bool
     @State private var searching = false
     @State private var query = ""
@@ -75,7 +76,6 @@ struct ClaudeBrowseView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    header
                     if page == .projects && searching {
                         ClaudeSearchBar(
                             query: $query,
@@ -86,6 +86,7 @@ struct ClaudeBrowseView: View {
                             onDismiss: dismissSearch
                         )
                         .padding(.horizontal, 20)
+                        .padding(.top, 4)
                         .padding(.bottom, 10)
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
@@ -93,12 +94,125 @@ struct ClaudeBrowseView: View {
                 }
                 .animation(reduceMotion ? nil : ClaudeMotion.smooth, value: searching)
             }
+            .navigationTitle(page == .projects ? "" : title)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
+            .background {
+                if hasBack {
+                    ClaudeInteractivePopEnabler(enabled: true)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if hasBack {
+                        Button {
+                            ClaudeHaptics.impact()
+                            goBack()
+                        } label: {
+                            ClaudeGlyph.back.sized(ClaudeGlyph.Size.control)
+                                .foregroundStyle(ClaudePalette.iconInk)
+                        }
+                        .accessibilityLabel("返回")
+                    } else {
+                        Button {
+                            ClaudeHaptics.impact()
+                            openSidebar()
+                        } label: {
+                            ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                                .foregroundStyle(ClaudePalette.iconInk)
+                        }
+                        .accessibilityLabel("打开侧栏")
+                    }
+                }
+                if let project {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            store.toggleProjectPin(project.id)
+                            ClaudeHaptics.impact()
+                        } label: {
+                            (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(ClaudeGlyph.Size.control)
+                                .foregroundStyle(ClaudePalette.ink)
+                        }
+                        .accessibilityLabel(project.isPinned ? "取消置顶项目" : "置顶项目")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            ClaudeProjectMenu(store: store, project: project)
+                        } label: {
+                            ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
+                                .foregroundStyle(ClaudePalette.ink)
+                        }
+                        .menuOrder(.fixed)
+                        .tint(ClaudePalette.ink)
+                        .accessibilityLabel("项目操作")
+                    }
+                } else if page == .recent {
+                    if selecting {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { stopSelecting() }
+                                .font(BoardFont.sans(15, weight: .semibold))
+                        }
+                    } else {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Menu {
+                                Button("选择会话", image: .claudeIconSelectSession) {
+                                    selecting = true
+                                    ClaudeHaptics.impact()
+                                }
+                                Divider()
+                                Picker("会话", selection: $sessionFilter) {
+                                    ForEach(ClaudeSessionFilter.allCases, id: \.self) { filter in
+                                        Label(filter.rawValue, image: filter.icon).tag(filter)
+                                    }
+                                }
+                            } label: {
+                                ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
+                                    .foregroundStyle(ClaudePalette.moreInk)
+                            }
+                            .menuOrder(.fixed)
+                            .tint(ClaudePalette.ink)
+                            .accessibilityLabel("会话操作")
+                        }
+                    }
+                } else if page == .projects {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            ClaudeHaptics.impact()
+                            if searching {
+                                dismissSearch()
+                            } else {
+                                withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) {
+                                    searching = true
+                                }
+                            }
+                        } label: {
+                            ClaudeGlyph.search.sized(17)
+                                .foregroundStyle(searching ? BoardTheme.accent : ClaudePalette.iconInk)
+                        }
+                        .accessibilityLabel(searching ? "关闭搜索" : "搜索项目")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Picker("项目", selection: $showArchivedProjects) {
+                                Label("您的项目", image: "ClaudeIconUser").tag(false)
+                                Label("已归档", image: "ClaudeIconArchive").tag(true)
+                            }
+                        } label: {
+                            ClaudeGlyph.filter.sized(17)
+                                .foregroundStyle(showArchivedProjects ? BoardTheme.accent : ClaudePalette.iconInk)
+                        }
+                        .menuOrder(.fixed)
+                        .tint(ClaudePalette.ink)
+                        .accessibilityLabel("筛选项目")
+                    }
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !(page == .projects && searching) {
                     footer
                         .padding(.horizontal, 23)
                         .padding(.top, 6)
-                        .padding(.bottom, searching ? 7 : 10)
+                        .padding(.bottom, (searching ? 7 : 10) + bottomBarHeight)
                 }
             }
             .task(id: page) {
@@ -143,84 +257,6 @@ struct ClaudeBrowseView: View {
                     }
                 }
             }
-    }
-
-    private var header: some View {
-        ClaudeFloatingHeaderBar(
-            title: page == .projects ? nil : title,
-            leading: hasBack ? .back(goBack) : .menu(openSidebar),
-            showsBlurBackdrop: true,
-            compactBlurBackdrop: page == .projects
-        ) {
-            accessory
-        }
-    }
-
-    @ViewBuilder private var accessory: some View {
-        if let project {
-            ClaudeJoinedCapsule {
-                Button {
-                    store.toggleProjectPin(project.id)
-                    ClaudeHaptics.impact()
-                } label: {
-                    (project.isPinned ? ClaudeGlyph.pinFilled : .pinOutline).sized(ClaudeGlyph.Size.control)
-                        .offset(x: 2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(project.isPinned ? "取消置顶项目" : "置顶项目")
-            } trailing: {
-                Menu {
-                    ClaudeProjectMenu(store: store, project: project)
-                } label: {
-                    ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
-                        .offset(x: -2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .menuOrder(.fixed)
-                .accessibilityLabel("项目操作")
-            }
-            .tint(ClaudePalette.ink)
-        } else if page == .recent {
-            if selecting {
-                Button("完成") { stopSelecting() }
-                    .font(BoardFont.sans(15, weight: .semibold))
-            }
-        } else if page == .projects {
-            ClaudeJoinedCapsule {
-                Button {
-                    ClaudeHaptics.impact()
-                    if searching {
-                        dismissSearch()
-                    } else {
-                        withAnimation(reduceMotion ? nil : ClaudeMotion.smooth) {
-                            searching = true
-                        }
-                    }
-                } label: {
-                    ClaudeGlyph.search.sized(17)
-                        .foregroundStyle(searching ? BoardTheme.accent : ClaudePalette.iconInk)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(searching ? "关闭搜索" : "搜索项目")
-            } trailing: {
-                Menu {
-                    Picker("项目", selection: $showArchivedProjects) {
-                        Label("您的项目", image: "ClaudeIconUser").tag(false)
-                        Label("已归档", image: "ClaudeIconArchive").tag(true)
-                    }
-                } label: {
-                    ClaudeGlyph.filter.sized(17)
-                        .foregroundStyle(showArchivedProjects ? BoardTheme.accent : ClaudePalette.iconInk)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .menuOrder(.fixed)
-                .accessibilityLabel("筛选项目")
-            }
-        }
     }
 
     private func projectActionsBar(for project: ClaudeChatProject) -> some View {
@@ -312,6 +348,7 @@ struct ClaudeBrowseView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.refreshForPullToRefresh()
@@ -609,6 +646,7 @@ struct ClaudeExpandableSearchActions: View {
     let onDismiss: () -> Void
     let onCreate: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
     var body: some View {
         GeometryReader { geometry in

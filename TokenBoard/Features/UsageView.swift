@@ -163,41 +163,37 @@ struct UsageView: View {
                 }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
                 .animation(FamilySpring.resolve(FamilySpring.list, reduceMotion: reduceMotion), value: selectedProviderID)
         }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(
-                title: fixedProvider == nil && fixedBalance == nil ? "详细用量" : scopeName,
-                leading: .back { dismiss() },
-                showsBlurBackdrop: true
-            ) {
-                if fixedProvider == nil && fixedBalance == nil && !availableProviders.isEmpty {
-                    ClaudeCircleMenuButton(accessibilityLabel: "筛选来源，当前\(scopeName)") {
-                        Button {
-                            selectedProviderID = nil
-                        } label: {
-                            if activeSelection == nil { Label("全部来源", image: "ClaudeIconCheck") }
-                            else { Text("全部来源") }
-                        }
-                        ForEach(availableProviders, id: \.id) { provider in
-                            Button {
-                                selectedProviderID = provider.id
-                            } label: {
-                                if activeSelection == provider.id { Label(provider.name, image: "ClaudeIconCheck") }
-                                else { Text(provider.name) }
-                            }
-                        }
-                    } label: {
-                        ClaudeGlyph.filter.sized(17)
-                            .foregroundStyle(activeSelection == nil ? ClaudePalette.iconInk : BoardTheme.accent)
-                    }
-                }
-            }
-        }
         .contentMargins(.bottom, 20, for: .scrollContent)
         .boardBackground()
-        .background(ClaudeInteractivePopEnabler(enabled: true))
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
+        .appTitledHeader(
+            fixedProvider == nil && fixedBalance == nil ? "详细用量" : scopeName,
+            leadingLabel: "返回",
+            leadingGlyph: .back,
+            showsTrailing: fixedProvider == nil && fixedBalance == nil && !availableProviders.isEmpty
+        ) {
+            Menu {
+                Button {
+                    selectedProviderID = nil
+                } label: {
+                    if activeSelection == nil { Label("全部来源", image: "ClaudeIconCheck") }
+                    else { Text("全部来源") }
+                }
+                ForEach(availableProviders, id: \.id) { provider in
+                    Button {
+                        selectedProviderID = provider.id
+                    } label: {
+                        if activeSelection == provider.id { Label(provider.name, image: "ClaudeIconCheck") }
+                        else { Text(provider.name) }
+                    }
+                }
+            } label: {
+                ClaudeGlyph.filter.sized(17)
+                    .foregroundStyle(activeSelection == nil ? ClaudePalette.iconInk : BoardTheme.accent)
+            }
+            .menuOrder(.fixed)
+            .tint(ClaudePalette.ink)
+            .accessibilityLabel("筛选来源，当前\(scopeName)")
+        }
         .onChange(of: availableProviders.map(\.id)) { _, ids in
             if let selectedProviderID, !ids.contains(selectedProviderID) { self.selectedProviderID = nil }
         }

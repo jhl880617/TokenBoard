@@ -1,40 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// ChatGPT 式顶栏：左圆形液态玻璃按钮 + 居中标题 + 右圆形液态玻璃按钮。
-/// 用于所有「顶部有标题文字」的页面；对话页这类无居中标题的保持原样。
-struct AppTitledHeaderBar<Leading: View, Trailing: View>: View {
-    let title: String
-    @ViewBuilder var leading: () -> Leading
-    @ViewBuilder var trailing: () -> Trailing
-
-    var body: some View {
-        ZStack {
-            Text(title)
-                .font(BoardFont.sans(17, weight: .semibold))
-                .foregroundStyle(ClaudePalette.ink)
-                .lineLimit(1)
-                .padding(.horizontal, 68)
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    leading()
-                    Spacer(minLength: 0)
-                    trailing()
-                }
-            }
-        }
-        .frame(height: 44)
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .padding(.bottom, 10)
-        .background {
-            ClaudeProgressiveHeaderBlur()
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
 /// 渐进式顶栏渐变遮罩（配合 iOS 26 原生 `.scrollEdgeEffectStyle(.soft, for: .top)` 使用）。
 /// 不叠加 `.ultraThinMaterial`，避免深色/浅色模式、降低透明度、降低白点值或增强对比度下 Material 材质自带的亮度/色偏在画布顶部产生灰雾横带。
 struct ClaudeProgressiveHeaderBlur: View {
@@ -208,6 +174,11 @@ private struct AppTitledHeaderModifier<Trailing: View>: ViewModifier {
                     }
                 }
             }
+            .background {
+                if leadingGlyph == .back {
+                    ClaudeInteractivePopEnabler(enabled: true)
+                }
+            }
             .onAppear {
                 if leadingGlyph == .back {
                     dockVisibility?.registerBackButton(backToken)
@@ -276,13 +247,14 @@ private struct SheetHeaderTopInsetConfigurator: UIViewControllerRepresentable {
         func applyIfSheet() {
             guard let nav = navigationController else { return }
             // 向上查找真正的 Sheet 呈现根控制器（SwiftUI Sheet 通常由 PresentationHostingController 包裹 NavigationStack）。
+            // 必须要求 presentingViewController != nil：iOS 上未模态呈现的根控制器默认 modalPresentationStyle 为 .pageSheet，
+            // 直接读取 sheetPresentationController 会误判为弹窗并把整个 App 根视图下推 28pt。
             var sheetRoot: UIViewController?
             var cursor: UIViewController? = nav
             while let current = cursor {
-                let isModalSheet = current.sheetPresentationController != nil
-                    || (current.presentingViewController != nil
-                        && current.modalPresentationStyle != .fullScreen
-                        && current.modalPresentationStyle != .overFullScreen)
+                let isModalSheet = current.presentingViewController != nil
+                    && current.modalPresentationStyle != .fullScreen
+                    && current.modalPresentationStyle != .overFullScreen
                 if isModalSheet {
                     sheetRoot = current
                 }

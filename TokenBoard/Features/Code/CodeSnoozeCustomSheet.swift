@@ -44,113 +44,83 @@ struct CodeSnoozeCustomSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            HStack {
-                Button {
-                    ClaudeHaptics.impact()
-                    dismiss()
-                } label: {
-                    ClaudeGlyph.close.sized(ClaudeGlyph.Size.text)
-                        .foregroundStyle(ClaudePalette.ink)
-                        .frame(width: 36, height: 36)
-                        .background(ClaudePalette.surface, in: Circle())
-                        .overlay(Circle().stroke(ClaudePalette.border, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("取消")
-
-                Spacer()
-
-                Text("自定义稍后处理")
-                    .font(BoardFont.sans(16, weight: .semibold))
-                    .foregroundStyle(ClaudePalette.ink)
-
-                Spacer()
-
-                Button {
-                    ClaudeHaptics.impact()
-                    onConfirm(computedDate)
-                    dismiss()
-                } label: {
-                    ClaudeGlyph.check.sized(ClaudeGlyph.Size.text)
-                        .foregroundStyle(ClaudePalette.canvas)
-                        .frame(width: 36, height: 36)
-                        .background(canConfirm ? ClaudePalette.ink : ClaudePalette.tertiaryInk, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canConfirm)
-                .accessibilityLabel("确认推迟")
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, AppSheetLayout.headerTopInset)
-
-            Picker("模式", selection: $mode) {
-                ForEach(Mode.allCases) { item in
-                    Text(item.rawValue).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 20)
-
-            Group {
-                switch mode {
-                case .dateTime:
-                    DatePicker(
-                        "推迟到",
-                        selection: $targetDate,
-                        in: Date()...,
-                        displayedComponents: [.date, .hourAndMinute]
-                    )
-                    .datePickerStyle(.wheel)
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                case .duration:
-                    VStack(spacing: 8) {
-                        HStack(spacing: 0) {
-                            Picker("天", selection: $durationDays) {
-                                ForEach(0...30, id: \.self) { day in
-                                    Text("\(day) 天").tag(day)
-                                }
-                            }
-                            .pickerStyle(.wheel)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-
-                            Picker("小时", selection: $durationHours) {
-                                ForEach(0...23, id: \.self) { hour in
-                                    Text("\(hour) 小时").tag(hour)
-                                }
-                            }
-                            .pickerStyle(.wheel)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-
-                            Picker("分钟", selection: $durationMinutes) {
-                                ForEach(Array(stride(from: 0, through: 55, by: 5)), id: \.self) { minute in
-                                    Text("\(minute) 分").tag(minute)
-                                }
-                            }
-                            .pickerStyle(.wheel)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-                        }
-                        .frame(height: 170)
-
-                        Text(previewLabel)
-                            .font(BoardFont.sans(12.5))
-                            .foregroundStyle(ClaudePalette.secondaryInk)
+        NavigationStack {
+            VStack(spacing: 16) {
+                Picker("模式", selection: $mode) {
+                    ForEach(Mode.allCases) { item in
+                        Text(item.rawValue).tag(item)
                     }
                 }
-            }
-            .padding(.horizontal, 12)
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
 
-            Spacer(minLength: 8)
+                Group {
+                    switch mode {
+                    case .dateTime:
+                        DatePicker(
+                            "推迟到",
+                            selection: $targetDate,
+                            in: Date()...,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                        .datePickerStyle(.wheel)
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                    case .duration:
+                        VStack(spacing: 8) {
+                            HStack(spacing: 0) {
+                                Picker("天", selection: $durationDays) {
+                                    ForEach(0...30, id: \.self) { day in
+                                        Text("\(day) 天").tag(day)
+                                    }
+                                }
+                                .pickerStyle(.wheel)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+
+                                Picker("小时", selection: $durationHours) {
+                                    ForEach(0...23, id: \.self) { hour in
+                                        Text("\(hour) 小时").tag(hour)
+                                    }
+                                }
+                                .pickerStyle(.wheel)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+
+                                Picker("分钟", selection: $durationMinutes) {
+                                    ForEach(Array(stride(from: 0, through: 55, by: 5)), id: \.self) { minute in
+                                        Text("\(minute) 分").tag(minute)
+                                    }
+                                }
+                                .pickerStyle(.wheel)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                            }
+                            .frame(height: 170)
+
+                            Text(previewLabel)
+                                .font(BoardFont.sans(12.5))
+                                .foregroundStyle(ClaudePalette.secondaryInk)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+
+                Spacer(minLength: 8)
+            }
+            .background(ClaudePalette.groupedBackground.ignoresSafeArea())
+            .appTitledHeader("自定义稍后处理", leadingLabel: "取消") {
+                AppHeaderSaveButton(label: "确认推迟", canSave: canConfirm) {
+                    onConfirm(computedDate)
+                    dismiss()
+                }
+            }
         }
-        .background(ClaudePalette.groupedBackground.ignoresSafeArea())
-        .presentationDetents([.height(370)])
+        .presentationDetents([.height(396)])
         .presentationCornerRadius(ClaudeRadius.sheet)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(.hidden)
         .presentationBackground(ClaudePalette.groupedBackground)
     }
 }

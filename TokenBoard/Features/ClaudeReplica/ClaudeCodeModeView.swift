@@ -15,6 +15,7 @@ struct ClaudeCodeModeView: View {
     @AppStorage(ClaudeFeaturePreference.codeDeviceNameKey) private var codeDeviceName = "Mac mini"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.boardBottomBarHeight) private var bottomBarHeight
 
     @State private var searchQuery = ""
     @Namespace private var searchTransition
@@ -425,8 +426,56 @@ struct ClaudeCodeModeView: View {
                 codeStore.startWorkflowCountsObservation()
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            header
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    ClaudeHaptics.impact()
+                    onOpenSidebar()
+                } label: {
+                    ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.iconInk)
+                }
+                .accessibilityLabel("打开侧栏")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    ClaudeHaptics.impact()
+                    exitSessionSelection()
+                    isSearching = true
+                } label: {
+                    ClaudeGlyph.search.sized(17)
+                        .foregroundStyle(ClaudePalette.iconInk)
+                }
+                .accessibilityLabel("搜索编程会话")
+                .disabled(batchID != nil)
+            }
+            .matchedTransitionSource(id: searchSource, in: searchTransition)
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    projectFilterMenuItems
+                } label: {
+                    ClaudeGlyph.filter.sized(17)
+                        .foregroundStyle(projectFilter == nil ? ClaudePalette.iconInk : BoardTheme.accent)
+                }
+                .menuOrder(.fixed)
+                .tint(ClaudePalette.ink)
+                .accessibilityLabel(projectFilter == nil ? "按项目筛选" : "已按项目筛选")
+                .disabled(batchID != nil)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    headerMenuItems
+                } label: {
+                    ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.moreInk)
+                }
+                .menuOrder(.fixed)
+                .tint(ClaudePalette.ink)
+                .accessibilityLabel("会话管理")
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
@@ -447,6 +496,7 @@ struct ClaudeCodeModeView: View {
                     .padding(.vertical, 8)
                 }
             }
+            .padding(.bottom, bottomBarHeight)
         }
         .onChange(of: projectFilter) { _, _ in selectedSessions.removeAll() }
         .onChange(of: codeStore.configurationVersion) { _, _ in exitSessionSelection() }
@@ -635,15 +685,30 @@ struct ClaudeCodeModeView: View {
                 await codeStore.probeMacGatewayStatus(force: true)
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ClaudeFloatingHeaderBar(title: "Code", leading: .menu(onOpenSidebar)) {
-                ClaudeCircleIconButton(accessibilityLabel: "打开设置与连接") {
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .navigationTitle("Code")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    ClaudeHaptics.impact()
+                    onOpenSidebar()
+                } label: {
+                    ClaudeGlyph.menu.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.iconInk)
+                }
+                .accessibilityLabel("打开侧栏")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
                     ClaudeHaptics.impact()
                     openConnectors()
                 } label: {
                     ClaudeGlyph.sliders.sized(17)
                         .foregroundStyle(ClaudePalette.iconInk)
                 }
+                .accessibilityLabel("打开设置与连接")
             }
         }
     }
@@ -842,59 +907,6 @@ struct ClaudeCodeModeView: View {
     private func handleGatewayPaired() {
         ClaudeHaptics.impact()
         codeStore.notifyConfigurationChanged()
-    }
-
-    private var header: some View {
-        ClaudeFloatingHeaderBar(leading: .menu(onOpenSidebar), showsBlurBackdrop: true, compactBlurBackdrop: true) {
-            ClaudeJoinedCapsule(
-                leading: {
-                    Button {
-                        ClaudeHaptics.impact()
-                        exitSessionSelection()
-                        isSearching = true
-                    } label: {
-                        ClaudeGlyph.search.sized(17)
-                            .foregroundStyle(ClaudePalette.iconInk)
-                            .offset(x: 1)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .claudeZoomSearchSource(
-                        id: searchSource, namespace: searchTransition, color: ClaudePalette.canvas, showsRestingFill: false
-                    )
-                    .accessibilityLabel("搜索编程会话")
-                    .disabled(batchID != nil)
-                },
-                middle: {
-                    Menu {
-                        projectFilterMenuItems
-                    } label: {
-                        ClaudeGlyph.filter.sized(17)
-                            .foregroundStyle(projectFilter == nil ? ClaudePalette.iconInk : BoardTheme.accent)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .menuOrder(.fixed)
-                    .tint(ClaudePalette.ink)
-                    .accessibilityLabel(projectFilter == nil ? "按项目筛选" : "已按项目筛选")
-                    .disabled(batchID != nil)
-                },
-                trailing: {
-                    Menu {
-                        headerMenuItems
-                    } label: {
-                        ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
-                            .foregroundStyle(ClaudePalette.moreInk)
-                            .offset(x: 2.0 / 3)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .menuOrder(.fixed)
-                    .tint(ClaudePalette.ink)
-                    .accessibilityLabel("会话管理")
-                }
-            )
-        }
     }
 
     @ViewBuilder

@@ -59,6 +59,7 @@ struct CodeSessionView: View {
     @State private var searchResults = CodeTranscriptSearch()
     @State private var isSearching = false
     @State private var searchMatchIndex = 0
+    @State private var hasLoadedOnce = false
     @FocusState private var isSearchFocused: Bool
 
     private final class ScrollRuntimeState {
@@ -198,12 +199,16 @@ struct CodeSessionView: View {
         .onAppear {
             followsLatest = !debugScrollToTop && historyWindow == nil
             isReadingWithGesture = false
+            if hasLoadedOnce && store.activeSession?.id != sessionID {
+                _ = store.prepareSessionCache(sessionID)
+                Task { await store.openSession(sessionID) }
+            }
             if store.activeSession?.id == sessionID && !store.timelineGroups.isEmpty && historyWindow == nil {
                 visibleGroupLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
             }
         }
         .contentMargins(
-            .top, ClaudeTranscriptLayout.contentTop(topInset: topInset, showsSearchBar: showsSearchBar),
+            .top, showsSearchBar ? ClaudeTranscriptLayout.searchButtonSize + 18 : 14,
             for: .scrollContent
         )
         .scrollDismissesKeyboard(.interactively)
@@ -340,19 +345,53 @@ struct CodeSessionView: View {
         .task(id: [sessionID, trimmedSearchQuery]) {
             await observeSearch(needle: trimmedSearchQuery, proxy: proxy)
         }
-        .padding(.top, -topInset)
-        .overlay(alignment: .top) {
-            ClaudeTopHeaderBackdrop(topInset: topInset)
-        }
-        .overlay(alignment: .top) {
-            topHeaderBar
-        }
         .overlay(alignment: .top) {
             if showsSearchBar {
                 transcriptSearchBar(proxy: proxy)
-                    .padding(.top, ClaudeTranscriptLayout.toolbarHeight)
+                    .padding(.top, 6)
                     .padding(.horizontal, 16)
                     .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .background(ClaudeInteractivePopEnabler(enabled: true))
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    ClaudeHaptics.impact()
+                    isComposerFocused = false
+                    goBack()
+                } label: {
+                    ClaudeGlyph.back.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.iconInk)
+                }
+                .accessibilityLabel("返回")
+            }
+            ToolbarItem(placement: .principal) {
+                sessionHeaderTitle
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    ClaudeHaptics.impact()
+                    isComposerFocused = false
+                    showsNewSession = true
+                } label: {
+                    ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.composeInk)
+                }
+                .accessibilityLabel("新建会话")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    sessionMenu
+                } label: {
+                    ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
+                        .foregroundStyle(ClaudePalette.moreInk)
+                }
+                .menuOrder(.fixed)
+                .tint(ClaudePalette.ink)
+                .accessibilityLabel("会话设置")
             }
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
@@ -405,6 +444,7 @@ struct CodeSessionView: View {
             }
         }
         .task(id: sessionID) {
+            hasLoadedOnce = true
             historyWindow = nil
             let hasCache = store.prepareSessionCache(sessionID)
             let targetLimit = CodeSessionTranscriptContent.initialVisibleGroupCount(for: store.timelineGroups)
@@ -713,7 +753,7 @@ struct CodeSessionView: View {
                 if let text = (store.isRunningGitAction ? store.gitActionProgress : nil) ?? gitToastMessage {
                     CodeActionLoadingOverlay(
                         statusText: text,
-                        topPadding: ClaudeTranscriptLayout.toolbarHeight * (showsSearchBar ? 2 : 1),
+                        topPadding: showsSearchBar ? ClaudeTranscriptLayout.searchButtonSize + 18 : 8,
                         isBusy: store.isRunningGitAction
                     )
                 }
@@ -1001,103 +1041,65 @@ struct CodeSessionView: View {
         }
     }
 
-    private var topHeaderBar: some View {
-        ClaudeFloatingHeaderBar(
-            leading: .back {
-                isComposerFocused = false
-                goBack()
-            },
-            alignsTitleLeading: true,
-            center: {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(BoardFont.mixedSans(session?.title ?? "Code 会话", size: 15.5, weight: .semibold))
-                        .font(BoardFont.sans(15.5, weight: .semibold))
-                        .foregroundStyle(ClaudePalette.ink)
-                        .lineLimit(1)
-                    HStack(spacing: 5) {
-                        if session?.isSubagent == true {
-                            Text("子代理")
-                                .font(BoardFont.sans(10, weight: .semibold))
-                                .foregroundStyle(BoardTheme.accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(BoardTheme.accent.opacity(0.12), in: Capsule())
-                        }
-                        // 与 T3 一致：副标题是「项目 · 分支」，模型放进模型菜单。
-                        Text(session?.projectName ?? session?.engineDisplayName ?? "T3")
-                        if let branch = session?.gitBranch, !branch.isEmpty {
-                            Text("· \(branch)")
-                        }
-                        if !subagents.isEmpty {
-                            let runningCount = subagents.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
-                            Button {
-                                ClaudeHaptics.impact()
-                                isComposerFocused = false
-                                showsSubagents = true
-                            } label: {
-                                HStack(spacing: 3) {
-                                    if runningCount > 0 {
-                                        Circle()
-                                            .fill(BoardTheme.accent)
-                                            .frame(width: 5, height: 5)
-                                    }
-                                    Text("\(subagents.count) 子代理")
-                                }
-                                .font(BoardFont.sans(10.5, weight: .medium))
-                                .foregroundStyle(runningCount > 0 ? BoardTheme.accent : ClaudePalette.ink)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    (runningCount > 0 ? BoardTheme.accent.opacity(0.12) : ClaudePalette.surface),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(
-                                        runningCount > 0 ? BoardTheme.accent.opacity(0.28) : ClaudePalette.border,
-                                        lineWidth: 0.5
-                                    )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("查看 \(subagents.count) 个子代理")
-                        }
-                    }
-                    .font(BoardFont.mono(10.5))
-                    .foregroundStyle(ClaudePalette.tertiaryInk)
-                    .lineLimit(1)
+    private var sessionHeaderTitle: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(BoardFont.mixedSans(session?.title ?? "Code 会话", size: 15.5, weight: .semibold))
+                .font(BoardFont.sans(15.5, weight: .semibold))
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+            HStack(spacing: 5) {
+                if session?.isSubagent == true {
+                    Text("子代理")
+                        .font(BoardFont.sans(10, weight: .semibold))
+                        .foregroundStyle(BoardTheme.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(BoardTheme.accent.opacity(0.12), in: Capsule())
                 }
-            },
-            trailing: {
-                ClaudeJoinedCapsule {
+                // 与 T3 一致：副标题是「项目 · 分支」，模型放进模型菜单。
+                Text(session?.projectName ?? session?.engineDisplayName ?? "T3")
+                if let branch = session?.gitBranch, !branch.isEmpty {
+                    Text("· \(branch)")
+                }
+                if !subagents.isEmpty {
+                    let runningCount = subagents.filter { $0.running || $0.listStatus == "working" || $0.listStatus == "preparing" }.count
                     Button {
                         ClaudeHaptics.impact()
                         isComposerFocused = false
-                        showsNewSession = true
+                        showsSubagents = true
                     } label: {
-                        ClaudeGlyph.compose.sized(ClaudeGlyph.Size.control)
-                            .foregroundStyle(ClaudePalette.composeInk)
-                            .offset(x: 1)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            if runningCount > 0 {
+                                Circle()
+                                    .fill(BoardTheme.accent)
+                                    .frame(width: 5, height: 5)
+                            }
+                            Text("\(subagents.count) 子代理")
+                        }
+                        .font(BoardFont.sans(10.5, weight: .medium))
+                        .foregroundStyle(runningCount > 0 ? BoardTheme.accent : ClaudePalette.ink)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            (runningCount > 0 ? BoardTheme.accent.opacity(0.12) : ClaudePalette.surface),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                runningCount > 0 ? BoardTheme.accent.opacity(0.28) : ClaudePalette.border,
+                                lineWidth: 0.5
+                            )
+                        )
                     }
-                    .accessibilityLabel("新建会话")
-                } trailing: {
-                    Menu {
-                        sessionMenu
-                    } label: {
-                        ClaudeGlyph.more.sized(ClaudeGlyph.Size.control)
-                            .foregroundStyle(ClaudePalette.moreInk)
-                            .offset(x: 2.0 / 3)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .menuOrder(.fixed)
-                    .tint(ClaudePalette.ink)
-                    .accessibilityLabel("会话设置")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看 \(subagents.count) 个子代理")
                 }
             }
-        )
-
+            .font(BoardFont.mono(10.5))
+            .foregroundStyle(ClaudePalette.tertiaryInk)
+            .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var gitBranchMenuHeader: String {
