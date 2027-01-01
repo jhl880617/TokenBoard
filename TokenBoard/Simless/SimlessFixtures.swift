@@ -48,14 +48,7 @@ private struct ChatFixture: View {
 }
 
 private struct GitOverlayFixture: View {
-    @State private var store = CodeStore()
-
-    init() {
-        let s = CodeStore()
-        s.isRunningGitAction = true
-        s.gitActionProgress = "正在提交并推送…"
-        _store = State(initialValue: s)
-    }
+    let isBusy: Bool
 
     var body: some View {
         let topInset: CGFloat = 62
@@ -102,9 +95,11 @@ private struct GitOverlayFixture: View {
             )
         }
         .overlay(alignment: .top) {
-            if let text = store.gitActionProgress {
-                CodeActionLoadingOverlay(statusText: text, topPadding: ClaudeTranscriptLayout.toolbarHeight)
-            }
+            CodeActionLoadingOverlay(
+                statusText: isBusy ? "Generating commit message..." : "Pushed 8e0a14e to origin/main",
+                topPadding: ClaudeTranscriptLayout.toolbarHeight,
+                isBusy: isBusy
+            )
         }
         .background(ClaudePalette.canvas.ignoresSafeArea())
     }
@@ -166,6 +161,7 @@ func simlessFixtures(_ r: SimlessRegistry) {
     r.add("设置弹窗") { SettingsSheetPresentedFixture() }
     r.add("底栏") { DockBarFixture() }
     r.add("聊天") { ChatFixture() }
-    r.add("推送遮罩") { GitOverlayFixture() }
+    r.add("推送遮罩") { GitOverlayFixture(isBusy: true) }
+    r.add("推送成功") { GitOverlayFixture(isBusy: false) }
 }
 #endif

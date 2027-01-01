@@ -17,30 +17,26 @@ struct CodeActionStatusPill: View {
     let statusText: String
     var isBusy: Bool = true
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        HStack(spacing: isBusy ? 12 : 8) {
+        HStack(spacing: 12) {
             if isBusy {
                 ProgressView()
                     .controlSize(.regular)
             } else {
                 ClaudeGlyph.selectedCircle
-                    .sized(ClaudeGlyph.Size.inline)
+                    .sized(ClaudeGlyph.Size.emphasis)
                     .foregroundStyle(ClaudePalette.statusGreen)
             }
             Text(statusText)
                 .multilineTextAlignment(.center)
-                .font(BoardFont.sans(isBusy ? 16 : 13, weight: .medium))
+                .font(BoardFont.sans(16, weight: .medium))
                 .foregroundStyle(ClaudePalette.ink)
                 .lineLimit(2)
         }
-        .padding(.horizontal, isBusy ? 20 : 14)
-        .padding(.vertical, isBusy ? 12 : 9)
-        .frame(minHeight: isBusy ? 46 : nil)
-        .background(ClaudePalette.surface, in: Capsule())
-        .overlay(Capsule().stroke(ClaudePalette.border, lineWidth: 0.75))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .frame(minHeight: 46)
+        .claudeJoinedCapsule()
         .transition(.move(edge: .top).combined(with: .opacity))
         .allowsHitTesting(false)
     }
@@ -55,8 +51,9 @@ struct CodeActionLoadingOverlay: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if showsScrim && isBusy {
+            if showsScrim {
                 CodeActionScrim()
+                    .opacity(isBusy ? 1 : 0)
             }
 
             CodeActionStatusPill(statusText: statusText, isBusy: isBusy)
